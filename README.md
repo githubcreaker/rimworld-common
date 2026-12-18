@@ -46,6 +46,7 @@ python3 -I ../rimworld-common/Tests/run.py game --help
 
 | Command | What it does |
 | --- | --- |
+| `fingerprint` | Prints the common commit and checksums for a clean checkout. The mod's XML workflow compares this output with its pin. |
 | `validate` | Cross-checks the runner profile, shipped files, test mods, recorded versions and release groups. Tries Workshop group edits in memory. |
 | `xml [paths...]` | Checks the working tree, including test mods, translations and version consistency. See [XML rules](Tests/Release/XML.md). |
 | `workshop status` | Compares installed game and Workshop files with the last successful test record. Reports missing items, changes and duplicate package IDs. |
@@ -87,15 +88,25 @@ subscriptions. Their checks cover that mod's input files only. Use
    | [Old Wounds](Examples/OldWounds/) | `runner.toml`, `hooks.py`, `report.sh` |
    | [Same Room Lovin’](Examples/SameRoomLovin-Continued/) | `runner.toml`, `hooks.py`, `diagnostics.xml` |
 
-3. Replace the `runner` line in `[tests]` in the mod's `release.toml`.
+3. Switch release callers and the `runner` line in `[tests]` together.
+   Update scripts, CI and instructions to use
+   `python3 -I ../rimworld-common/Tests/run.py release` for `check`,
+   `qualify` and `verify`. The vendored `release.py` scripts expand only
+   `{python}` and would pass a literal `{common}/run.py` to Python.
 
    ```toml
    runner = ["{python}", "-I", "{common}/run.py", "game"]
    ```
 
+   Update repository tests in the same change. Old Wounds checks the last
+   runner argument as a file. It now names the `game` subcommand. Use
+   `validate` to check the dispatcher, profile, skip rules and in-memory
+   Workshop edits. Port remaining checks that read `run.sh` before removal.
+
 4. Review the shared commit and record its ID and checksums in the mod.
    Run these commands from the mod root. XML CI can adopt this step
-   independently of switching the game runner.
+   independently of switching the game runner. If the mod already uses the
+   workflow and the intended pin, start with `validate`.
 
    ```bash
    common=../rimworld-common/Tests

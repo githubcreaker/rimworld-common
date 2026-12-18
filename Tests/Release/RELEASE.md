@@ -11,7 +11,8 @@ python3 -I ../rimworld-common/Tests/run.py release verify --report ~/Releases/My
 ```
 
 Exit status 0 means success, 1 means a failed check or ineligible candidate,
-and 2 means the command could not run. These commands leave tagging,
+and 2 means the command could not run, for example when a pinned commit
+cannot be fetched or verification is given a snapshot. These commands leave tagging,
 pushing and uploading to the maintainer.
 
 ## check
@@ -29,8 +30,11 @@ reads the pin from the mod commit named in the report. A missing pin
 produces a warning and blocks eligibility. The [adoption instructions](../../README.md#adopt-the-framework-in-one-mod)
 explain how to review and update a pin.
 
-The launcher uses the current common checkout when it matches the pin
-and its `Tests/` tree is clean. Otherwise it looks for a detached checkout
+The launcher can use the current common checkout directly for checks and
+verification when it matches the pin and its `Tests/` tree is clean.
+Qualification runs from a verified temporary clone even in that case,
+so editing the development checkout cannot change later launches.
+For a different or dirty checkout the launcher looks for a detached copy
 in `~/Library/Caches/rimworld-common/<commit>` on macOS or
 `$XDG_CACHE_HOME/rimworld-common/<commit>` elsewhere (default
 `~/.cache/rimworld-common/<commit>`). Set `RIMWORLD_COMMON_CACHE` to choose
@@ -88,14 +92,20 @@ It contains local paths and should stay private. A working-tree snapshot,
 `--no-game`, omitted groups or a missing pin prevents eligibility. Repeat
 `--only GROUP` to investigate individual groups. A runner exit of 2 stops
 the remaining groups. Changes to the tools or checked dependencies during
-qualification can invalidate the candidate.
+qualification can invalidate the candidate. Changes detected during
+staging or a packaged run block qualification, including dependencies
+chosen by individual scenarios. A difference from an older tested version
+is still a warning.
 
 ## verify
 
 After qualification, create the annotated tag locally. Verification checks
 eligibility, the tag's target, the shared commit and hashes against the tagged
 commit's pin, the inventory against that commit, the ZIP and checksum,
-and the extracted files. It does not build or launch the game.
+and the extracted files. Keep the `tests/<group>/results` directories
+beside the report. Verification checks every configured group, its exit
+status and its recorded launches and skips against the archived outcomes.
+It rejects inconsistent eligibility fields and never launches the game.
 
 Add `--staging DIR` to check the actual upload folder. It must match the
 inventory plus the committed Workshop ID for an update. A first upload
@@ -234,6 +244,10 @@ field. Keep each launch on one line. A configuration that cannot run
 uses scenario `*` and outcome `NOT RUN`. Return 0 for success, 1 for
 failures and 2 for setup errors.
 
+The shared runner also writes `results/mods.tsv` with the tested-version
+columns below and a final `status` column. When provided, a status starting
+with `changed during the run` blocks qualification and verification.
+
 ## workshop.py
 
 The Workshop client manages compatibility groups and their recorded versions.
@@ -274,6 +288,9 @@ python3 -I "$common" workshop unsubscribe ITEM
   only knows about this mod's settings.
 - `subscribe` and `unsubscribe` only change subscriptions. The latter
   refuses items still used by the selected project's tests.
+  Use `--timeout SECONDS` to override the defaults of 600 seconds for
+  subscribing and 60 seconds for unsubscribing. Set `STEAM_API_LIB` to
+  select a Steam library file when the game's copy cannot be used.
 
 For automatic group edits use one `[[tests.groups]]` table per group and
 one item per line between `mods = [` and `]`. The client checks the proposed

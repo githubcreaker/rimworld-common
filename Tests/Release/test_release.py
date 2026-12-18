@@ -1362,6 +1362,20 @@ class Outcomes(unittest.TestCase):
         runs, _, problems = self.problems()
         self.assertEqual((len(runs), problems), (6, []))
 
+    def test_staged_input_changes_block_qualification_but_new_versions_do_not(self):
+        self.write(self.baseline())
+        path = self.results / "mods.tsv"
+        header = "\t".join((*release.MOD_FIELDS, "status"))
+        row = "someone.addon\tworkshop 111\t2\t\t\tdigest\t"
+        for status in ("as tested", "changed since tested: newer build"):
+            path.write_text(f"{header}\n{row}{status}\n")
+            self.assertEqual(self.problems()[2], [])
+        for status in ("changed during the run", "changed during the run: as tested"):
+            path.write_text(f"{header}\n{row}{status}\n")
+            self.assertIn(
+                "someone.addon changed during the run", str(self.problems()[2])
+            )
+
     def test_one_pair_twice_and_one_missing(self):
         pairs = self.baseline()
         pairs[pairs.index(("Biotech", "load", "PASSED"))] = ("core", "main", "PASSED")
@@ -1810,6 +1824,47 @@ class Publishing(unittest.TestCase):
         self.assertEqual(
             report["not_eligible_because"], ["--no-game left out the in-game tests"]
         )
+        self.tag("-a", "-m", "Example 1.0.0")
+        for flag in (False, True, "false", 1):
+            with self.subTest(eligible=flag):
+                path = out / release.REPORT
+                path.write_text(json.dumps(dict(report, eligible=flag)))
+                done = self.run_tool("verify", "--report", str(path))
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn("isn't eligible", done.stdout)
+
+    def test_verify_rejects_inconsistent_or_malformed_evidence(self):
+        self.tag("-a", "-m", "Example 1.0.0")
+        report = json.loads(self.report.read_text())
+        path = self.out / "invalid-report.json"
+        for change in (
+            {"eligible": "false"},
+            {"eligible": 1},
+            {"eligible": False},
+            {"problems": ["failed test"]},
+            {"snapshot": True},
+            {"not_eligible_because": None},
+            {"workshop_id": "111"},
+            {"package": dict(report["package"], zip="wrong.zip")},
+            {"package": dict(report["package"], zip_sha256="0" * 64)},
+            {"package": dict(report["package"], inventory_sha256="0" * 64)},
+        ):
+            with self.subTest(change=change):
+                path.write_text(json.dumps(dict(report, **change)))
+                done = self.run_tool("verify", "--report", str(path))
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+
+    def test_verify_checks_the_checksum_file(self):
+        self.tag("-a", "-m", "Example 1.0.0")
+        path = self.out / "Example-1.0.0.zip.sha256"
+        original = path.read_bytes()
+        try:
+            path.write_text("incorrect\n")
+            status, output = self.verify()
+            self.assertEqual(status, 1, output)
+            self.assertIn("doesn't give the ZIP's SHA-256", output)
+        finally:
+            path.write_bytes(original)
 
     def test_verify_needs_an_annotated_tag_on_the_commit(self):
         status, output = self.verify()

@@ -156,6 +156,16 @@ def inspect(run, launch, text, run_id):
         count = re.search(r" checks=([0-9]+)\b", result)
         checks = int(count[1]) if count else 0
         skips = re.findall(tag + r"SKIP ([^:\r\n]+):", text)
+        if result.startswith("PASS "):
+            # The checks format has individual FAIL lines and optional totals.
+            # A summary must not overrule either kind of failure evidence.
+            problems += [
+                f"failed check: {name}"
+                for name in re.findall(tag + r"FAIL ([^\r\n]+)", text)
+            ]
+            for field, value in re.findall(r" (failed|errors)=(\S+)", result):
+                if value != "0":
+                    problems.append(f"RESULT PASS with {field}={value}")
     if result.startswith("PASS ") and not checks:
         problems.append("no checks ran")
     early, records = errors(

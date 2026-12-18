@@ -69,7 +69,8 @@ remove = { parent = "main", mods = ["$extras", "someone.mymodtests"] }
 - `parent` adds an earlier prerequisite and inherits its settings snapshot.
   Saves persist within one configuration. `need_pass = true` gates the child
   on its parent passing. A scenario's `settings` file beside the profile
-  overrides inherited settings. `needs` lists required DLCs. A missing
+  overrides inherited settings and requires the top-level `settings` class.
+  `needs` lists required DLCs. A missing
   prerequisite can skip a local run and blocks qualification.
 - `harness` selects an alternate scenario name for the C# harness.
   `quick` enables `-quicktest` by default. Use `draw = true` for UI checks,
@@ -77,6 +78,9 @@ remove = { parent = "main", mods = ["$extras", "someone.mymodtests"] }
   `{mods}` and `{out}` substitutions.
 - Top-level `layout` selects `flat`, `player` or `per-config` log names.
   `installed_dlcs = true` defaults to installed expansions for local runs.
+  This option and `--without-dlc` also make each expansion name available
+  as an individual configuration. Select it with `--config` on a separate
+  invocation. The release groups still select their own configurations.
 - `use_mod_flag` defaults to `false`. Set it to `true` to enable RimWorld's
   `-mod=` argument for `default` and `all` when the selected DLCs match the
   installed expansions. RimWorld adds every installed DLC with this flag and
@@ -109,8 +113,12 @@ absolute DLL path. Use `none` for a launch without the mod.
 ```
 
 Use `[MMTEST] SKIP <check name>: <reason>` for individual skipped checks.
+An explicit `FAIL` or a nonzero `failed=` or `errors=` total invalidates
+a passing summary in the default format.
 The alternate `log_format = "test"` reads the game's active mod list and
-counts individual `TEST` lines, as in Same Room Lovin’. Each launch needs one
+counts individual `TEST` lines, as in Same Room Lovin’. It accepts
+`RESULT SKIP scenario=<name> : <reason>` for a skipped launch. Skipped
+launches block release qualification. Each launch needs one
 result. Multiple results would make the verdict ambiguous. A pass needs
 at least one check. A changed package stops the group immediately because
 further launches would be testing files outside the inventory.
@@ -168,7 +176,9 @@ Set `RIMWORLD_DIR` to the folder containing `RimWorld.app`, `WORKSHOP_DIR`
 to the folder containing the numbered Workshop items, `HARMONY_DIR` to the
 Harmony mod folder, and `LOG_DIR` to the game's logs directory if they differ
 from the macOS defaults. Use `--work DIR` or `<prefix>_TEST_DIR` for scratch
-space. The default is `$TMPDIR/<work>` or `/tmp/<work>`. The examples
+space. The default is `$TMPDIR/<work>` or `/tmp/<work>`. When the profile
+omits `work`, the folder name is the lowercased package name followed
+by `-ingame-tests`. The examples
 use the same directory names as the original mod scripts.
 `<prefix>_TEST_TIMEOUT` overrides `timeout` (default 300 seconds) and
 `<prefix>_TEST_START_TIMEOUT` limits startup (default 120 seconds).
@@ -193,12 +203,28 @@ temporarily moves matching installed mods aside, stages copies, uses separate
 save data, and restores the originals and both player logs on exit or a
 handled interruption. Keep other runners and the normal game closed.
 
-Directory locks disappear when the process exits. They create no entries
-inside `Mods`. If a run crashes, quit any remaining game process and run
-the shared runner again. Before staging it verifies and restores the pending
-session, even when the new run has another work folder. The recovery folder
+For compatibility with older scripts, the runner also locks Same Room
+Lovin’s persistent `.srl-ingame-tests.lock` file in Mods, logs and work.
+RimWorld skips regular files in Mods. The runner blocks the other two
+shell scripts with temporary `.mlrtest-lock` and `.owtest-lock` files in
+the install, logs and work directories. Kernel locks expire on exit.
+After a hard kill, the next shared run can reclaim its own temporary files.
+Legacy lock directories and unknown files still require inspection.
+
+If a run crashes, quit any remaining game process and run the shared
+runner again. Choose a normal game command. Planning and version checks
+skip recovery. The next run verifies and restores the pending session
+before continuing with its own build, even with another work folder.
+The recovery folder
 `.rimworld-common-recovery` lives under the install directory or beside
 `Mods` when that directory is on another volume.
+
+Recovery keeps the current player logs and remaining staged copies under
+`.rimworld-recovered-*` beside the recovery folder. The console prints the
+location. Inspect the logs and `session/copies` there for newer work before
+removing the archive yourself. A deleted test copy and regular Finder
+`.DS_Store` files are safe to ignore. Replacements and changed backups
+still stop recovery. Normal cleanup at the end of a run creates no archive.
 
 With the game closed and the locks held, the next run also cleans up
 abandoned `.rimworld-prepare-*` and `.rimworld-restored-*` folders.

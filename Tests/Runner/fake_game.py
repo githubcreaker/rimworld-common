@@ -79,6 +79,8 @@ def fake():
             print(f"{stamp} ERROR [Verse] {error}", file=f)
         print(prefix + ("TEST smoke PASS: ok" if alt else "PASS smoke"), file=f)
         print(prefix + f"RESULT PASS scenario={scenario} checks=1", file=f)
+        if mode == "bad-exit":
+            sys.exit(7)
         if mode == "no-exit":
             f.flush()
             time.sleep(30)

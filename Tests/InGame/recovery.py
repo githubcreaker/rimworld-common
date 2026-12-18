@@ -36,12 +36,39 @@ def destination(run):
         "install": str(run.place.rimworld.resolve()),
         "mods": str(run.mods_dir.resolve()),
         "logs": str(run.logs.resolve()),
+        "install_id": identity(run.place.rimworld.resolve()),
         "mods_id": identity(run.mods_dir.resolve()),
         "logs_id": identity(run.logs.resolve()),
     }
 
 
-def digest(path):
+def same_destination(run, recorded):
+    """Accept alternate casing on the same volume. Older records lack install_id."""
+    current = destination(run)
+    for key in ("install", "mods", "logs"):
+        name = key + "_id"
+        legacy = key == "install" and name not in recorded
+        if not legacy and recorded.get(name) != current[name]:
+            return False
+        path = Path(recorded[key])
+        if (
+            not path.is_absolute()
+            or not path.is_dir()
+            or not path.samefile(current[key])
+        ):
+            return False
+    return True
+
+
+def contents(folder):
+    """Finder can create metadata while someone inspects the interrupted run."""
+    for entry in folder.iterdir():
+        if entry.name == ".DS_Store" and not entry.is_symlink() and entry.is_file():
+            continue
+        yield entry
+
+
+def digest(path, *, legacy=False):
     """Hash a parked original without following links into other directories."""
     result = hashlib.sha256()
 
@@ -56,7 +83,7 @@ def digest(path):
             content = ["dir"]
         result.update(json.dumps([str(item.relative_to(path)), content]).encode())
         if content == ["dir"]:
-            for child in sorted(item.iterdir()):
+            for child in sorted(item.iterdir() if legacy else contents(item)):
                 visit(child)
 
     visit(path)
@@ -103,16 +130,21 @@ def disposable(run, folder, phase):
         or not marker.is_file()
     ):
         return False
-    if {p.name for p in folder.iterdir()} - {OWNER, "session"}:
+    if {p.name for p in contents(folder)} - {OWNER, "session"}:
         return False
     record = json.loads(marker.read_text())
     if not isinstance(record, dict):
         return False
     session_id = record.pop("session_id", None)
+    recorded = record.pop("destination", None)
+    expected = owner(run, folder, phase)
+    del expected["destination"]
     if (
         not isinstance(session_id, list)
         or len(session_id) != 2
-        or record != owner(run, folder, phase)
+        or record != expected
+        or not isinstance(recorded, dict)
+        or not same_destination(run, recorded)
     ):
         return False
     if not os.path.lexists(payload):
@@ -125,22 +157,22 @@ def disposable(run, folder, phase):
         return True
     # Preparation can stop before the journal is complete. At this point
     # there can be log backups and empty destinations, never mod data.
-    for item in payload.iterdir():
+    for item in contents(payload):
         if item.is_symlink():
             return False
         if item.name == "parked-mods" and item.is_dir():
-            if any(item.iterdir()):
+            if any(contents(item)):
                 return False
         elif item.name == "copies" and item.is_dir():
             if any(
-                p.is_symlink() or not p.is_dir() or any(p.iterdir())
-                for p in item.iterdir()
+                p.is_symlink() or not p.is_dir() or any(contents(p))
+                for p in contents(item)
             ):
                 return False
         elif item.name == "log-backup" and item.is_dir():
             if any(
                 p.name not in LOGS or p.is_symlink() or not p.is_file()
-                for p in item.iterdir()
+                for p in contents(item)
             ):
                 return False
         elif item.name != "session.json" or not item.is_file():
@@ -157,7 +189,7 @@ def cleanup(run):
                 if disposable(run, folder, phase):
                     shutil.rmtree(folder)
                     release.say(f"Removed interrupted run's temporary folder {folder}")
-            except (OSError, ValueError, release.Failure) as exc:
+            except (OSError, ValueError, KeyError, TypeError, release.Failure) as exc:
                 release.say(f"Leaving temporary folder {folder}: {exc}")
 
 
@@ -188,8 +220,9 @@ def start(run, move, names):
     return root
 
 
-def read_record(run, root, *, restored=False):
-    path = root / "session.json"
+def read_record(run, root, *, restored=False, interrupted=False):
+    restoring = root / "restoring.json"
+    path = restoring if os.path.lexists(restoring) else root / "session.json"
     for folder in (root, root / "parked-mods", root / "copies", root / "log-backup"):
         require(
             folder.is_dir() and not folder.is_symlink(),
@@ -199,14 +232,14 @@ def read_record(run, root, *, restored=False):
         path.is_file() and not path.is_symlink(), f"Missing recovery record at {path}"
     )
     require(
-        {p.name for p in root.iterdir()}
-        == {"session.json", "parked-mods", "copies", "log-backup"},
+        {p.name for p in contents(root)}
+        == {path.name, "parked-mods", "copies", "log-backup"},
         f"Unexpected files in {root}",
     )
     try:
         record = json.loads(path.read_text())
         require(
-            all(record[k] == v for k, v in destination(run).items()),
+            same_destination(run, record),
             f"Recovery at {root} belongs to different Mods or Logs folders",
         )
         copies, parked, originals = (
@@ -228,7 +261,7 @@ def read_record(run, root, *, restored=False):
             ("log-backup", originals),
         ):
             require(
-                {p.name for p in (root / part).iterdir()} <= names.keys(),
+                {p.name for p in contents(root / part)} <= names.keys(),
                 f"Unexpected files in {root / part}",
             )
         for name, expected in originals.items():
@@ -243,46 +276,80 @@ def read_record(run, root, *, restored=False):
             # The final rename happens after every original is back. A later
             # install may replace it, so inspect only the disposable session.
             require(
-                not any((root / "parked-mods").iterdir()), f"Parked originals in {root}"
+                not any(contents(root / "parked-mods")), f"Parked originals in {root}"
             )
         for name, (original, checksum) in parked.items():
             if restored:
                 continue
             saved = root / "parked-mods" / name
-            source = saved if os.path.lexists(saved) else run.mods_dir / name
+            moved = os.path.lexists(saved)
+            source = saved if moved else run.mods_dir / name
+            # New journals mark the start of restoration before returning any
+            # originals. An unmoved original may have been edited after a crash.
+            untouched = (
+                interrupted
+                and not moved
+                and path != restoring
+                and "install_id" in record
+            )
             require(
                 os.path.lexists(source)
                 and identity(source) == original
-                and digest(source) == checksum,
+                and (
+                    untouched
+                    or digest(source) == checksum
+                    or (
+                        "install_id" not in record
+                        and digest(source, legacy=True) == checksum
+                    )
+                ),
                 f"Missing or changed original: {source}",
             )
+        active = []
         for name, expected in copies.items():
             saved = root / "copies" / name
-            source = (
-                saved if restored or os.path.lexists(saved) else run.mods_dir / name
-            )
+            source = saved
+            if not os.path.lexists(saved):
+                if restored:
+                    continue
+                source = run.mods_dir / name
+                if not os.path.lexists(source):
+                    continue  # A disposable copy was removed by hand.
+                if name in parked and identity(source) == parked[name][0]:
+                    continue  # Its same-named original is already back.
+                active.append(name)
             require(
-                os.path.lexists(source)
+                source.is_dir()
                 and identity(source) == expected
                 and not source.is_symlink(),
                 f"Test copy replaced: {source}",
             )
-        return copies, parked, originals
+        return path, active, parked, originals
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise release.Failure(f"Invalid recovery record: {path}") from exc
 
 
-def restore(run):
+def restore(run, *, interrupted=False):
     """Repeatable after interruption, including an interruption during restoration."""
     root = location(run)
-    copies, parked, originals = read_record(run, root)
-    for name in copies:
-        target = root / "copies" / name
-        if not os.path.lexists(target):
-            (run.mods_dir / name).rename(target)
+    path, active, parked, originals = read_record(run, root, interrupted=interrupted)
+    if path.name == "session.json":
+        path.rename(root / "restoring.json")
+    for name in active:
+        (run.mods_dir / name).rename(root / "copies" / name)
+    # A later invocation cannot distinguish test output from work done after
+    # the crash. Keep live logs before replacing them, and retain the journal
+    # with its staged copies once the parked originals have all been returned.
+    keep = None
+    if interrupted:
+        keep = Path(tempfile.mkdtemp(dir=root.parent, prefix=".rimworld-recovered-"))
+        release.say(f"Keeping interrupted run's logs and copies in {keep}")
     for name in LOGS:
         log = run.logs / name
-        require(not log.is_symlink(), f"Linked player log: {log}")
+        if os.path.lexists(log):
+            require(log.is_file() and not log.is_symlink(), f"Unsafe player log: {log}")
+            if keep:
+                shutil.copy2(log, keep / name)
         if name in originals:
             with tempfile.NamedTemporaryFile(dir=run.logs, delete=False) as tmp:
                 temp = Path(tmp.name)
@@ -301,6 +368,9 @@ def restore(run):
                 not os.path.lexists(target), f"Cannot put {saved} back over {target}"
             )
             saved.rename(target)
-    # Once all originals are back, an interruption can leave only disposable files.
-    with scratch(run, "restored") as target:
-        root.rename(target)
+    if keep:
+        root.rename(keep / "session")
+    else:
+        # Once all originals are back only disposable test files remain.
+        with scratch(run, "restored") as target:
+            root.rename(target)

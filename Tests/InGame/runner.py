@@ -107,7 +107,10 @@ def stop(process, measure):
         except ProcessLookupError:
             pass
         if not wait_game(process, 5, measure):
-            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # Exited between the wait and the signal. Still reap it.
             require(wait_game(process, 5, measure), "RimWorld did not stop")
 
 
@@ -407,11 +410,21 @@ def execute(run):
         game, _ = workshop.game_line(run.place)
         if any(game[i] != listed[0][0][i] for i in (2, 4, 5)):
             run.changed.add(workshop.GAME_ID)
+        if run.args.package:
+            # A scenario can supply dependencies outside the release group's
+            # explicit extras. Check their sources too, after restoring Mods.
+            for pid, folder in entries(run):
+                current = workshop.folder_sum(folder) if folder.is_dir() else ""
+                if current != run.digests.get(pid.lower()):
+                    run.changed.add(pid.lower())
+        if run.changed:
             write_list(run.results / "mods.tsv", listed, run.changed)
         if differ:
             say(f"WARNING: versions differ from last tested: {', '.join(differ)}")
         if run.changed:
             say(f"WARNING: changed during the run: {', '.join(sorted(run.changed))}")
+            if run.args.package:
+                return 1
         if run.args.record_mods and not status:
             return workshop.record_results(run.proj, run.results)
         return status

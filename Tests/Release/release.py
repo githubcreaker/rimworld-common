@@ -4,10 +4,10 @@ how, and how to use it in another mod's repository: the mod's own settings are i
 
 From the repository root, with Python 3.11 or later and nothing to install:
 
-    python3 <this folder>/release.py check [--commit REV | --worktree]
-    python3 <this folder>/release.py qualify --out DIR [--commit REV | --worktree] [--only GROUP ...] [--no-game]
+    python3 -I ../rimworld-common/Tests/run.py release check [--commit REV | --worktree]
+    python3 -I ../rimworld-common/Tests/run.py release qualify --out DIR [--commit REV | --worktree] [--only GROUP ...] [--no-game]
         [--workshop DIR]
-    python3 <this folder>/release.py verify --report DIR/release-report.json
+    python3 -I ../rimworld-common/Tests/run.py release verify --report DIR/release-report.json
     python3 -m unittest discover -s <this folder>      (this tool's own tests)
 
 check reads a commit, HEAD unless --commit names another, in a clone made for it, so edits not committed play no part:
@@ -79,6 +79,8 @@ NAMED_FILES = (
 TOOL_FILES = ("release.py", "xmlcheck.py")
 REPORT = "release-report.json"
 INVENTORY = "inventory.txt"
+MOD_FIELDS = ("package_id", "source", "version", "updated", "steam_version", "sha256")
+CHANGED_IN_RUN = "changed during the run"
 # The first line of the test runner's outcomes.tsv. RELEASE.md here says what each column holds.
 OUTCOMES_HEADER = (
     "config\tscenario\toutcome\tchecks\tearly_errors\tmods\tskipped\tproblems"
@@ -1758,21 +1760,51 @@ def contradictions(
     return found
 
 
+def input_problems(group, results):
+    """Reject mid-run changes, independently of differences from earlier runs."""
+    path = Path(results) / "mods.tsv"
+    if not path.exists():
+        return []  # Custom runners need only provide outcomes.tsv.
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        return [f"{group.name}: could not read {path}: {exc}"]
+    header = (*MOD_FIELDS, "status")
+    if not lines or lines[0] != "\t".join(header):
+        return [f"{group.name}: invalid header in {path}"]
+    problems = []
+    for line in lines[1:]:
+        fields = line.split("\t")
+        if len(fields) != len(header):
+            problems.append(f"{group.name}: invalid row in {path}")
+        elif fields[-1].startswith(CHANGED_IN_RUN):
+            problems.append(f"{group.name}: {fields[0]} {CHANGED_IN_RUN}")
+    return problems
+
+
 def outcome_problems(tests, group, results, package_id, others=()):
     """What the runner's outcomes.tsv says of a group: one passed run of each of its configurations' scenarios, each
     consistent with what it should have loaded, and only expected skips. others are the mods a launch may load
     besides its group's and the runner's: the mod's dependencies. Returns the runs, the skips and the problems."""
-    problems = []
+    problems = input_problems(group, results)
     runs, skips = [], []
     table = Path(results) / "outcomes.tsv"
     if not table.exists():
-        return runs, skips, [f"{group.name}: the test runner wrote no {table}"]
-    lines = table.read_text(encoding="utf-8").splitlines()
+        return (
+            runs,
+            skips,
+            problems + [f"{group.name}: the test runner wrote no {table}"],
+        )
+    try:
+        lines = table.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        return runs, skips, problems + [f"{group.name}: could not read {table}: {exc}"]
     if not lines or lines[0] != OUTCOMES_HEADER:
         return (
             runs,
             skips,
-            [
+            problems
+            + [
                 f"{group.name}: {table} doesn't start with the line RELEASE.md gives for it"
             ],
         )
@@ -2217,6 +2249,43 @@ def read_file(path, what):
         raise Failure(f"can't read {what}, {path}: {e.strerror}") from None
 
 
+def evidence_problems(report, config, out):
+    """Compare the report to the committed test matrix and archived results."""
+    tests = config.tests
+    entries = report.get("tests")
+    if tests is None:
+        return [] if entries is None else ["unexpected test groups in the report"]
+    if not isinstance(entries, dict) or set(entries) != {g.name for g in tests.groups}:
+        return ["the report doesn't cover exactly the configured test groups"]
+    problems = []
+    for group in tests.groups:
+        entry = entries[group.name]
+        evidence = f"tests/{group.name}"
+        if (
+            not isinstance(entry, dict)
+            or type(entry.get("exit")) is not int
+            or entry["exit"] != 0
+            or entry.get("problems") != []
+            or entry.get("configs") != list(group.configs)
+            or entry.get("evidence") != evidence
+        ):
+            problems.append(
+                f"{group.name}: missing or unsuccessful group in the report"
+            )
+            continue
+        runs, skips, found = outcome_problems(
+            tests,
+            group,
+            out / evidence / "results",
+            config.package_id,
+            dependencies(config),
+        )
+        problems.extend(found)
+        if runs != entry.get("runs") or skips != entry.get("skips"):
+            problems.append(f"{group.name}: archived results disagree with the report")
+    return problems
+
+
 def command_verify(args):
     root = repository_root()
     path = Path(args.report).resolve()
@@ -2228,11 +2297,20 @@ def command_verify(args):
     if not isinstance(report, dict):
         raise Failure(f"{path} isn't a report qualify wrote")
     problems = []
-    if not report.get("eligible"):
-        problems.append(
-            "the report isn't eligible to publish: "
-            + "; ".join(report.get("not_eligible_because", []))
-        )
+    reasons = report.get("not_eligible_because")
+    if (
+        report.get("eligible") is not True
+        or report.get("snapshot") is not False
+        or report.get("problems") != []
+        or reasons != []
+    ):
+        say("FAILED: the report isn't eligible to publish")
+        if report.get("snapshot"):
+            say("A working-tree snapshot cannot be verified for publication.")
+        if isinstance(reasons, list):
+            for reason in reasons:
+                say(f"  {reason}")
+        return 1
     commit, tag, version = (
         report.get("commit"),
         report.get("tag"),
@@ -2252,6 +2330,7 @@ def command_verify(args):
         raise Failure(
             f"can't read the settings of the report's commit, {commit}: {e}"
         ) from None
+    problems += evidence_problems(report, config, out)
     if config.tag_for(version) != tag:
         problems.append(
             f"the report's tag, {tag}, isn't the one {config.where} gives for {version}"

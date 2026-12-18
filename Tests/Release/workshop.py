@@ -65,12 +65,12 @@ from release import Failure, say
 APP_ID = 294100
 GAME_ID = "ludeon.rimworld"
 GAME_SOURCE = f"steam {APP_ID}"
-MOD_FIELDS = ("package_id", "source", "version", "updated", "steam_version", "sha256")
+MOD_FIELDS = release.MOD_FIELDS
 MOD_HEADER = "\t".join(MOD_FIELDS)
 LIST_HEADER = MOD_HEADER + "\tstatus"
 # The status a runner gives a mod in its list when the version its launches loaded isn't the one listed, as when
 # Steam updated it during the run: record leaves it out.
-CHANGED_IN_RUN = "changed during the run"
+CHANGED_IN_RUN = release.CHANGED_IN_RUN
 STEAM_DEFAULT = Path.home() / "Library/Application Support/Steam/steamapps"
 
 
@@ -329,7 +329,7 @@ def mod_line(places, package_id, folder, record=None):
 def read_text(path):
     """A file's text, or None where it is missing."""
     try:
-        return Path(path).read_text(encoding="utf-8")
+        return Path(path).read_bytes().decode("utf-8")
     except FileNotFoundError:
         return None
 
@@ -506,7 +506,7 @@ def project(root=None):
     relative = release.config_path(root)
     path = root / relative
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8")
     except FileNotFoundError:
         raise Failure(
             f"there is no {relative}; RELEASE.md, beside workshop.py, says what it holds"
@@ -1537,7 +1537,7 @@ def checked_edit(proj, new_text, want):
 
 def add_to_settings(proj, group, configs, mods):
     """release.toml with mods added to a group, at its end, or in a new group after the last one."""
-    lines = proj.text.split("\n")
+    lines = proj.text.replace("\r\n", "\n").split("\n")
     data = tomllib.loads(proj.text)
     entries = [
         {"workshop_id": m.workshop_id, "package_id": m.package_id, "name": m.name}
@@ -1601,7 +1601,7 @@ def add_to_settings(proj, group, configs, mods):
 def remove_from_settings(proj, item, group=None):
     """release.toml without an item in a group, or in any group; a group left with no mods goes. Returns the text,
     the settings and the names of the groups it left and of those it removed."""
-    lines = proj.text.split("\n")
+    lines = proj.text.replace("\r\n", "\n").split("\n")
     data = tomllib.loads(proj.text)
     blocks = group_blocks(lines)
     groups = proj.tests.groups
@@ -1696,6 +1696,17 @@ def replace_files(changes):
     as it was read, with SIGINT, SIGTERM and SIGHUP held back until it has noted the file as replaced. If anything
     stops it, those signals included, it puts back the files it replaced, but for one edited since, which it leaves
     and names. A SIGKILL or a crash can still leave some replaced."""
+    # Compare and roll back exact bytes, including the original line endings.
+    changes = [
+        (
+            path,
+            old,
+            new.replace("\r\n", "\n").replace("\n", "\r\n")
+            if old and "\r\n" in old and new
+            else new,
+        )
+        for path, old, new in changes
+    ]
     check_unchanged(changes)
     temps, done = [], []
     try:
@@ -2336,7 +2347,7 @@ def main(argv=None):
         command.add_argument(
             "--groups",
             action="store_true",
-            help="with --mod or --base, list the base mods and every group's mods too",
+            help="with --mod or --base, include base, scenario and group mods too",
         )
     commands.choices["list"].add_argument(
         "--out", required=True, help="the file to write the list in"

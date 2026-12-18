@@ -13,6 +13,10 @@ import release
 from release import LOCK, Failure, git, git_text, say
 
 
+class Unavailable(Failure):
+    """The launcher could not obtain the requested commit to check it."""
+
+
 def selected_pin(root, args):
     """The report identifies a mod commit. Only that commit can identify its tools."""
     if args.command == "verify":
@@ -20,6 +24,12 @@ def selected_pin(root, args):
             report = json.loads(release.read_file(args.report, "the report"))
         except ValueError:
             return None  # Let verify diagnose an invalid report.
+        if isinstance(report, dict) and report.get("snapshot") is True:
+            # Snapshot commits exist only inside the qualification workspace.
+            # They can never be published, even if their object still exists.
+            raise Failure(
+                "Cannot verify a working-tree snapshot. Qualify a committed revision"
+            )
         commit = report.get("commit") if isinstance(report, dict) else None
         if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit):
             raise Failure(f"{args.report} does not name a full mod commit")
@@ -119,9 +129,9 @@ def fetch(staged, revision):
             timeout=120,
         )
     except subprocess.TimeoutExpired:
-        raise Failure("Timed out fetching the pinned common commit") from None
+        raise Unavailable("Timed out fetching the pinned common commit") from None
     if result.returncode:
-        raise Failure(
+        raise Unavailable(
             "Cannot fetch the pinned common commit. Check rimworld-common's origin and revision"
         )
 
@@ -170,6 +180,7 @@ def launch(args, argv):
         say(f"PROBLEM {LOCK} differs from the shared tools: invalid commit header")
         return 1
     revision = header[1].decode("ascii")
+    local = False
     if release.common_revision() == revision:
         try:
             current = release.fingerprint().encode()
@@ -179,17 +190,28 @@ def launch(args, argv):
             if current != pin:
                 say(f"PROBLEM {LOCK} differs from the shared tools at {revision}")
                 return 1
-            return None
+            if args.command != "qualify":
+                return None
+            local = True
     try:
-        target = checkout(revision, pin)
+        target = release.COMMON.parent if local else checkout(revision, pin)
         # -B still reads bytecode and a nested -I runner ignores PYTHON*
         # variables. Run only committed files, even for older pinned runners.
         with tempfile.TemporaryDirectory(prefix="rimworld-common-") as temp:
             tools = release.clone(target, revision, Path(temp) / "common").dir
             verify_checkout(tools, pin)
             say(f"Using pinned rimworld-common {revision} from {target}")
-            command = [sys.executable, "-I", "-B", tools / "Tests/run.py", "release"]
+            # A matching checkout is still mutable during a long qualification.
+            # Enter this revision's verified release module once, without
+            # recursively launching more clones. Older pins own their dispatch.
+            command = [sys.executable, "-I", "-B"]
+            if local:
+                command.append(str(tools / "Tests/Release/release.py"))
+            else:
+                command.extend([str(tools / "Tests/run.py"), "release"])
             return subprocess.call([*command, *child_argv(args, argv)])
+    except Unavailable as exc:
+        raise Failure(f"Cannot use {LOCK} revision {revision}: {exc}") from None
     except (OSError, Failure) as exc:
         say(f"PROBLEM Cannot use {LOCK} revision {revision}: {exc}")
         return 1

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Checks the XML of a RimWorld mod's repository, without the game. XML.md here says what it checks, and how to use it
-in another mod's repository: it is one file, with nothing to install but Python 3.9 or later.
+"""Check a mod's XML without the game. See XML.md for the rules.
+
+The shared dispatcher uses Python 3.11 or later and reads the mod and project
+paths from release.toml. The standalone script needs only Python 3.9 or later.
 
 From the repository's root:
 
+    python3 -I ../rimworld-common/Tests/run.py xml [PATH ...]
     python3 xmlcheck.py [--mod DIR] [--version-file FILE ...] [PATH ...]
 
 With no PATH it checks every file git lists, committed or not, except those git ignores (every file under the current

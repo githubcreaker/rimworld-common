@@ -16,6 +16,18 @@ def main(argv):
     proj = workshop.project(Path.cwd())
     config, tests = proj.config, proj.tests
     run = Run(proj, ["--plan"])
+    if "{common}/run.py" in tests.runner:
+        # Check the expanded dispatcher and subcommand. The last argument
+        # in this command is normally "game", not a path in the mod.
+        command = release.runner_command(
+            tests, tests.groups[0], [], "package", "inventory", "work"
+        )
+        index = tests.runner.index("{common}/run.py")
+        tool = release.COMMON / "run.py"
+        require(
+            tool.is_file() and command[index : index + 2] == [str(tool), "game"],
+            "The shared tests.runner must invoke {common}/run.py game",
+        )
     for path in [
         *(f"{config.folder}/{file}" for file in config.files),
         *config.copies.values(),
@@ -56,9 +68,24 @@ def main(argv):
         (next(iter(tests.configs)),),
         [release.Mod(item, "probe.example", "Probe")],
     )
-    restored, _, _, removed = workshop.remove_from_settings(
-        replace(proj, text=text, config=edited), item, probe
-    )
+    # The extra group lets us also exercise every real removal in memory,
+    # even in a project whose only group would otherwise disappear.
+    temporary = replace(proj, text=text, config=edited)
+    for group in tests.groups:
+        for mod in group.mods:
+            _, changed, _, _ = workshop.remove_from_settings(
+                temporary, mod.workshop_id, group.name
+            )
+            require(
+                not any(
+                    m.workshop_id == mod.workshop_id
+                    for g in changed.tests.groups
+                    if g.name == group.name
+                    for m in g.mods
+                ),
+                f"Could not remove {mod.name} from {group.name}",
+            )
+    restored, _, _, removed = workshop.remove_from_settings(temporary, item, probe)
     require(
         removed == [probe] and tomllib.loads(restored) == tomllib.loads(proj.text),
         "Editing a temporary group would change other settings",

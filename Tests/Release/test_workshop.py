@@ -744,6 +744,24 @@ class Recording(Steamless):
 
 
 class Settings(Steamless):
+    def test_workshop_edits_preserve_crlf_settings_and_version_records(self):
+        path = self.root / self.proj.settings_path
+        path.write_bytes(SETTINGS.replace("\n", "\r\n").encode())
+        proj = workshop.project(self.root)
+        new, _ = workshop.add_to_settings(
+            proj, "pair", (), [release.Mod("444", "New.Mod", "New")]
+        )
+        tested = proj.tested_path
+        old = "header\r\nold\r\n"
+        write(tested, old)
+        workshop.replace_files([(path, proj.text, new), (tested, old, "header\nnew\n")])
+        self.assertEqual(tested.read_bytes(), b"header\r\nnew\r\n")
+        self.assertEqual(path.read_bytes(), new.replace("\n", "\r\n").encode())
+        updated = workshop.project(self.root)
+        removed, *_ = workshop.remove_from_settings(updated, "444")
+        workshop.replace_files([(path, updated.text, removed)])
+        self.assertEqual(path.read_bytes(), proj.text.encode())
+
     def groups(self, config):
         return {g.name: [m.workshop_id for m in g.mods] for g in config.tests.groups}
 

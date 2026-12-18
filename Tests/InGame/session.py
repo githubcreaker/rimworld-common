@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack, contextmanager
 
@@ -200,6 +201,47 @@ def build(run):
         )
 
 
+def flock(stack, folder, *, srl=False):
+    # Same Room Lovin' uses macOS lockf on a persistent file. Never unlink it:
+    # another process may already have opened the same inode.
+    if srl:
+        path = folder / ".srl-ingame-tests.lock"
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    else:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    stack.callback(os.close, fd)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Failure(f"Another run owns {folder}") from None
+
+
+@contextmanager
+def legacy_guard(path):
+    """Block the shell runners' mkdir under our exclusive directory lock."""
+    marker = b"rimworld-common legacy guard\n"
+    if not exists(path):
+        # Publish a complete file atomically. A killed common process leaves
+        # a recognizable guard, distinct from a shell runner's lock directory.
+        with tempfile.NamedTemporaryFile(dir=path.parent) as temp:
+            temp.write(marker)
+            temp.flush()
+            try:
+                os.link(temp.name, path)
+            except FileExistsError:
+                raise Failure(f"Another runner acquired {path}") from None
+    require(
+        not path.is_symlink() and path.is_file() and path.read_bytes() == marker,
+        f"Unfinished run at {path}. Restore it with the original runner first",
+    )
+    owned = recovery.identity(path)
+    try:
+        yield
+    finally:
+        if exists(path) and recovery.identity(path) == owned:
+            path.unlink()
+
+
 @contextmanager
 def locked(run):
     require(
@@ -216,13 +258,27 @@ def locked(run):
     )
     run.work.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
-        for folder in dict.fromkeys(
-            (run.place.rimworld.resolve(), run.mods_dir.resolve(), run.logs, run.work)
-        ):
+        install = run.place.rimworld.resolve()
+        mods = run.mods_dir.resolve()
+        for folder in dict.fromkeys((install, mods, run.logs, run.work)):
+            # Take the directory lock before recognizing a stale common guard.
+            # Never put a lock directory where RimWorld enumerates mods.
+            with workshop.shielded():
+                flock(stack, folder)
+                if folder in (mods, run.logs, run.work):
+                    flock(stack, folder, srl=True)
+                guards = set()
+                if folder != mods:
+                    for name in (".mlrtest-lock", ".owtest-lock"):
+                        guard = folder / name
+                        stack.enter_context(legacy_guard(guard))
+                        guards.add(guard)
             for legacy in [
                 *folder.glob(".*test-lock"),
                 *folder.glob(".*-ingame-tests.pending"),
             ]:
+                if legacy in guards:
+                    continue
                 raise Failure(
                     f"Unfinished run at {legacy}. Restore it with the original runner first"
                 )
@@ -230,22 +286,13 @@ def locked(run):
             require(
                 not exists(lock), f"Old runner lock at {lock}. Check its owner file"
             )
-            # The kernel releases these locks even after SIGKILL. RimWorld
-            # enumerates hidden subfolders of Mods as if they were mods.
-            with workshop.shielded():
-                fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
-                stack.callback(os.close, fd)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    raise Failure(f"Another run owns {folder}") from None
         require(
             not workshop.game_running(), "RimWorld is running. Quit it before testing"
         )
         if exists(recovery.location(run)):
             say(f"Restoring interrupted run from {recovery.location(run)}")
             with workshop.shielded():
-                recovery.restore(run)
+                recovery.restore(run, interrupted=True)
         recovery.cleanup(run)
         for path in (
             run.work / "log-backup",

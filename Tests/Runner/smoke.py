@@ -104,14 +104,15 @@ def main(args):
             cwd=repo,
             env=env,
         )
+        lock = ".srl-ingame-tests.lock"
         require(
             (old / "notes").read_text() == "original"
-            and list((app / "Mods").iterdir()) == [old],
+            and set((app / "Mods").iterdir()) == {old, old.parent / lock},
             "Mods was not restored",
         )
         require(
             (logs / "Player.log").read_text() == "original log"
-            and len(list(logs.iterdir())) == 1,
+            and set(logs.iterdir()) == {logs / "Player.log", logs / lock},
             "Logs were not restored",
         )
         if not (out / release.REPORT).is_file():
