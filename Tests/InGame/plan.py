@@ -140,7 +140,7 @@ class Run:
         self.profile = p = table(
             proj.profile,
             proj.profile_path,
-            "prefix dll_field mod_folder work timeout local overlays defaults scenario workshop settings hooks "
+            "prefix dll_field mod_folder work timeout exit_grace local overlays defaults scenario workshop settings hooks "
             "layout log_format installed_dlcs use_mod_flag ignore_workshop_duplicates check_mod_order shared_properties",
         )
         require(
@@ -199,6 +199,7 @@ class Run:
             "timeout", 300
         )
         self.start_timeout = os.environ.get(self.prefix + "_TEST_START_TIMEOUT") or 120
+        self.exit_grace = p.get("exit_grace", 15)
         default_work = p.get("work", proj.config.package.lower() + "-ingame-tests")
         require(
             isinstance(default_work, str) and release.NAME.fullmatch(default_work),
@@ -355,6 +356,10 @@ class Run:
             ["default"] if "default" in self.configs else list(self.configs)
         )
         self.call("prepare", self)
+        require(
+            type(self.exit_grace) is int and self.exit_grace > 0,
+            "exit_grace must be a positive whole number of seconds",
+        )
         for val in (self.timeout, self.start_timeout):
             require(
                 re.fullmatch(r"[1-9][0-9]*", str(val)),

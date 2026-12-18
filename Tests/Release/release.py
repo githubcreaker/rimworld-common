@@ -644,19 +644,19 @@ def embedded(root):
     return HERE.is_relative_to(root) and (HERE / CONFIG).is_file()
 
 
-def common_hashes():
+def common_hashes(common=COMMON):
     """Executable files in the shared toolchain. Mod-specific inputs belong to the mod commit."""
     return {
-        path.relative_to(COMMON).as_posix(): sha256(path.read_bytes())
-        for folder in (COMMON, HERE, COMMON / "InGame", COMMON / "Deploy")
+        path.relative_to(common).as_posix(): sha256(path.read_bytes())
+        for folder in (common, common / "Release", common / "InGame", common / "Deploy")
         for path in sorted(folder.iterdir())
         if path.suffix in (".py", ".sh", ".targets")
         and not path.name.startswith(("test_", "__"))
     }
 
 
-def common_revision():
-    root = COMMON.parent
+def common_revision(common=COMMON):
+    root = common.parent
     if not (root / ".git").exists():
         return None
     try:
@@ -671,13 +671,13 @@ def pin_text(revision, hashes):
     )
 
 
-def fingerprint():
+def fingerprint(common=COMMON):
     """Only pin a revision whose checkout can reproduce these exact tools."""
-    revision = common_revision()
+    revision = common_revision(common)
     if not revision:
         raise Failure("Commit rimworld-common before pinning a revision")
-    root = COMMON.parent
-    hashes = common_hashes()
+    root = common.parent
+    hashes = common_hashes(common)
     tracked = set(
         git_text(root, "ls-tree", "-r", "--name-only", revision, "Tests").splitlines()
     )
@@ -2360,7 +2360,7 @@ def command_verify(args):
     return 0
 
 
-def main(argv=None):
+def main(argv=None, *, launcher=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("check", "qualify"):
@@ -2409,6 +2409,10 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     try:
+        if launcher is not None:
+            status = launcher(args, argv)
+            if status is not None:
+                return status
         return {
             "check": command_check,
             "qualify": command_qualify,

@@ -32,6 +32,7 @@ prefix = "MM"
 mod_folder = "MMTest_MyMod"
 dll_field = "mymod"
 settings = "MyModSettings"
+exit_grace = 15
 
 [local]
 MMTest_Harness = "Harness"
@@ -76,24 +77,25 @@ remove = { parent = "main", mods = ["$extras", "someone.mymodtests"] }
   `{mods}` and `{out}` substitutions.
 - Top-level `layout` selects `flat`, `player` or `per-config` log names.
   `installed_dlcs = true` defaults to installed expansions for local runs.
-  `use_mod_flag = true` independently enables RimWorld's `-mod=` argument
-  for `default` and `all` when the selected DLCs exactly match the installed
-  expansions. RimWorld adds every installed expansion with this flag and
+- `use_mod_flag` defaults to `false`. Set it to `true` to enable RimWorld's
+  `-mod=` argument for `default` and `all` when the selected DLCs match the
+  installed expansions. RimWorld adds every installed DLC with this flag and
   may reorder mods. Other launches, including `--without-dlc`, use the
   generated `ModsConfig.xml` alone.
-  `ignore_workshop_duplicates = true` allows the specific startup error
+- `ignore_workshop_duplicates = true` allows the specific startup error
   for two copies in the Workshop directory. This exception is off by default.
 - The runner checks mod order by default. Same Room Lovin’ uses
   `check_mod_order = false` because the game can apply `loadAfter` to
   `-mod=`. The runner still compares all IDs including duplicates and
   records the actual order. Development builds allow compiler warnings.
   Release builds keep the mod's configured warning policy.
-- When a harness references the mod project, the runner forwards MSBuild
-  properties from `build.command` whose values use `{rimworld}`, `{managed}`
-  or `{harmony}`. To share other values, list their names at the top of the
-  profile, for example `shared_properties = ["EngineVersion"]`. Use one
-  `-p:Name=value` argument per property. The harness owns its output paths
-  and disables deployment.
+- `shared_properties = ["EngineVersion"]` forwards additional MSBuild
+  properties from `build.command` when a harness references the mod project.
+  Put the list at the top of the profile. Its default is empty. Properties
+  using `{rimworld}`, `{managed}` or `{harmony}` are shared automatically.
+  Use one `-p:Name=value` argument per property. The runner ensures that
+  `RimWorldManagedDir` ends in one `/` so a project can append a DLL name
+  directly. The harness owns its output paths and disables deployment.
 
 ## Harness and hooks
 
@@ -131,10 +133,24 @@ rejects startup errors locally and during qualification. Only later errors
 can satisfy its scenario expectations. The default policy warns locally
 about startup errors and blocks qualification.
 
+Hooks can iterate over `records[records.early:]` to match only errors
+after startup. The full list remains available for stricter checks.
+
 For the stand-in, `FAKE_ERRORS` maps harness names to messages. Optional
 `FAKE_ERROR_RULES` entries supply a `message` when all package IDs in
 `requires` are active and none in `excludes` are active. This lets scenarios
-sharing a harness differ by mod or DLC.
+sharing a harness differ by mod or DLC. For example, a hook can supply
+this fixture for a patch that requires Ideology.
+
+```python
+FAKE_ERROR_RULES = [
+    {
+        "requires": ["someone.patch"],
+        "excludes": ["ludeon.rimworld.ideology"],
+        "message": "Ideology patch failed",
+    }
+]
+```
 
 The dispatcher makes the common Python modules available to hooks. For
 standalone type checking in an adopted mod, add the shared `Tests/InGame`
@@ -156,8 +172,11 @@ space. The default is `$TMPDIR/<work>` or `/tmp/<work>`. The examples
 use the same directory names as the original mod scripts.
 `<prefix>_TEST_TIMEOUT` overrides `timeout` (default 300 seconds) and
 `<prefix>_TEST_START_TIMEOUT` limits startup (default 120 seconds).
-The game has up to 15 seconds to exit after a result, within the overall
-timeout. Old Wounds benchmarks collect peak memory even on a forced stop.
+The top-level `exit_grace` setting gives the game up to 15 seconds by
+default to quit after `RESULT`. Set it to a positive whole number of
+seconds in `runner.toml`. A `prepare(run)` hook can set `run.exit_grace`
+for a particular mode, such as a benchmark. The overall timeout still
+applies. Old Wounds benchmarks collect peak memory even on a forced stop.
 
 Each configuration starts with fresh marked `savedata`. The runner accepts
 the original scripts' markers. It keeps logs, screenshots and coverage from
@@ -180,6 +199,12 @@ the shared runner again. Before staging it verifies and restores the pending
 session, even when the new run has another work folder. The recovery folder
 `.rimworld-common-recovery` lives under the install directory or beside
 `Mods` when that directory is on another volume.
+
+With the game closed and the locks held, the next run also cleans up
+abandoned `.rimworld-prepare-*` and `.rimworld-restored-*` folders.
+It checks the runner's ownership marker, directory identities, destinations
+and contents first. Unmarked folders from older runs, links, unexpected
+contents and any parked originals are left in place.
 
 If an original, backup or destination has changed, the runner stops and
 preserves the conflict for inspection. Keep the recovery folder intact.

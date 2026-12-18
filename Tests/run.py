@@ -50,7 +50,9 @@ def main(argv=None):
                 f"no {release.SETTINGS} in {Path.cwd()}. Give --repo with a mod root"
             )
         if args.command == "release":
-            return release.main(args.args)
+            import pinned
+
+            return release.main(args.args, launcher=pinned.launch)
         if args.command == "workshop":
             import workshop
 

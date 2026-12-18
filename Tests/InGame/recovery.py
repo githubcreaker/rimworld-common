@@ -9,12 +9,14 @@ import json
 import os
 import shutil
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import release
 from plan import require
 
 LOGS = ("Player.log", "Player-prev.log")
+OWNER = ".rimworld-common-owner.json"
 
 
 def location(run):
@@ -61,12 +63,112 @@ def digest(path):
     return result.hexdigest()
 
 
+def owner(run, folder, phase):
+    return {
+        "version": 1,
+        "phase": phase,
+        "folder": folder.name,
+        "folder_id": identity(folder),
+        "destination": destination(run),
+    }
+
+
+@contextmanager
+def scratch(run, phase):
+    """Keep the ownership marker outside the journal across either atomic rename."""
+    root = location(run)
+    with tempfile.TemporaryDirectory(
+        dir=root.parent, prefix=f".rimworld-{phase}-"
+    ) as tmp:
+        folder = Path(tmp)
+        payload = folder / "session"
+        if phase == "prepare":
+            payload.mkdir()
+            source = payload
+        else:
+            source = root
+        record = dict(owner(run, folder, phase), session_id=identity(source))
+        (folder / OWNER).write_text(json.dumps(record))
+        yield payload
+
+
+def disposable(run, folder, phase):
+    """Only discard known scratch data. Never discard a parked original."""
+    marker = folder / OWNER
+    payload = folder / "session"
+    if (
+        folder.is_symlink()
+        or not folder.is_dir()
+        or marker.is_symlink()
+        or not marker.is_file()
+    ):
+        return False
+    if {p.name for p in folder.iterdir()} - {OWNER, "session"}:
+        return False
+    record = json.loads(marker.read_text())
+    if not isinstance(record, dict):
+        return False
+    session_id = record.pop("session_id", None)
+    if (
+        not isinstance(session_id, list)
+        or len(session_id) != 2
+        or record != owner(run, folder, phase)
+    ):
+        return False
+    if not os.path.lexists(payload):
+        # A crash on the empty side of the rename left only the marker.
+        return True
+    if payload.is_symlink() or not payload.is_dir() or session_id != identity(payload):
+        return False
+    if phase == "restored":
+        copies, _, _ = read_record(run, payload)
+        return (
+            not any((payload / "parked-mods").iterdir())
+            and {p.name for p in (payload / "copies").iterdir()} == copies.keys()
+        )
+    # Preparation can stop before the journal is complete. At this point
+    # there can be log backups and empty destinations, never mod data.
+    for item in payload.iterdir():
+        if item.is_symlink():
+            return False
+        if item.name == "parked-mods" and item.is_dir():
+            if any(item.iterdir()):
+                return False
+        elif item.name == "copies" and item.is_dir():
+            if any(
+                p.is_symlink() or not p.is_dir() or any(p.iterdir())
+                for p in item.iterdir()
+            ):
+                return False
+        elif item.name == "log-backup" and item.is_dir():
+            if any(
+                p.name not in LOGS or p.is_symlink() or not p.is_file()
+                for p in item.iterdir()
+            ):
+                return False
+        elif item.name != "session.json" or not item.is_file():
+            return False
+    return True
+
+
+def cleanup(run):
+    """Best effort after active recovery, while the game directories are locked."""
+    parent = location(run).parent
+    for phase in ("prepare", "restored"):
+        for folder in parent.glob(f".rimworld-{phase}-*"):
+            try:
+                if disposable(run, folder, phase):
+                    shutil.rmtree(folder)
+                    release.say(f"Removed interrupted run's temporary folder {folder}")
+            except (OSError, ValueError, release.Failure) as exc:
+                release.say(f"Leaving temporary folder {folder}: {exc}")
+
+
 def start(run, move, names):
     """Prepare originals and empty destinations before publishing the recovery folder."""
     root = location(run)
     require(not os.path.lexists(root), f"Existing recovery folder: {root}")
-    temp = Path(tempfile.mkdtemp(dir=root.parent, prefix=".rimworld-prepare-"))
-    try:
+    with scratch(run, "prepare") as temp:
         copies = temp / "copies"
         copies.mkdir()
         (temp / "parked-mods").mkdir()
@@ -86,9 +188,6 @@ def start(run, move, names):
             record["copies"][name] = identity(copies / name)
         (temp / "session.json").write_text(json.dumps(record))
         temp.rename(root)
-    finally:
-        if temp.exists():
-            shutil.rmtree(temp)
     return root
 
 
@@ -196,7 +295,5 @@ def restore(run):
             )
             saved.rename(target)
     # Once all originals are back, an interruption can leave only disposable files.
-    with tempfile.TemporaryDirectory(
-        dir=root.parent, prefix=".rimworld-restored-"
-    ) as done:
-        root.rename(Path(done) / "finished")
+    with scratch(run, "restored") as target:
+        root.rename(target)

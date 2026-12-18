@@ -17,8 +17,6 @@ import workshop
 from plan import DLCS, Run, input_file, require
 from release import say
 
-EXIT_GRACE = 15
-
 
 def write_xml(path, root):
     ET.indent(root)
@@ -177,8 +175,10 @@ def play(run, launch):
                         reached or f"{flag}run={run_id}" in text
                     ):
                         result_at = elapsed
-                if result_at is not None and elapsed - result_at >= EXIT_GRACE:
-                    reason = f"the game did not exit within {EXIT_GRACE} s after RESULT"
+                if result_at is not None and elapsed - result_at >= run.exit_grace:
+                    reason = (
+                        f"the game did not exit within {run.exit_grace} s after RESULT"
+                    )
                     break
                 if elapsed >= int(run.timeout):
                     reason = f"the game was stopped after {run.timeout}s"

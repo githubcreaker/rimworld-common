@@ -23,10 +23,26 @@ too. A snapshot cannot be the commit named by an existing version tag.
 
 The first line of `Tests/Release/common.sha256` is `# commit <full SHA>`.
 The remaining lines are SHA-256 checksums relative to the shared `Tests`
-directory. The release check verifies both the revision and the files.
-A missing pin produces a warning and
-blocks eligibility. A mismatch fails the check. See the [adoption
-instructions](../../README.md#adopt-the-framework-in-one-mod).
+directory. The launcher reads this file from the mod's HEAD, selected
+`--commit` or `--worktree` for both `check` and `qualify`. For `verify` it
+reads the pin from the mod commit named in the report. A missing pin
+produces a warning and blocks eligibility. The [adoption instructions](../../README.md#adopt-the-framework-in-one-mod)
+explain how to review and update a pin.
+
+The launcher uses the current common checkout when it matches the pin
+and its `Tests/` tree is clean. Otherwise it looks for a detached checkout
+in `~/Library/Caches/rimworld-common/<commit>` on macOS or
+`$XDG_CACHE_HOME/rimworld-common/<commit>` elsewhere (default
+`~/.cache/rimworld-common/<commit>`). Set `RIMWORLD_COMMON_CACHE` to choose
+another parent directory. The first use takes the commit from the local
+common repository if available, then tries that repository's `origin` if
+the commit is missing. Subsequent runs can reuse the checkout offline.
+
+The launcher verifies the exact revision, clean `Tests/` tree and complete
+pin before running cached tools. If the revision is unavailable or the
+checks fail, the command stops. It leaves a damaged cache entry in place
+for inspection. Move that entry aside to let the next run recreate it.
+The `fingerprint` command always checks the current development checkout.
 
 The following checks run before a build.
 
@@ -240,10 +256,13 @@ python3 -I "$common" workshop unsubscribe ITEM
   dependencies. Supply each `--config` for a new group. For dependencies
   supplied by the runner, the planner checks the proposed group in every
   scenario, including removal launches. It runs the profile's trusted
-  planning hooks with the full set of extra mods. A scenario that omits
-  every alternative blocks the edit and identifies the affected launch.
-  A legacy runner without a profile can only guarantee the tested mod and
-  its base mods during launches with the tested mod.
+  planning hooks with the full set of extra mods. If any launch lacks a
+  dependency, the planner looks for an ordinary Workshop alternative
+  before blocking the edit. A dependency's Workshop link identifies its
+  primary package only. Other alternatives must be installed or listed in
+  another group. A legacy runner without a profile guarantees group extras
+  in every launch. It guarantees the tested mod and its base mods only
+  during launches with the tested mod.
 - `remove` edits the specified group or all groups. It checks remaining
   dependencies and can drop the last reference from the tested list and
   unsubscribe the item. Use `--keep-subscribed` for an item another project

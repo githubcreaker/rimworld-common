@@ -102,6 +102,7 @@ class External(unittest.TestCase):
         self.root = Path(temp.name).resolve() / "repo with spaces"
         self.root.mkdir()
         self.out = self.root.parent / "output"
+        self.cache = self.root.parent / "shared cache"
         self.common = self.root.parent / "common"
         self.common.mkdir()
         self.revision = repository(
@@ -129,7 +130,11 @@ class External(unittest.TestCase):
                 *args,
             ],
             cwd=self.root.parent,
-            env=dict(os.environ, RIMWORLD_DIR=str(self.root / "no-game")),
+            env=dict(
+                os.environ,
+                RIMWORLD_DIR=str(self.root / "no-game"),
+                RIMWORLD_COMMON_CACHE=str(self.cache),
+            ),
             capture_output=True,
             text=True,
             check=False,
@@ -185,11 +190,38 @@ class External(unittest.TestCase):
         self.assertIn("differs from the shared tools", done.stdout)
         self.assertEqual(self.cli("check", "--worktree").returncode, 0)
 
-    def test_pin_needs_the_commit_even_if_hashes_match(self):
+    def test_pinned_commit_even_if_the_current_tools_have_identical_hashes(self):
         self.prepare(self.pin)
         git(self.common, "commit", "--allow-empty", "-m", "Another revision")
-        self.assertEqual(self.cli("check").returncode, 1)
+        current = git(self.common, "rev-parse", "HEAD")
+        done = self.cli("qualify", "--out", str(self.out))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        cached = self.cache / self.revision
+        self.assertEqual(git(cached, "rev-parse", "HEAD"), self.revision)
+        self.assertEqual(git(self.common, "rev-parse", "HEAD"), current)
+        report = self.out / release.REPORT
+        self.assertEqual(json.loads(report.read_text())["common_commit"], self.revision)
+        git(self.root, "tag", "-a", "-m", "Test release", "v1.0.0")
+        write(self.root / release.LOCK, "bogus")
+        git(self.root, "commit", "-am", "Different mod revision")
+        identity = cached.stat().st_ino
+        for args in (
+            ("verify", "--report", str(report)),
+            ("check", "--commit", "v1.0.0"),
+        ):
+            done = self.cli(*args)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn(self.revision, done.stdout)
+            self.assertEqual(cached.stat().st_ino, identity)
+        self.assertNotEqual(self.cli("check").returncode, 0)
+
+    def test_dirty_development_checkout_is_preserved_and_cannot_be_pinned(self):
+        self.prepare(self.pin)
         self.tool.write_text(self.tool.read_text() + "\n# changed\n")
+        done = self.cli("check", "--worktree")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(self.revision, done.stdout)
+        self.assertTrue(self.tool.read_text().endswith("# changed\n"))
         done = subprocess.run(
             [sys.executable, "-I", self.tool, "fingerprint"],
             check=False,
@@ -197,6 +229,59 @@ class External(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 2)
         self.assertFalse(done.stdout)
+
+    def test_pin_is_taken_from_selected_source_and_checked_in_full(self):
+        self.prepare(self.pin)
+        old = git(self.root, "rev-parse", "HEAD")
+        write(self.common / "Tests/Release/README.md", "A documentation-only change")
+        git(self.common, "add", "Tests/Release/README.md")
+        git(self.common, "commit", "-m", "New common")
+        current = subprocess.check_output(
+            [sys.executable, "-I", self.tool, "fingerprint"]
+        )
+        (self.root / release.LOCK).write_bytes(current)
+        git(self.root, "commit", "-am", "New mod")
+        (self.root / release.LOCK).write_bytes(self.pin + b"unexpected\n")
+        self.assertEqual(self.cli("check").returncode, 0)
+        self.assertFalse(self.cache.exists())
+        self.assertEqual(self.cli("check", "--worktree").returncode, 1)
+        self.assertFalse((self.cache / self.revision).exists())
+        self.assertEqual(self.cli("check", "--commit", old).returncode, 0)
+        self.assertEqual(self.cli("check", "--worktree").returncode, 1)
+
+    def test_cached_code_is_verified_before_it_can_execute(self):
+        self.prepare(self.pin)
+        git(self.common, "commit", "--allow-empty", "-m", "Another revision")
+        self.assertEqual(self.cli("check").returncode, 0)
+        cached = self.cache / self.revision
+        tool = cached / "Tests/run.py"
+        write(tool, 'raise SystemExit("executed altered code")')
+        bad = self.cli("check")
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertNotIn("executed altered code", bad.stderr)
+        self.assertIn("uncommitted changes", bad.stdout)
+        self.assertIn("altered code", tool.read_text())
+
+    def test_unavailable_commit_never_falls_back_to_local_tools(self):
+        missing = "f" * 40
+        self.prepare(self.pin.replace(self.revision.encode(), missing.encode()))
+        git(self.common, "remote", "add", "origin", str(self.root.parent / "missing"))
+        done = self.cli("check")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(missing, done.stdout)
+        self.assertFalse((self.cache / missing).exists())
+
+    def test_missing_local_revision_is_fetched_only_into_cache(self):
+        remote = self.root.parent / "remote"
+        git(self.common, "clone", "--quiet", str(self.common), str(remote))
+        git(remote, "commit", "--allow-empty", "-m", "Remote revision")
+        revision = git(remote, "rev-parse", "HEAD")
+        git(self.common, "remote", "add", "origin", str(remote))
+        self.prepare(self.pin.replace(self.revision.encode(), revision.encode()))
+        done = self.cli("check")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(git(self.cache / revision, "rev-parse", "HEAD"), revision)
+        self.assertEqual(git(self.common, "rev-list", "--all"), self.revision)
 
 
 class Runner(unittest.TestCase):
@@ -391,6 +476,70 @@ class Runner(unittest.TestCase):
         planner.add("222")
         self.assertEqual([m.workshop_id for m in planner.planned], ["333", "222"])
 
+    def test_workshop_fallback_only_for_an_uncovered_launch(self):
+        place = self.runplan.place
+        top = place.workshop / "222"
+        make_mod(place.workshop / "111", "someone.addon")
+        make_mod(place.workshop / "333", "demo.library")
+        write(
+            top / "About/About.xml",
+            "<ModMetaData><packageId>demo.extra</packageId><modDependencies><li>"
+            "<packageId>someone.addon</packageId><displayName>Library</displayName>"
+            "<steamWorkshopUrl>steam://url/CommunityFilePage/111</steamWorkshopUrl>"
+            "<alternativePackageIds><li>demo.library</li></alternativePackageIds>"
+            "</li></modDependencies></ModMetaData>",
+        )
+        for count, expected in ((1, ["333", "222"]), (2, ["222"])):
+            with self.subTest(covered_scenarios=count):
+                write(
+                    self.profile,
+                    PROFILE.replace('"$extras"', '"$workshop", "$extras"', count),
+                )
+                steam = Mock()
+                steam.subscribe.side_effect = lambda item: (
+                    False,
+                    place.workshop / item,
+                )
+                planner = workshop.Planner(
+                    workshop.project(self.repo), steam, place, [], ["all"], (1, 7)
+                )
+                planner.add("222")
+                self.assertEqual([m.workshop_id for m in planner.planned], expected)
+                self.assertEqual(
+                    [call.args[0] for call in steam.subscribe.call_args_list],
+                    expected[::-1],
+                )
+
+    def test_removal_reports_broken_siblings_and_known_dependents_together(self):
+        place = self.runplan.place
+        write(place.app / "Version.txt", "1.7.9999")
+        write(
+            place.workshop / "222/About/About.xml",
+            "<ModMetaData><packageId>demo.extra</packageId><modDependencies><li>"
+            "<packageId>demo.lib</packageId><displayName>Library</displayName>"
+            "<downloadUrl>https://example.com</downloadUrl></li></modDependencies></ModMetaData>",
+        )
+        write(place.workshop / "444/About/About.xml", "<broken")
+        make_mod(place.workshop / "555", "demo.renamed")
+        mod = release.Mod
+        group = release.Group(
+            "demo",
+            ("all",),
+            (
+                mod("333", "demo.lib", "Library"),
+                mod("222", "demo.extra", "Extra"),
+                mod("444", "demo.broken", "Malformed"),
+                mod("555", "demo.old", "Renamed"),
+                mod("666", "demo.gone", "Missing"),
+            ),
+        )
+        needs, unknown = workshop.dependents(self.runplan.proj, "333", [group], place)
+        self.assertEqual(needs, ["Extra in group demo"])
+        self.assertEqual(
+            [message.split()[0] for message in unknown],
+            ["Malformed", "Renamed", "Missing"],
+        )
+
     def test_removing_a_dependency_requires_an_alternative_in_every_launch(self):
         place = self.runplan.place
         write(place.app / "Version.txt", "1.7.9999")
@@ -418,6 +567,32 @@ class Runner(unittest.TestCase):
                 workshop.project(self.repo), "333", [group], place
             )
             self.assertEqual((needs, unknown), (expected, []))
+
+    def test_managed_directory_ends_in_one_separator(self):
+        for path in ("{managed}", "{managed}/", "{managed}//", "{rimworld}/custom"):
+            with self.subTest(path=path):
+                write(
+                    self.repo / release.SETTINGS,
+                    SETTINGS.replace(
+                        '"dotnet","build"',
+                        f'"dotnet","build","-p:RimWorldManagedDir={path}"',
+                    ),
+                )
+                run = self.prepare()
+                expected = (
+                    run.place.managed
+                    if path.startswith("{managed}")
+                    else self.install / "custom"
+                )
+                args = session.harness_properties(run, True)
+                self.assertEqual(
+                    [
+                        arg
+                        for arg in args
+                        if arg.lower().startswith("-p:rimworldmanageddir=")
+                    ],
+                    [f"-p:RimWorldManagedDir={expected}/"],
+                )
 
     def test_reference_build_uses_configured_game_paths(self):
         write(self.profile, 'shared_properties = ["EngineVersion"]\n' + PROFILE)
@@ -684,6 +859,23 @@ class Runner(unittest.TestCase):
         self.assertIn("aborted: no save", str(result.problems))
         self.assertNotIn("within 1 s", str(result.problems))
 
+    def test_extended_exit_grace_still_respects_overall_timeout(self):
+        write(self.profile, "exit_grace = 45\n" + PROFILE)
+        run = self.prepare("--config", "core")
+        run.timeout = 20
+        run.results.mkdir(parents=True)
+        log = self.text.replace("run=abc", f"run=core-save-{os.getpid()}-abc")
+        with (
+            patch.object(runner.subprocess, "Popen"),
+            patch.object(runner, "stop"),
+            patch.object(runner, "wait_game", return_value=False),
+            patch.object(runner.secrets, "token_hex", return_value="abc"),
+            patch.object(runner, "player_log", return_value=log),
+            patch.object(runner.time, "monotonic", side_effect=[0, 0.1, 16, 20]),
+        ):
+            result = runner.play(run, run.launches[0])
+        self.assertEqual(result.problems, ["the game was stopped after 20s"])
+
     def test_alternate_first_status_and_mod_membership(self):
         self.runplan.profile.update(log_format="test", check_mod_order=False)
         listing = " with mods:\n  - ludeon.rimworld\n  - demo.harness\n  - Me.Demo\n"
@@ -862,7 +1054,6 @@ class Runner(unittest.TestCase):
             patch.object(workshop, "game_running", return_value=False),
             patch.object(session.sys, "platform", "darwin"),
             patch.object(session, "build"),
-            patch.object(runner, "EXIT_GRACE", 0.5),
             contextlib.redirect_stdout(output),
         ):
             began = time.monotonic()
@@ -902,7 +1093,26 @@ class Runner(unittest.TestCase):
         )
 
     def test_real_process_exit_deadline(self):
-        self.assertIn("after RESULT", self.launch_game("no-exit"))
+        write(self.profile, "exit_grace = 1\n" + PROFILE)
+        self.runplan = self.prepare("--config", "core")
+        self.launch = self.runplan.launches[0]
+        self.assertIn("within 1 s after RESULT", self.launch_game("no-exit"))
+
+    def test_exit_grace_default_and_hook_override(self):
+        self.assertEqual(self.runplan.exit_grace, 15)
+        for bad in ("0", "-1", "1.5", "true", '"20"'):
+            with (
+                self.subTest(value=bad),
+                self.assertRaisesRegex(release.Failure, "exit_grace"),
+            ):
+                write(self.profile, f"exit_grace = {bad}\n" + PROFILE)
+                self.prepare()
+        write(self.profile, 'hooks = "hooks.py"\n' + PROFILE)
+        write(
+            self.profile.with_name("hooks.py"),
+            "def prepare(run):\n    run.exit_grace = 45\n",
+        )
+        self.assertEqual(self.prepare().exit_grace, 45)
 
     def test_real_process_archived_checks_and_summary(self):
         output = self.launch_game("checks")
@@ -935,33 +1145,100 @@ class Runner(unittest.TestCase):
         self.assertEqual(len(children), 1)
         self.assertIsNotNone(children[0].returncode)
 
-    def test_recover_after_abrupt_exit(self):
-        original = self.mods / "Installed"
-        make_mod(original, "me.demo")
-        write(original / "my-file", "important")
-        write(self.logs / "Player-prev.log", "older log")
+    def interrupt_child(self, phase):
         # The child exits without unwinding either context manager.
         program = """
 import os, sys
 from pathlib import Path
+phase = sys.argv.pop()
 sys.path[:0] = sys.argv[1:]
-import plan, session, workshop
+import plan, recovery, session, workshop
 run = plan.Run(workshop.project(Path.cwd()), ["--config", "core"])
 session.sys.platform = "darwin"
 workshop.game_running = lambda: False
+root = recovery.location(run)
+rename = Path.rename
+def interrupt(source, target):
+    if phase == "prepare" and target == root:
+        os._exit(73)
+    result = rename(source, target)
+    if phase == "restored" and source == root:
+        os._exit(73)
+    return result
+Path.rename = interrupt
 with session.locked(run), session.staged(run):
     (run.logs / "Player.log").write_text("substitute")
-    (run.logs / "Player-prev.log").unlink()
-    os._exit(73)
+    (run.logs / "Player-prev.log").unlink(missing_ok=True)
+    if phase == "active":
+        os._exit(73)
 """
         done = subprocess.run(
-            [sys.executable, "-I", "-c", program, HERE / "InGame", HERE / "Release"],
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                program,
+                HERE / "InGame",
+                HERE / "Release",
+                phase,
+            ],
             cwd=self.repo,
             check=False,
             capture_output=True,
             timeout=10,
         )
         self.assertEqual(done.returncode, 73, done.stderr)
+
+    def test_cleanup_after_exit_on_either_side_of_active_recovery(self):
+        original = self.mods / "Installed"
+        make_mod(original, "me.demo")
+        write(original / "my-file", "important")
+        for phase in ("prepare", "restored"):
+            with self.subTest(phase=phase):
+                self.interrupt_child(phase)
+                (folder,) = self.install.glob(f".rimworld-{phase}-*")
+                self.assertTrue((folder / "session/log-backup/Player.log").is_file())
+                self.assertFalse(recovery.location(self.runplan).exists())
+                with (
+                    patch.object(session.sys, "platform", "darwin"),
+                    patch.object(workshop, "game_running", return_value=False),
+                    session.locked(self.prepare("--work", str(self.root / "next"))),
+                ):
+                    self.assertFalse(folder.exists())
+                    self.assertEqual((original / "my-file").read_text(), "important")
+                    self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+
+    def test_cleanup_requires_ownership_and_disposable_contents(self):
+        self.interrupt_child("prepare")
+        (folder,) = self.install.glob(".rimworld-prepare-*")
+        unmanaged = self.install / ".rimworld-restored-other"
+        write(unmanaged / "keep", "personal")
+        copied = self.install / ".rimworld-prepare-copy"
+        shutil.copytree(folder, copied)
+        link = self.install / ".rimworld-prepare-link"
+        link.symlink_to(folder)
+        payload = folder / "session"
+        parked = payload / "parked-mods/keep"
+        write(parked, "important")
+        recovery.cleanup(self.runplan)
+        self.assertEqual(parked.read_text(), "important")
+        parked.unlink()
+        (payload / "session.json").unlink()  # A partial preparation is disposable.
+        with patch.object(self.runplan, "logs", self.mods):
+            recovery.cleanup(self.runplan)
+            self.assertTrue(folder.is_dir())
+        recovery.cleanup(self.runplan)
+        self.assertFalse(folder.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((copied / recovery.OWNER).is_file())
+        self.assertEqual((unmanaged / "keep").read_text(), "personal")
+
+    def test_recover_after_abrupt_exit(self):
+        original = self.mods / "Installed"
+        make_mod(original, "me.demo")
+        write(original / "my-file", "important")
+        write(self.logs / "Player-prev.log", "older log")
+        self.interrupt_child("active")
         self.assertEqual(
             {p.name for p in self.mods.iterdir()}, {"DETest_Demo", "DETest_Harness"}
         )

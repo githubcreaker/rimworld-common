@@ -7,17 +7,16 @@ Fix the shared code here once. A mod can adopt a reviewed revision on its own
 release schedule.
 
 Clone [rimworld-common](https://github.com/githubcreaker/rimworld-common)
-beside the mod checkouts. An adopted mod records its exact common commit in
-the first line of `Tests/Release/common.sha256`. To reproduce that toolchain
-from the mod root, use a clean common checkout.
+beside the mod checkouts. Each mod can pin a different common commit in
+`Tests/Release/common.sha256`. The shared `release` command reads the pin
+from the selected mod source and verifies the exact commit and checksums.
+If the development checkout has edits under `Tests/` or is at a different
+commit, the launcher uses a [cached checkout](Tests/Release/RELEASE.md#check)
+for that revision. Your branch and local edits stay in place.
 
-```bash
-revision=$(awk 'NR == 1 {print $3}' Tests/Release/common.sha256)
-git -C ../rimworld-common fetch origin
-git -C ../rimworld-common switch --detach "$revision"
-python3 -I ../rimworld-common/Tests/run.py fingerprint |
-  cmp Tests/Release/common.sha256 -
-```
+Development commands such as `game`, `validate` and `test-runner` use the
+checkout you invoke. This lets you test framework changes across mods
+before updating any pins.
 
 ## Try it with the existing mods
 

@@ -130,6 +130,10 @@ def harness_properties(run, referenced):
                     not re.search(r"[,;]\s*[\w.]+=", value),
                     "Use one MSBuild property per argument",
                 )
+                # Some harness HintPaths append the assembly name directly.
+                if key == "rimworldmanageddir":
+                    require(value, "RimWorldManagedDir cannot be empty")
+                    value = value.rstrip("/") + "/"
                 properties[key] = f"{name}={value}"
                 requested.discard(key)
         require(
@@ -242,6 +246,7 @@ def locked(run):
             say(f"Restoring interrupted run from {recovery.location(run)}")
             with workshop.shielded():
                 recovery.restore(run)
+        recovery.cleanup(run)
         for path in (
             run.work / "log-backup",
             run.work / "parked-mods",

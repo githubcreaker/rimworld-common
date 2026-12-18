@@ -1301,6 +1301,84 @@ class Adding(Steamless):
         with self.assertRaisesRegex(Failure, "test.harness.*core/main"):
             self.plan(steam, "100")
 
+    def test_legacy_extra_available_with_and_without_the_tested_mod(self):
+        proj = self.project(
+            SETTINGS.replace(
+                'scenarios = ["main"]',
+                'scenarios = ["main", "remove"]\nwithout_mod = ["remove"]',
+            )
+        )
+        loads = dict(workshop.group_loads(proj, ["core"], [self.workshop / "111"]))
+        self.assertIn("some.mod", loads["core/main"])
+        self.assertEqual(loads["core/remove"], {"some.mod"})
+
+    def test_legacy_sibling_satisfies_a_mixed_dependency(self):
+        steam = FakeSteam(
+            {
+                "100": self.mod(
+                    "100",
+                    "Top.Mod",
+                    needs("test.harness", alternatives=["Lib.Mod"])
+                    + needs("Lib.Mod", "steam://url/CommunityFilePage/101"),
+                ),
+                "101": self.mod("101", "Lib.Mod"),
+            }
+        )
+        planned = self.plan(steam, "100")
+        self.assertEqual([m.workshop_id for m in planned], ["101", "100"])
+        self.assertEqual(steam.subscribed, ["100", "101"])
+
+    def test_fallback_preserves_primary_link_and_transitive_order(self):
+        url = "steam://url/CommunityFilePage/"
+        steam = FakeSteam(
+            {
+                "100": self.mod(
+                    "100",
+                    "Top.Mod",
+                    needs("Lib.Mod", url + "101", alternatives=["test.harness"]),
+                ),
+                "101": self.mod("101", "Lib.Mod", needs("Base.Mod", url + "102")),
+                "102": self.mod("102", "Base.Mod"),
+            }
+        )
+        planned = self.plan(steam, "100")
+        self.assertEqual([m.workshop_id for m in planned], ["102", "101", "100"])
+        self.assertEqual(steam.subscribed, ["100", "101", "102"])
+
+    def test_fallback_cannot_use_a_reserved_primary_link(self):
+        steam = FakeSteam(
+            {
+                "100": self.mod(
+                    "100",
+                    "Top.Mod",
+                    needs(
+                        "test.harness",
+                        "steam://url/CommunityFilePage/999",
+                        alternatives=["Lib.Mod"],
+                    ),
+                ),
+            }
+        )
+        with self.assertRaisesRegex(Failure, "lib.mod.*no Workshop item"):
+            self.plan(steam, "100")
+        self.assertEqual(steam.subscribed, ["100"])
+
+    def test_fallback_still_detects_cycles(self):
+        url = "steam://url/CommunityFilePage/"
+        steam = FakeSteam(
+            {
+                "100": self.mod(
+                    "100",
+                    "Top.Mod",
+                    needs("Lib.Mod", url + "101", alternatives=["test.harness"]),
+                ),
+                "101": self.mod("101", "Lib.Mod", needs("Top.Mod", url + "100")),
+            }
+        )
+        with self.assertRaisesRegex(Failure, "in a circle"):
+            self.plan(steam, "100")
+        self.assertEqual(steam.subscribed, ["100", "101"])
+
     def test_a_dependency_from_where_the_tests_have_it(self):
         """A mod's About.xml can name an item that is out of date: a group's item, else the installed one, comes first."""
         stale = "steam://url/CommunityFilePage/999"

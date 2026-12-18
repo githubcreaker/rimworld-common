@@ -31,7 +31,10 @@ jobs:
           persist-credentials: false
       - name: Verify the shared tools
         shell: bash
-        run: python3 -I common/Tests/run.py fingerprint | cmp mod/Tests/Release/common.sha256 -
+        run: |-
+          set -euo pipefail
+          python3 -I common/Tests/run.py fingerprint > "$RUNNER_TEMP/common.sha256"
+          cmp mod/Tests/Release/common.sha256 "$RUNNER_TEMP/common.sha256"
       - name: Test the XML check
         run: python3 -I -m unittest discover -s common/Tests/Release -p test_xmlcheck.py
       - name: Check the mod

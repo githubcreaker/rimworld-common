@@ -1890,9 +1890,13 @@ def group_loads(proj, configs, folders):
             )
     else:
         # A legacy runner has no profile describing its optional test mods.
+        extras = {text_of(about(folder), "packageId").lower() for folder in folders}
         for config in configs:
+            active = extras | {
+                f"{GAME_ID}.{dlc.lower()}" for dlc in proj.tests.configs[config]
+            }
             for name in proj.tests.scenarios:
-                ids = {f"{GAME_ID}.{dlc.lower()}" for dlc in proj.tests.configs[config]}
+                ids = active.copy()
                 if name not in proj.tests.without_mod:
                     ids.add(proj.config.package_id.lower())
                     ids.update(m.package_id.lower() for m in proj.tests.base_mods)
@@ -1912,8 +1916,12 @@ class Planner:
             game,
         )
         self.planned = []
-        self.folders = [place.workshop / m.workshop_id for m in self.group_mods]
+        self.folders = {
+            m.workshop_id: place.workshop / m.workshop_id for m in self.group_mods
+        }
         self.runner_dependencies = []
+        self.fallbacks = {}
+        self.requested = []
         self.checked = (
             False  # whether base_mods and the group's mods were checked as installed
         )
@@ -1949,7 +1957,54 @@ class Planner:
             " them by hand"
         )
 
-    def add(self, item, wanted=None):
+    def add(self, item):
+        """Prefer the runner where it covers every launch. Otherwise resolve a
+        Workshop alternative in dependency order, reusing downloaded folders."""
+        self.requested.append(item)
+        while True:
+            self.planned.clear()
+            self.runner_dependencies.clear()
+            for requested in self.requested:
+                self.visit(requested)
+            missing = self.missing_runner_dependency()
+            if missing is None:
+                return
+            launch, consumer, dependency = missing
+            reserved = reserved_ids(self.proj)
+            alternatives = tuple(
+                pid
+                for pid in dependency.package_ids
+                if pid not in reserved and not pid.startswith(GAME_ID + ".")
+            )
+            if not alternatives:
+                raise Failure(
+                    f"{consumer} needs {dependency.name} ({', '.join(dependency.package_ids)}), "
+                    f"which the runner does not guarantee in {launch}. "
+                    "Review the scenario's mods before adding this item to the group."
+                )
+            # A link in About.xml belongs to the primary ID only. An alternative
+            # needs its own matching item in another group or on disk.
+            link = (
+                dependency.workshop_id
+                if dependency.package_ids[0] in alternatives
+                else None
+            )
+            self.fallbacks[dependency] = Dependency(alternatives, dependency.name, link)
+
+    def missing_runner_dependency(self):
+        if self.runner_dependencies:
+            # A prepare hook can depend on the full set of extras, including
+            # the parent of a transitive dependency.
+            folders = [
+                self.folders[m.workshop_id] for m in (*self.group_mods, *self.planned)
+            ]
+            for launch, active in group_loads(self.proj, self.configs, folders):
+                for consumer, dependency in self.runner_dependencies:
+                    if active.isdisjoint(dependency.package_ids):
+                        return launch, consumer, dependency
+        return None
+
+    def visit(self, item, wanted=None):
         """Adds an item's mod after the mods it needs. wanted, for a dependency, is (the mod that needs it, the
         dependency, where its item comes from): the item's mod must have one of the dependency's package IDs."""
         if not self.checked:
@@ -1966,9 +2021,11 @@ class Planner:
             if being == item:
                 self.check(item, package_id, wanted)
                 self.circle(i, self.names[item])
-        subscribed, folder = self.steam.subscribe(item)
-        if subscribed:
-            say(f"Subscribed to Workshop item {item}, in {folder}")
+        if item not in self.folders:
+            subscribed, self.folders[item] = self.steam.subscribe(item)
+            if subscribed:
+                say(f"Subscribed to Workshop item {item}, in {self.folders[item]}")
+        folder = self.folders[item]
         root = about(folder)
         package_id = text_of(root, "packageId")
         name = text_of(root, "name").strip() or package_id
@@ -1998,18 +2055,6 @@ class Planner:
         finally:
             self.resolving.pop()
         self.planned.append(release.Mod(item, package_id, name))
-        self.folders.append(folder)
-        if not self.resolving and self.runner_dependencies:
-            # The prepare hook can depend on the full set of extras, including
-            # the parent of a transitive dependency. Evaluate that set once.
-            for launch, active in group_loads(self.proj, self.configs, self.folders):
-                for consumer, dependency in self.runner_dependencies:
-                    if active.isdisjoint(dependency.package_ids):
-                        raise Failure(
-                            f"{consumer} needs {dependency.name} ({', '.join(dependency.package_ids)}), "
-                            f"which the runner does not guarantee in {launch}. "
-                            "Review the scenario's mods before adding this item to the group."
-                        )
 
     def check(self, item, package_id, wanted):
         if wanted is not None:
@@ -2018,6 +2063,7 @@ class Planner:
                 raise Failure(f"{name} needs {dependency.package_ids[0]}, but Workshop item {item}, {where}, is another mod: {package_id}")  # fmt: skip
 
     def need(self, name, dependency):
+        dependency = self.fallbacks.get(dependency, dependency)
         first = dependency.package_ids[0]
         choices = set(dependency.package_ids)
         if GAME_ID in choices or choices & self.present():
@@ -2037,8 +2083,11 @@ class Planner:
                     raise Failure(f"{name} needs {dependency.name}, which configuration {config} doesn't load: give configurations that do")  # fmt: skip
             return
         item, where = self.source(name, dependency)
-        say(f"{name} needs {dependency.name} ({first}): Workshop item {item}, {where}")
-        self.add(item, (name, dependency, where))
+        if item not in self.folders:
+            say(
+                f"{name} needs {dependency.name} ({first}): Workshop item {item}, {where}"
+            )
+        self.visit(item, (name, dependency, where))
 
     def source(self, name, dependency):
         """The Workshop item to take a dependency from, and why: one another group tests with that package ID; else the
@@ -2145,7 +2194,9 @@ def dependents(proj, item, groups, place):
     for g in groups:
         package_ids = {m.package_id.lower() for m in g.mods if m.workshop_id == item} | ({now} - {""})  # fmt: skip
         others = [m for m in g.mods if m.workshop_id != item]
-        present = {m.package_id.lower() for m in others}
+        # Validate every sibling before passing any folders to the scenario
+        # planner. A missing mod must be reported, never counted as active.
+        valid = []
         for mod in others:
             folder = place.workshop / mod.workshop_id
             root = about(folder)
@@ -2156,16 +2207,19 @@ def dependents(proj, item, groups, place):
             if found.lower() != mod.package_id.lower():
                 unknown.append(f"{mod.name} in group {g.name}, whose {folder}/About/About.xml gives {'packageId ' + found if found else 'no packageId'}, not {mod.package_id}")  # fmt: skip
                 continue
+            valid.append((mod, folder, root))
+        present = {mod.package_id.lower() for mod, _, _ in valid}
+        folders = [folder for _, folder, _ in valid]
+        launches = None
+        for mod, _, root in valid:
             game = game or game_release(place)
             for dependency in dependencies(root, game):
                 choices = set(dependency.package_ids)
                 if not package_ids & choices or choices & present or GAME_ID in choices:
                     continue
-                folders = [place.workshop / m.workshop_id for m in others]
-                if any(
-                    not choices & active
-                    for _, active in group_loads(proj, g.configs, folders)
-                ):
+                if launches is None:
+                    launches = list(group_loads(proj, g.configs, folders))
+                if any(choices.isdisjoint(active) for _, active in launches):
                     needs.append(f"{mod.name} in group {g.name}")
     return needs, unknown
 
@@ -2188,14 +2242,17 @@ def command_remove(args):
             f" {tool_command(proj, 'unsubscribe', item)}"
         )
     needs, unknown = dependents(proj, item, groups, place)
+    problems = []
     if needs:
-        raise Failure(
+        problems.append(
             f"these need Workshop item {item}: {'; '.join(needs)}. Take them out first, or the whole group"
         )
     if unknown:
-        raise Failure(
+        problems.append(
             f"can't tell whether these need Workshop item {item}: {'; '.join(unknown)}. Nothing changed"
         )
+    if problems:
+        raise Failure("\n".join(problems))
     package_id = next(
         m.package_id for g in groups for m in g.mods if m.workshop_id == item
     )
