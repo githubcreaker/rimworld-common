@@ -58,7 +58,7 @@ def configure(run, launch, snapshots):
         ET.SubElement(prefs, key).text = str(value)
     write_xml(config / "Prefs.xml", prefs)
     mods = ET.Element("ModsConfigData")
-    ET.SubElement(mods, "version").text = "1.7"
+    ET.SubElement(mods, "version").text = release.RIMWORLD_VERSION
     active = ET.SubElement(mods, "activeMods")
     for pid in logs.active(launch):
         ET.SubElement(active, "li").text = pid
@@ -113,6 +113,22 @@ def stop(process, measure):
             require(wait_game(process, 5, measure), "RimWorld did not stop")
 
 
+def use_mod_flag(run, launch):
+    # -mod= automatically loads every installed expansion, even newly installed DLC.
+    if (
+        not run.profile.get("use_mod_flag")
+        or run.args.without_dlc
+        or launch.config not in ("all", "default")
+    ):
+        return False
+    installed = {
+        path.name
+        for path in (run.place.app / "Data").iterdir()
+        if path.is_dir() and path.name != "Core" and not path.name.startswith(".")
+    }
+    return installed == set(launch.dlcs)
+
+
 def play(run, launch):
     """Stop only this launch's process group. Keep the evidence from before a forced shutdown."""
     run_id = f"{launch.config}-{launch.name}-{os.getpid()}-{secrets.token_hex(5)}"
@@ -132,10 +148,7 @@ def play(run, launch):
         command.append("-Headless")
     elif not run.args.window:
         env["WAYLITH_BACKEND"] = "offscreen"
-    if run.profile.get("installed_dlcs") and (
-        launch.config == "all"
-        or (launch.config == "default" and not run.args.without_dlc)
-    ):
+    if use_mod_flag(run, launch):
         command.append("-mod=" + ",".join(launch.mods))
     log = run.logs / "Player.log"
     log.unlink(missing_ok=True)
@@ -170,7 +183,7 @@ def play(run, launch):
                 if elapsed >= int(run.timeout):
                     reason = f"the game was stopped after {run.timeout}s"
                     break
-                if not reached:
+                if result_at is None and not reached:
                     reached = bool(logs.start_line(text, run.tag, harness, run_id))
                     if not reached and f"{flag}run={run_id}" in text:
                         loaded = logs.game_mods(text)

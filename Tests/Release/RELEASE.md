@@ -237,11 +237,19 @@ python3 -I "$common" workshop unsubscribe ITEM
 - `add` subscribes, waits for the download, verifies package IDs and adds
   missing dependencies before the requested mod. It checks dependency
   alternatives and DLC availability and rejects ambiguous or cyclic
-  dependencies. Supply each `--config` for a new group.
+  dependencies. Supply each `--config` for a new group. For dependencies
+  supplied by the runner, the planner checks the proposed group in every
+  scenario, including removal launches. It runs the profile's trusted
+  planning hooks with the full set of extra mods. A scenario that omits
+  every alternative blocks the edit and identifies the affected launch.
+  A legacy runner without a profile can only guarantee the tested mod and
+  its base mods during launches with the tested mod.
 - `remove` edits the specified group or all groups. It checks remaining
   dependencies and can drop the last reference from the tested list and
   unsubscribe the item. Use `--keep-subscribed` for an item another project
-  needs. The client only knows about this mod's settings.
+  needs. Removing the last item in a group removes that group. Add a
+  baseline group first if the edit would leave no groups. The client
+  only knows about this mod's settings.
 - `subscribe` and `unsubscribe` only change subscriptions. The latter
   refuses items still used by the selected project's tests.
 

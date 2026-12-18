@@ -13,7 +13,9 @@ ROOT=$PWD
 folder=$1 package=$2 project=$3 dll=$4 targets=$5
 # The projects keep their file in Source/<name>. Compute paths for deeper trees as well.
 up=$(python3 -c 'import os,sys; print(os.path.relpath(".", os.path.dirname(sys.argv[1])))' "$project")
-assemblies=${dll%/*}
+assemblies=$(dirname "$dll")
+other_case="$(dirname "$assemblies")/assemblies"
+project_dir=$(dirname "$project")
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/rimworld-deploy-tests.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
@@ -22,11 +24,23 @@ command -v dotnet >/dev/null || { echo "dotnet wasn't found; install the .NET 10
 # A fresh area for a case: copies of the project file and the mod folder, laid out as here, and a Mods folder that
 # holds another mod, a folder of other files and a loose file. Sets area, mods and copy, the default deploy folder.
 setup() {
+  local dir file
   area="$WORK/$1"
   mods="$area/Mods"
   copy="$mods/$package"
-  mkdir -p "$area/repo/${project%/*}" "$mods/Other/About"
+  mkdir -p "$area/repo/$project_dir" "$mods/Other/About"
   cp "$ROOT/$project" "$area/repo/$project"
+  # MSBuild searches the project's ancestors for each file independently.
+  dir=$project_dir
+  while :; do
+    for file in Directory.Build.props Directory.Build.targets; do
+      if [ -f "$ROOT/$dir/$file" ]; then
+        cp "$ROOT/$dir/$file" "$area/repo/$dir/$file"
+      fi
+    done
+    [ "$dir" != . ] || break
+    dir=$(dirname "$dir")
+  done
   cp -R "$ROOT/$folder" "$area/repo/"
   # The deploy leaves .DS_Store out, so the mod folder always has one here, as a clean clone has none.
   echo finder >"$area/repo/$folder/.DS_Store"
@@ -216,7 +230,7 @@ refused out-dir-elsewhere "$elsewhere" "-p:RWModsDir=$up/../Mods" "-p:OutDir=$up
 # Another assembly name writes a DLL of that name beside the mod's, and the deploy would copy both. An output folder
 # whose name differs only in case is another folder on a case-sensitive drive.
 refused assembly-name "$elsewhere" "-p:RWModsDir=$up/../Mods" -p:AssemblyName=Alternate
-refused output-path-other-case "$elsewhere" "-p:RWModsDir=$up/../Mods" "-p:OutputPath=$up/$folder/${assemblies%/*}/assemblies/"
+refused output-path-other-case "$elsewhere" "-p:RWModsDir=$up/../Mods" "-p:OutputPath=$up/$folder/$other_case/"
 setup output-path-mod-folder
 deploy -p:RWModsDir="$mods" "-p:OutputPath=$up/$folder/$assemblies/" || problems+=("the deploy failed")
 is_mirror "$copy" || problems+=("the copy isn't exactly the mod's files")

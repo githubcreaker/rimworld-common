@@ -532,7 +532,7 @@ class Listing(Steamless):
         with mock.patch.object(workshop, "project", return_value=self.proj), mock.patch.object(workshop, "places", return_value=self.place):  # fmt: skip
             result, out = self.output(workshop.main, ["status"])
         self.assertEqual(result, 1)
-        self.assertRegex(out, r"Release/workshop.py unsubscribe 999\n")
+        self.assertRegex(out, r"run\.py workshop unsubscribe 999\n")
         self.assertIn(
             "WARNING: Workshop items 111 and 999 are all some.mod, and the tests load 111: with more than one subscribed,"
             " the game logs an error as it starts, even with none active. Unsubscribe from those the tests don't load:"
@@ -554,7 +554,7 @@ class Listing(Steamless):
             "Workshop items 222, 333 and 999 are all other.mod, and the tests load 222 and 333:",
             out,
         )
-        self.assertRegex(out, r"Release/workshop.py unsubscribe 999\n")
+        self.assertRegex(out, r"run\.py workshop unsubscribe 999\n")
 
     def test_two_groups_items_with_one_package_id(self):
         """Two items the settings name, each in its own group, with one package ID: both are listed and warned of."""
@@ -1278,7 +1278,7 @@ class Adding(Steamless):
             "100": self.mod("100", "Top.Mod", needs("brrainz.harmony", "steam://url/CommunityFilePage/2009463077")
                             + needs("ludeon.rimworld") + needs("Ludeon.RimWorld.Royalty")
                             + needs("Lib.Mod", "steam://url/CommunityFilePage/101") + needs("Some.Mod", "steam://url/CommunityFilePage/111")
-                            + needs("someone.Example") + needs("test.harness") + needs("Gone.Mod", alternatives=["some.mod"])),
+                            + needs("someone.Example") + needs("Gone.Mod", alternatives=["some.mod"])),
             "101": self.mod("101", "Lib.Mod", needs("Base.Lib", "https://steamcommunity.com/sharedfiles/filedetails/?id=102")),
             "102": self.mod("102", "Base.Lib"),
         })  # fmt: skip
@@ -1295,6 +1295,11 @@ class Adding(Steamless):
         )
         self.assertEqual(steam.subscribed, ["100", "101", "102"])
         self.assertEqual(self.plan(steam, "111"), [])
+
+    def test_legacy_runner_allowlist_does_not_prove_a_dependency_is_active(self):
+        steam = FakeSteam({"100": self.mod("100", "Top.Mod", needs("test.harness"))})
+        with self.assertRaisesRegex(Failure, "test.harness.*core/main"):
+            self.plan(steam, "100")
 
     def test_a_dependency_from_where_the_tests_have_it(self):
         """A mod's About.xml can name an item that is out of date: a group's item, else the installed one, comes first."""
@@ -1630,6 +1635,16 @@ class Adding(Steamless):
         self.assertIn("Unsubscribed from Workshop item 333.", out)
         self.assertIn("Tests/Harness/Checks.cs:1:", out)
 
+    def test_mentions_uses_the_default_tested_file(self):
+        proj = self.project(
+            SETTINGS.replace('tested_mods = "Tests/tested-mods.tsv"', "")
+        )
+        write(proj.tested_path, "Last.Mod\n")
+        self.repository()
+        found = workshop.mentions(proj, ["Last.Mod"])
+        self.assertTrue(any("Checks.cs" in line for line in found))
+        self.assertFalse(any(proj.tested_name in line for line in found))
+
     def test_a_dependency_steam_keeps_refusing(self):
         """Steam answers each request for a dependency with too many requests: add stops after the third retry, and
         puts back the mod it subscribed to once the pause is over, changing no file."""
@@ -1671,7 +1686,7 @@ class Adding(Steamless):
         refuse it, by release.toml as it is when the advice is given."""
         steam = WiredSteam(FakeLibrary(self.dir))
         page = "To put it back, unsubscribe from it in Steam, on its Workshop page, https://steamcommunity.com/sharedfiles/filedetails/?id="  # fmt: skip
-        command = r"To put it back: python3 \S*workshop\.py "
+        command = r"To put it back: python3 -I \S*run\.py workshop "
         missing = Failure("there is no Tests/Release/release.toml; RELEASE.md, beside workshop.py, says what it holds")  # fmt: skip
         no_tests = self.project(SETTINGS.split("[tests]")[0])
         unreadable = (
@@ -1722,12 +1737,13 @@ class Adding(Steamless):
 
     def test_commands_with_spaces(self):
         """The commands it gives work as given, with spaces in the path."""
-        here = self.dir / "my tools/workshop.py"
-        with mock.patch.object(workshop, "__file__", str(here)):
+        here = self.dir / "my tools/run.py"
+        with mock.patch.object(release, "COMMON", here.parent):
             own = workshop.own_command("unsubscribe", "1")
             for_repository = workshop.tool_command(self.proj, "remove", "1")
-        self.assertEqual(shlex.split(own), ["python3", str(here.resolve()), "unsubscribe", "1"])  # fmt: skip
-        self.assertEqual(shlex.split(for_repository), ["python3", str(here.resolve()), "remove", "1"])  # fmt: skip
+        prefix = ["python3", "-I", str(here), "workshop"]
+        self.assertEqual(shlex.split(own), [*prefix, "unsubscribe", "1"])
+        self.assertEqual(shlex.split(for_repository), [*prefix, "remove", "1"])
 
     def test_a_stop_once_the_files_are_written(self):
         """Ctrl-C right after the last file is written: the files and the subscription stay changed, together."""
@@ -2023,7 +2039,7 @@ class SteamCalls(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             steam.restore()
         self.assertIn("WARNING: couldn't put back these subscriptions as they were: check them in Steam.\n  123, subscribed before: subscribing to Workshop item 123: there is no such item (result 9). To put it back: python3 ", out.getvalue())  # fmt: skip
-        self.assertIn("workshop.py subscribe 123\n", out.getvalue())
+        self.assertIn("run.py workshop subscribe 123\n", out.getvalue())
 
     def test_a_request_steam_applies_later(self):
         """Ctrl-C comes after Steam takes a request but before it applies it: workshop.py waits for it, then puts it
@@ -2148,8 +2164,8 @@ class SteamCalls(unittest.TestCase):
         self.assertEqual(lib.held(), ["1", "2"])
         text = out.getvalue()
         self.assertIn("  waiting 60 s, as Steam answered with too many requests", text)
-        self.assertRegex(text, r"  1, not subscribed before: unsubscribing from Workshop item 1: too many requests: try again later \(result 84\)\. To put it back: python3 \S*workshop\.py unsubscribe 1\n")  # fmt: skip
-        self.assertRegex(text, r"  2, not subscribed before: unsubscribing from Workshop item 2: not asked, as Steam answered a request putting back another with too many requests\. To put it back: python3 \S*workshop\.py unsubscribe 2\n")  # fmt: skip
+        self.assertRegex(text, r"  1, not subscribed before: unsubscribing from Workshop item 1: too many requests: try again later \(result 84\)\. To put it back: python3 -I \S*run\.py workshop unsubscribe 1\n")  # fmt: skip
+        self.assertRegex(text, r"  2, not subscribed before: unsubscribing from Workshop item 2: not asked, as Steam answered a request putting back another with too many requests\. To put it back: python3 -I \S*run\.py workshop unsubscribe 2\n")  # fmt: skip
         self.assertNotIn("3, not subscribed", text)
 
     def quiet(self):
@@ -2181,7 +2197,7 @@ class SteamCalls(unittest.TestCase):
                     self.assertNotIn("WARNING", text)
                 else:
                     self.assertEqual(calls[3:], [])
-                    self.assertRegex(text, r"  445, not subscribed before: Steam hadn't finished subscribing to it within 30 s, and may yet\. To put it back: python3 \S*workshop\.py unsubscribe 445\n")  # fmt: skip
+                    self.assertRegex(text, r"  445, not subscribed before: Steam hadn't finished subscribing to it within 30 s, and may yet\. To put it back: python3 -I \S*run\.py workshop unsubscribe 445\n")  # fmt: skip
 
     def test_too_many_requests_after_the_wait(self):
         """Result 84 that comes once putting back stopped waiting for it holds back the requests after it."""
@@ -2224,9 +2240,9 @@ class SteamCalls(unittest.TestCase):
                     self.assertIn("Workshop item 1 is back as it was after all: not subscribed.", text)  # fmt: skip
                     self.assertNotIn("WARNING", text)
                 else:
-                    self.assertRegex(text, rf"  1, not subscribed before: unsubscribing from Workshop item 1: {words[result]}\. To put it back: python3 \S*workshop\.py unsubscribe 1\n")  # fmt: skip
+                    self.assertRegex(text, rf"  1, not subscribed before: unsubscribing from Workshop item 1: {words[result]}\. To put it back: python3 -I \S*run\.py workshop unsubscribe 1\n")  # fmt: skip
                 if result == 84:
-                    self.assertRegex(text, r"  3, not subscribed before: unsubscribing from Workshop item 3: not asked, as Steam answered a request putting back another with too many requests\. To put it back: python3 \S*workshop\.py unsubscribe 3\n")  # fmt: skip
+                    self.assertRegex(text, r"  3, not subscribed before: unsubscribing from Workshop item 3: not asked, as Steam answered a request putting back another with too many requests\. To put it back: python3 -I \S*run\.py workshop unsubscribe 3\n")  # fmt: skip
 
     def test_a_change_elsewhere_before_steam_answers(self):
         """An item changed elsewhere while Steam has yet to answer the request for it isn't counted as changed by
@@ -2366,7 +2382,7 @@ class CommandLine(unittest.TestCase):
             "game",
             "differ",
         ):
-            self.assertIn(f"workshop.py {command}", doc)
+            self.assertIn(f"python3 -I <common>/Tests/run.py workshop {command}", doc)
         self.assertIn("workshop.py", (HERE / "RELEASE.md").read_text())
 
 

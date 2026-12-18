@@ -62,6 +62,8 @@ CONFIG = "release.toml"
 SETTINGS = "Tests/Release/release.toml"
 LOCK = "Tests/Release/common.sha256"
 COMMON = HERE.parent
+RIMWORLD_VERSION = "1.7"
+HARMONY_DLL = f"{RIMWORLD_VERSION}/Assemblies/0Harmony.dll"
 WORKSHOP_ID = "About/PublishedFileId.txt"  # the Workshop item's ID, which the game writes on the first upload
 # Files the game, a mod manager or release.py read by name, which a mod must give in this case: on macOS another
 # case reads as the same file.
@@ -645,7 +647,7 @@ def embedded(root):
 def common_hashes():
     """Executable files in the shared toolchain. Mod-specific inputs belong to the mod commit."""
     return {
-        str(path.relative_to(COMMON)): sha256(path.read_bytes())
+        path.relative_to(COMMON).as_posix(): sha256(path.read_bytes())
         for folder in (COMMON, HERE, COMMON / "InGame", COMMON / "Deploy")
         for path in sorted(folder.iterdir())
         if path.suffix in (".py", ".sh", ".targets")
@@ -1243,18 +1245,27 @@ def inside(base, relative):
     return path if path.exists() and (path == base or base in path.parents) else None
 
 
-def code_sources(config, source_dir):
+def checked_text(path, root, problems):
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        problems.append(
+            f"{path.relative_to(Path(root).resolve())}: invalid UTF-8 at byte {e.start}"
+        )
+        return None
+
+
+def code_sources(config, source_dir, problems):
     if config.translations is None:
         return {}
     sources = {}
     for folder in config.translations.code:
         path = inside(source_dir, folder)
         for p in sorted(path.rglob("*.cs")) if path else []:
-            if (
-                inside(source_dir, p.relative_to(Path(source_dir).resolve()))
-                is not None
-            ):
-                sources[str(p)] = p.read_text(encoding="utf-8")
+            if inside(source_dir, p.relative_to(Path(source_dir).resolve())) is None:
+                continue
+            if (text := checked_text(p, source_dir, problems)) is not None:
+                sources[str(p)] = text
     return sources
 
 
@@ -1371,9 +1382,8 @@ def check_source(config, source, root, need_tag):
     if version and VERSION.fullmatch(version):
         changelog = inside(source.dir, config.changelog)
         if changelog and changelog.is_file():
-            problems += changelog_problems(
-                changelog.read_text(encoding="utf-8"), version, config.changelog
-            )
+            if (text := checked_text(changelog, source.dir, problems)) is not None:
+                problems += changelog_problems(text, version, config.changelog)
         else:
             problems.append(f"there is no {config.changelog}")
         problems += tag_problems(
@@ -1391,7 +1401,8 @@ def check_source(config, source, root, need_tag):
                 problems.append(
                     f"translations.code in {config.where} names {folder}, which isn't a folder of C# code here"
                 )
-    problems += language_problems(config, files, code_sources(config, source.dir))
+    sources = code_sources(config, source.dir, problems)
+    problems += language_problems(config, files, sources)
     problems += lint_problems(config, source.dir)
     return version, problems
 
@@ -1668,7 +1679,7 @@ def game_environment(rimworld, harmony, root):
     files = {
         "Assembly-CSharp.dll": managed_dir(rimworld) / "Assembly-CSharp.dll",
         "UnityStubs.dll": managed_dir(rimworld) / "UnityStubs.dll",
-        "0Harmony.dll": harmony / "1.7/Assemblies/0Harmony.dll",
+        "0Harmony.dll": harmony / HARMONY_DLL,
     }
     try:
         sdk = run(["dotnet", "--version"], root, check=False).stdout.strip()

@@ -141,18 +141,32 @@ class Run:
             proj.profile,
             proj.profile_path,
             "prefix dll_field mod_folder work timeout local overlays defaults scenario workshop settings hooks "
-            "layout log_format installed_dlcs ignore_workshop_duplicates check_mod_order",
+            "layout log_format installed_dlcs use_mod_flag ignore_workshop_duplicates check_mod_order shared_properties",
         )
         require(
             proj.config.build, "The shared in-game runner needs [build] in release.toml"
         )
         require(p, f"Supply {self.assets}/runner.toml")
+        properties = p.get("shared_properties", [])
+        require(
+            isinstance(properties, list)
+            and all(
+                isinstance(name, str) and re.fullmatch(r"[\w.]+", name)
+                for name in properties
+            ),
+            "shared_properties must list MSBuild property names",
+        )
         for key in ("prefix", "dll_field", "mod_folder"):
             require(
                 isinstance(p.get(key), str) and release.NAME.fullmatch(p[key]),
                 f"Missing or invalid {key}",
             )
-        for key in ("installed_dlcs", "ignore_workshop_duplicates", "check_mod_order"):
+        for key in (
+            "installed_dlcs",
+            "use_mod_flag",
+            "ignore_workshop_duplicates",
+            "check_mod_order",
+        ):
             require(isinstance(p.get(key, False), bool), f"{key} must be true or false")
         require(
             p.get("layout", "flat") in ("flat", "per-config", "player"),

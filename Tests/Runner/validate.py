@@ -3,6 +3,7 @@
 import argparse
 import re
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 
 import release
@@ -34,10 +35,7 @@ def main(argv):
                 row[1] and re.fullmatch("[a-f0-9]{64}", row[5]),
                 f"Missing source or invalid digest for {row[0]}",
             )
-    # Check the text editor on these actual settings, in memory. No Steam calls or writes.
     for group in tests.groups:
-        for mod in group.mods:
-            workshop.remove_from_settings(proj, mod.workshop_id, group.name)
         for name in group.configs:
             for scenario, sc in run.scenarios.items():
                 missing = set(sc.needs) - set(tests.configs[name])
@@ -45,18 +43,26 @@ def main(argv):
                     not missing,
                     f"{group.name} {name} cannot run {scenario}, missing DLCs {sorted(missing)}",
                 )
-    if "example-probe" not in {g.name for g in tests.groups}:
-        text, _ = workshop.add_to_settings(
-            proj,
-            "example-probe",
-            (next(iter(tests.configs)),),
-            [release.Mod("1", "probe.example", "Probe")],
-        )
-        require(
-            tomllib.loads(text)["tests"]["groups"][:-1]
-            == tomllib.loads(proj.text)["tests"]["groups"],
-            "Adding a group would change another group",
-        )
+    # Exercise both edits on a disposable group. Removing a real group's
+    # only mod could delete the last group and invalidate good settings.
+    probe = "example-probe"
+    while probe in {g.name for g in tests.groups}:
+        probe += "-1"
+    items = proj.group_items()
+    item = next(str(i) for i in range(1, len(items) + 2) if str(i) not in items)
+    text, edited = workshop.add_to_settings(
+        proj,
+        probe,
+        (next(iter(tests.configs)),),
+        [release.Mod(item, "probe.example", "Probe")],
+    )
+    restored, _, _, removed = workshop.remove_from_settings(
+        replace(proj, text=text, config=edited), item, probe
+    )
+    require(
+        removed == [probe] and tomllib.loads(restored) == tomllib.loads(proj.text),
+        "Editing a temporary group would change other settings",
+    )
     run.call("validate", run)
     launches = sum(len(group.configs) * len(tests.scenarios) for group in tests.groups)
     release.say(f"{config.package} uses {proj.profile_path}")

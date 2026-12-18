@@ -8,6 +8,7 @@ hooks = "hooks.py"
 layout = "player"
 log_format = "test"
 installed_dlcs = true
+use_mod_flag = true
 # RimWorld applies loadAfter to -mod= and may reorder extra mods.
 check_mod_order = false
 

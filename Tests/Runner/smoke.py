@@ -65,7 +65,7 @@ def main(args):
         shutil.copy2(Path(__file__).with_name("fake_game.py"), managed / "RimWorld")
         for name in ("Core", *DLCS):
             (app / "Data" / name).mkdir(parents=True)
-        (app / "Version.txt").write_text("1.7.9999 rev1\n")
+        (app / "Version.txt").write_text(f"{release.RIMWORLD_VERSION}.9999 rev1\n")
         old = app / "Mods" / proj.config.package
         (old / "About").mkdir(parents=True)
         shutil.copy2(repo / proj.config.folder / "About/About.xml", old / "About")
@@ -84,6 +84,7 @@ def main(args):
             FAKE_FIELD=run.profile["dll_field"],
             FAKE_FORMAT=run.profile.get("log_format", "checks"),
             FAKE_ERRORS=json.dumps(run.hooks.get("FAKE_ERRORS", {})),
+            FAKE_ERROR_RULES=json.dumps(run.hooks.get("FAKE_ERROR_RULES", [])),
         )
         out = root / "candidate"
         code = subprocess.call(

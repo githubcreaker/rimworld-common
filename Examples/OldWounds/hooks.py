@@ -138,7 +138,9 @@ def validate(run):
     """Every SKIP a release can produce needs a rule. Headless-only checks never skip in a release."""
     logged = set()
     for path in run.assets.rglob("*.cs"):
-        logged.update(re.findall(r'"SKIP ([^:"]+):', path.read_text()))
+        if {"bin", "obj"}.intersection(path.relative_to(run.assets).parts):
+            continue
+        logged.update(re.findall(r'"SKIP ([^:"]+):', path.read_text(encoding="utf-8")))
     listed = set(run.proj.tests.expansion_skips) | set(run.proj.tests.mod_skips)
     different = (logged - {"the settings page"}) ^ listed
     require(

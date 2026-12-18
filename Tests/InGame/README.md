@@ -76,6 +76,11 @@ remove = { parent = "main", mods = ["$extras", "someone.mymodtests"] }
   `{mods}` and `{out}` substitutions.
 - Top-level `layout` selects `flat`, `player` or `per-config` log names.
   `installed_dlcs = true` defaults to installed expansions for local runs.
+  `use_mod_flag = true` independently enables RimWorld's `-mod=` argument
+  for `default` and `all` when the selected DLCs exactly match the installed
+  expansions. RimWorld adds every installed expansion with this flag and
+  may reorder mods. Other launches, including `--without-dlc`, use the
+  generated `ModsConfig.xml` alone.
   `ignore_workshop_duplicates = true` allows the specific startup error
   for two copies in the Workshop directory. This exception is off by default.
 - The runner checks mod order by default. Same Room Lovin’ uses
@@ -83,6 +88,12 @@ remove = { parent = "main", mods = ["$extras", "someone.mymodtests"] }
   `-mod=`. The runner still compares all IDs including duplicates and
   records the actual order. Development builds allow compiler warnings.
   Release builds keep the mod's configured warning policy.
+- When a harness references the mod project, the runner forwards MSBuild
+  properties from `build.command` whose values use `{rimworld}`, `{managed}`
+  or `{harmony}`. To share other values, list their names at the top of the
+  profile, for example `shared_properties = ["EngineVersion"]`. Use one
+  `-p:Name=value` argument per property. The harness owns its output paths
+  and disables deployment.
 
 ## Harness and hooks
 
@@ -111,12 +122,29 @@ beside the profile, even when planning. Define only the functions needed.
 | `prepare(run)` | Adjusts configuration and scenario selection before planning launches. |
 | `validate(run)` | Adds checks to the `validate` command. |
 | `before(run, launch)`, `after(run, launch)` | Run just before and after each game process. |
-| `errors(launch, text, records)` | Receives log text and pairs of character offset and message lines. Returns the list of problems in place of the default error check. |
+| `errors(launch, text, records)` | Receives log text and pairs of character offset and message lines. The first `records.early` entries precede the game's command line. Returns the list of problems in place of the default error check. |
 | `finish(run)` | Produces reports after the launch loop. |
 
 See [Old Wounds](../../Examples/OldWounds/hooks.py) for coverage, screenshots,
 `--preview` and `--perf N`. [Same Room Lovin’](../../Examples/SameRoomLovin-Continued/hooks.py)
-matches expected error records and supplies `FAKE_ERRORS` for the stand-in.
+rejects startup errors locally and during qualification. Only later errors
+can satisfy its scenario expectations. The default policy warns locally
+about startup errors and blocks qualification.
+
+For the stand-in, `FAKE_ERRORS` maps harness names to messages. Optional
+`FAKE_ERROR_RULES` entries supply a `message` when all package IDs in
+`requires` are active and none in `excludes` are active. This lets scenarios
+sharing a harness differ by mod or DLC.
+
+The dispatcher makes the common Python modules available to hooks. For
+standalone type checking in an adopted mod, add the shared `Tests/InGame`
+and `Tests/Release` directories to the IDE's import paths. With sibling
+checkouts the equivalent command is
+
+```bash
+ty check --extra-search-path ../rimworld-common/Tests/InGame \
+  --extra-search-path ../rimworld-common/Tests/Release Tests/InGame/hooks.py
+```
 
 ## Files and recovery
 

@@ -68,7 +68,14 @@ def fake():
             print(prefix + "FAIL check-the-save: bad save", file=f)
             print(prefix + f"RESULT FAIL scenario={scenario} checks=1", file=f)
             return
-        for error in json.loads(os.environ["FAKE_ERRORS"]).get(scenario, []):
+        errors = json.loads(os.environ["FAKE_ERRORS"]).get(scenario, [])
+        loaded = {pid.lower() for pid in active}
+        for rule in json.loads(os.environ.get("FAKE_ERROR_RULES", "[]")):
+            required = {pid.lower() for pid in rule.get("requires", [])}
+            excluded = {pid.lower() for pid in rule.get("excludes", [])}
+            if required <= loaded and not excluded & loaded:
+                errors.append(rule["message"])
+        for error in errors:
             print(f"{stamp} ERROR [Verse] {error}", file=f)
         print(prefix + ("TEST smoke PASS: ok" if alt else "PASS smoke"), file=f)
         print(prefix + f"RESULT PASS scenario={scenario} checks=1", file=f)

@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -95,6 +96,49 @@ def prepare_results(run):
         target.unlink(missing_ok=True)
 
 
+def harness_properties(run, referenced):
+    """Share game paths with a transitive build, never the mod's output or deploy switches."""
+    harmony = run.harmony / release.HARMONY_DLL
+    properties = {
+        "rimworldmanageddir": f"RimWorldManagedDir={run.place.managed}/",
+        "harmonydll": f"HarmonyDll={harmony}",
+        "harmonyassembly": f"HarmonyAssembly={harmony}",
+    }
+    if referenced:
+        config = run.proj.config
+        expanded = release.build_command(config, run.place.rimworld, run.harmony)
+        requested = {name.lower() for name in run.profile.get("shared_properties", [])}
+        for raw, arg in zip(config.build.command, expanded):
+            match = re.fullmatch(
+                r"(?:--?|/)(?:p|property):([\w.]+)=(.*)", arg, re.IGNORECASE
+            )
+            if not match:
+                continue
+            name, value = match.groups()
+            key = name.lower()
+            if key in {
+                "deploytorimworld",
+                "outdir",
+                "outputpath",
+                "baseoutputpath",
+            }:
+                continue
+            if key in requested or any(
+                token in raw for token in ("{rimworld}", "{managed}", "{harmony}")
+            ):
+                require(
+                    not re.search(r"[,;]\s*[\w.]+=", value),
+                    "Use one MSBuild property per argument",
+                )
+                properties[key] = f"{name}={value}"
+                requested.discard(key)
+        require(
+            not requested,
+            f"Missing or unsafe shared build properties: {', '.join(sorted(requested))}",
+        )
+    return [f"-p:{value}" for value in properties.values()]
+
+
 def build(run):
     config = run.proj.config
     source = input_file(run.proj.root, config.folder)
@@ -113,19 +157,20 @@ def build(run):
     for folder in run.local.values():
         projects.extend(folder.glob("*.csproj"))
     # An independent harness (no ProjectReference) needs a separate mod build.
-    referenced = any(
-        (project.parent / ref.attrib["Include"]).resolve()
-        == (run.proj.root / config.build.project).resolve()
+    referenced = {
+        project
         for project in projects
-        for ref in ET.parse(project).iter("ProjectReference")
-    )
+        for ref in ET.parse(project).findall(".//{*}ProjectReference")
+        if (include := ref.get("Include"))
+        and (project.parent / include.replace("\\", "/")).resolve()
+        == (run.proj.root / config.build.project).resolve()
+    }
     if not referenced and not run.args.package:
         cmd = release.build_command(config, run.place.rimworld, run.harmony)
         # The release build keeps its warning policy. Development runs match
         # the harness projects, which use ordinary compiler warnings.
         cmd = [arg for arg in cmd if arg.lower() != "-warnaserror"]
         require(subprocess.call(cmd, cwd=run.proj.root) == 0, "Mod build failed")
-    harmony_dll = run.harmony / "1.7/Assemblies/0Harmony.dll"
     for project in projects:
         cmd = [
             "dotnet",
@@ -138,9 +183,7 @@ def build(run):
             "-v",
             "quiet",
             "-p:DeployToRimWorld=false",
-            f"-p:RimWorldManagedDir={run.place.managed}/",
-            f"-p:HarmonyDll={harmony_dll}",
-            f"-p:HarmonyAssembly={harmony_dll}",
+            *harness_properties(run, project in referenced),
         ]
         require(
             subprocess.call(cmd, cwd=run.proj.root) == 0, f"Build failed for {project}"
@@ -161,7 +204,7 @@ def locked(run):
     require(
         (run.place.managed / "RimWorld").is_file()
         and (run.place.app / "Data/Core").is_dir(),
-        "Set RIMWORLD_DIR to the RimWorld 1.7 install",
+        f"Set RIMWORLD_DIR to the RimWorld {release.RIMWORLD_VERSION} install",
     )
     require(
         run.mods_dir.is_dir() and run.logs.is_dir(),

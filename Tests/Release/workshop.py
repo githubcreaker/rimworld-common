@@ -5,19 +5,19 @@ settings are release.toml's tests.groups, tests.base_mods and tests.tested_mods.
 
 From the repository root, with Python 3.11 or later and nothing to install:
 
-    python3 <this folder>/workshop.py status [--mod DIR ...] [--base DIR ...] [--groups]
-    python3 <this folder>/workshop.py add ITEM --group NAME [--config NAME ...]
-    python3 <this folder>/workshop.py remove ITEM [--group NAME] [--keep-subscribed]
-    python3 <this folder>/workshop.py subscribe ITEM ...
-    python3 <this folder>/workshop.py unsubscribe ITEM ...
+    python3 -I <common>/Tests/run.py workshop status [--mod DIR ...] [--base DIR ...] [--groups]
+    python3 -I <common>/Tests/run.py workshop add ITEM --group NAME [--config NAME ...]
+    python3 -I <common>/Tests/run.py workshop remove ITEM [--group NAME] [--keep-subscribed]
+    python3 -I <common>/Tests/run.py workshop subscribe ITEM ...
+    python3 -I <common>/Tests/run.py workshop unsubscribe ITEM ...
 
 and, for a test runner:
 
-    python3 <this folder>/workshop.py list --out FILE [--mod DIR ...] [--base DIR ...] [--groups]
-    python3 <this folder>/workshop.py record --results DIR
-    python3 <this folder>/workshop.py differ FILE
-    python3 <this folder>/workshop.py sum DIR
-    python3 <this folder>/workshop.py game
+    python3 -I <common>/Tests/run.py workshop list --out FILE [--mod DIR ...] [--base DIR ...] [--groups]
+    python3 -I <common>/Tests/run.py workshop record --results DIR
+    python3 -I <common>/Tests/run.py workshop differ FILE
+    python3 -I <common>/Tests/run.py workshop sum DIR
+    python3 -I <common>/Tests/run.py workshop game
 
 status lists the game, the base mods and every group's mods, or the game and the mods in the folders --mod and --base
 give, or both with --groups, against the versions last tested, and warns about another subscribed item with the package
@@ -56,8 +56,9 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
-# release is beside this file; python3 -I would leave this folder off the path.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Direct invocations also need the shared planner for dependency checks.
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "InGame")]
 import release
 from release import Failure, say
 
@@ -513,14 +514,18 @@ def project(root=None):
     return Project(root, relative, text, release.load_config(text, relative))
 
 
-def tool_command(proj, *args):
-    """How to run this tool from the repository's root, for a message."""
-    here = Path(__file__).resolve()
+def workshop_command(root, *args):
+    """Use the same isolated dispatcher as the mod's other shared commands."""
+    here = release.COMMON / "run.py"
     try:
-        shown = here.relative_to(proj.root).as_posix()
+        shown = here.relative_to(root).as_posix()
     except ValueError:
         shown = str(here)
-    return shlex.join(["python3", shown, *args])
+    return shlex.join(["python3", "-I", shown, "workshop", *args])
+
+
+def tool_command(proj, *args):
+    return workshop_command(proj.root, *args)
 
 
 # ----- The list of the game and the mods
@@ -952,12 +957,7 @@ def described(result):
 
 def own_command(*args):
     """How to run this tool from the current folder, for a message."""
-    here = Path(__file__).resolve()
-    try:
-        shown = here.relative_to(Path.cwd().resolve()).as_posix()
-    except ValueError:
-        shown = str(here)
-    return shlex.join(["python3", shown, *args])
+    return workshop_command(Path.cwd().resolve(), *args)
 
 
 def doing_to(wanted):
@@ -1649,6 +1649,10 @@ def remove_from_settings(proj, item, group=None):
             del lines[start:end]
             removed.append(g.name)
     new_text = "\n".join(lines)
+    if not data["tests"]["groups"]:
+        raise Failure(
+            "Removing this item would delete the last test group. Add a baseline group first."
+        )
     return new_text, checked_edit(proj, new_text, data), left[::-1], removed[::-1]
 
 
@@ -1857,6 +1861,44 @@ def installed_items(place):
     return found
 
 
+def reserved_ids(proj):
+    """Packages owned by the runner, which can't also be staged as group extras."""
+    return {
+        proj.config.package_id.lower(),
+        *proj.tests.runner_mods,
+        *(m.package_id.lower() for m in proj.tests.base_mods),
+    }
+
+
+def group_loads(proj, configs, folders):
+    """Resolve actual launches including prepare hooks, without starting the game."""
+    if proj.profile:
+        from plan import Run
+
+        args = ["--plan"]
+        for config in configs:
+            args.extend(["--config", config])
+        for folder in folders:
+            args.extend(["--with-mod", str(folder)])
+        for launch in Run(proj, args).launches:
+            yield (
+                f"{launch.config}/{launch.name}",
+                {
+                    *(pid.lower() for pid in launch.mods),
+                    *(f"{GAME_ID}.{dlc.lower()}" for dlc in launch.dlcs),
+                },
+            )
+    else:
+        # A legacy runner has no profile describing its optional test mods.
+        for config in configs:
+            for name in proj.tests.scenarios:
+                ids = {f"{GAME_ID}.{dlc.lower()}" for dlc in proj.tests.configs[config]}
+                if name not in proj.tests.without_mod:
+                    ids.add(proj.config.package_id.lower())
+                    ids.update(m.package_id.lower() for m in proj.tests.base_mods)
+                yield f"{config}/{name}", ids
+
+
 class Planner:
     """Works out the mods to add to a group for a Workshop item: the item's mod, after the mods it depends on, each
     subscribed to and downloaded. Each item a dependency is taken from must be a mod with the dependency's package ID,
@@ -1870,6 +1912,8 @@ class Planner:
             game,
         )
         self.planned = []
+        self.folders = [place.workshop / m.workshop_id for m in self.group_mods]
+        self.runner_dependencies = []
         self.checked = (
             False  # whether base_mods and the group's mods were checked as installed
         )
@@ -1878,9 +1922,7 @@ class Planner:
         self.installed = None
 
     def check_installed(self):
-        """Checks that each Workshop mod of base_mods and the group, whose package IDs present() gives, is installed
-        with that package ID, as an author can change a mod's: else a dependency could look met by a mod that is
-        another now, or a mod added could have a package ID the group loads already."""
+        """Check installed package IDs before relying on a base or group mod to meet a dependency."""
         for where, mod in (*(("tests.base_mods", m) for m in self.proj.tests.base_mods), *(("the group", m) for m in self.group_mods)):  # fmt: skip
             folder = self.place.workshop / mod.workshop_id
             root = about(folder)
@@ -1891,13 +1933,8 @@ class Planner:
                 raise Failure(f"Workshop item {mod.workshop_id}, {mod.name} in {where}, is {found or 'no packageId'} now, by its {folder}/About/About.xml, not {mod.package_id}: give it its new package ID there first, and run its tests again")  # fmt: skip
 
     def present(self):
-        """The package IDs the group's launches load already, lower-cased."""
-        tests = self.proj.tests
-        mods = (*tests.base_mods, *self.group_mods, *self.planned)
-        return {m.package_id.lower() for m in mods} | {
-            self.proj.config.package_id.lower(),
-            *tests.runner_mods,
-        }
+        """Only group extras are guaranteed across every scenario."""
+        return {m.package_id.lower() for m in (*self.group_mods, *self.planned)}
 
     def listed(self):
         """Each mod the settings name, with where: base_mods, then each group's."""
@@ -1944,6 +1981,13 @@ class Planner:
         self.names[item] = f"{name} (Workshop item {item})"
         if package_id.lower() in self.present():
             raise Failure(f"Workshop item {item}, {name}, is {package_id}, which the group loads already from another item")  # fmt: skip
+        if package_id.lower() in reserved_ids(self.proj) or any(
+            m.workshop_id == item for m in self.proj.scenario_mods
+        ):
+            raise Failure(
+                f"Workshop item {item} ({package_id}) conflicts with a runner mod. "
+                "It cannot also be a group extra."
+            )
         for being, other in self.resolving:
             if other == package_id.lower():
                 raise Failure(f"Workshop item {item}, {name}, is {package_id}, as Workshop item {being} that needs it is: add them by hand")  # fmt: skip
@@ -1954,6 +1998,18 @@ class Planner:
         finally:
             self.resolving.pop()
         self.planned.append(release.Mod(item, package_id, name))
+        self.folders.append(folder)
+        if not self.resolving and self.runner_dependencies:
+            # The prepare hook can depend on the full set of extras, including
+            # the parent of a transitive dependency. Evaluate that set once.
+            for launch, active in group_loads(self.proj, self.configs, self.folders):
+                for consumer, dependency in self.runner_dependencies:
+                    if active.isdisjoint(dependency.package_ids):
+                        raise Failure(
+                            f"{consumer} needs {dependency.name} ({', '.join(dependency.package_ids)}), "
+                            f"which the runner does not guarantee in {launch}. "
+                            "Review the scenario's mods before adding this item to the group."
+                        )
 
     def check(self, item, package_id, wanted):
         if wanted is not None:
@@ -1963,7 +2019,11 @@ class Planner:
 
     def need(self, name, dependency):
         first = dependency.package_ids[0]
-        if first == GAME_ID or any(p in self.present() for p in dependency.package_ids):
+        choices = set(dependency.package_ids)
+        if GAME_ID in choices or choices & self.present():
+            return
+        if choices & reserved_ids(self.proj):
+            self.runner_dependencies.append((name, dependency))
             return
         for i, (_, package_id) in enumerate(self.resolving):
             if package_id in dependency.package_ids:
@@ -2067,7 +2127,7 @@ def command_add(args):
 
 def mentions(proj, terms):
     """The repository's lines, besides the tested list, that name a Workshop item or a package ID, case ignored."""
-    skip = [f":(exclude){proj.tests.tested_mods}"] if proj.tests.tested_mods else []
+    skip = [f":(exclude){proj.tested_name}"]
     patterns = [arg for term in terms for arg in ("-e", term)]
     done = subprocess.run(
         ["git", "-C", str(proj.root), "grep", "-n", "-I", "-F", "-i", *patterns, "--", ".", *skip],
@@ -2085,7 +2145,7 @@ def dependents(proj, item, groups, place):
     for g in groups:
         package_ids = {m.package_id.lower() for m in g.mods if m.workshop_id == item} | ({now} - {""})  # fmt: skip
         others = [m for m in g.mods if m.workshop_id != item]
-        present = {m.package_id.lower() for m in (*proj.tests.base_mods, *others)}
+        present = {m.package_id.lower() for m in others}
         for mod in others:
             folder = place.workshop / mod.workshop_id
             root = about(folder)
@@ -2098,8 +2158,13 @@ def dependents(proj, item, groups, place):
                 continue
             game = game or game_release(place)
             for dependency in dependencies(root, game):
-                if package_ids & set(dependency.package_ids) and not any(
-                    p in present for p in dependency.package_ids
+                choices = set(dependency.package_ids)
+                if not package_ids & choices or choices & present or GAME_ID in choices:
+                    continue
+                folders = [place.workshop / m.workshop_id for m in others]
+                if any(
+                    not choices & active
+                    for _, active in group_loads(proj, g.configs, folders)
                 ):
                     needs.append(f"{mod.name} in group {g.name}")
     return needs, unknown

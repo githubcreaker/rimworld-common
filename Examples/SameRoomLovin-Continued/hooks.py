@@ -6,6 +6,10 @@ CLEANUP = re.compile(
     r"Exception in (JobDriver fixed tick|CheckCurrentToilEndOrFail) for pawn .+ "
     r"driver=JobDriver_Lovin_(Group_Primary|Group_Secondary|Standard) \(toilIndex=3\)( driver\.job=\(.*\))?"
 )
+POLYAMORY_ERROR = (
+    "[Polyamory Beds (Vanilla Edition)] Patch operation Verse.PatchOperationSequence(count=4, "
+    'lastFailedOperation=Verse.PatchOperationAttributeSet(/Defs/ThingDef [defName="SlabDoubleBed"])(Name)) failed'
+)
 
 
 def errors(launch, text, records):
@@ -16,18 +20,14 @@ def errors(launch, text, records):
             r"SaveableFromNode exception: System\.ArgumentException: Can't load abstract class RimWorld\.Planet\.WorldComponent",
         ]
     if launch.name in ("polyamory", "allmods") and "Ideology" not in launch.dlcs:
-        expected = [
-            re.escape(
-                '[Polyamory Beds (Vanilla Edition)] Patch operation Verse.PatchOperationSequence(count=4, lastFailedOperation=Verse.PatchOperationAttributeSet(/Defs/ThingDef [defName="SlabDoubleBed"])(Name)) failed'
-            )
-            + "$"
-        ]
+        expected = [re.escape(POLYAMORY_ERROR) + "$"]
     problems = []
     cleanup = 0
     end = text.find("[SRLTEST] RESULT ")
-    for offset, lines in records:
+    for index, (offset, lines) in enumerate(records):
         first = lines[0]
-        if end == -1 or offset < end:
+        # SRL rejects startup errors even locally. They cannot satisfy a scenario expectation.
+        if index >= getattr(records, "early", 0) and (end == -1 or offset < end):
             if (
                 launch.name == "reservations"
                 and CLEANUP.fullmatch(first)
@@ -61,3 +61,12 @@ FAKE_ERRORS = {
     ]
     for name in ("removal-load", "removal-prep-load")
 }
+
+# allmods shares the reload harness. The patch depends on the actual mod set.
+FAKE_ERROR_RULES = [
+    {
+        "requires": ["Meltup.PolyamoryBeds.Vanilla"],
+        "excludes": ["ludeon.rimworld.ideology"],
+        "message": POLYAMORY_ERROR,
+    }
+]

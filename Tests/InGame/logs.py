@@ -42,6 +42,12 @@ def active(launch):
     ]
 
 
+class ErrorRecords(list):
+    """Keep the list interface for existing hooks. The first early entries precede startup."""
+
+    early = 0
+
+
 def errors(text, workshop_dir=None):
     markers = list(RECORD.finditer(text))
     command = re.search(
@@ -49,7 +55,7 @@ def errors(text, workshop_dir=None):
         text,
         re.MULTILINE,
     )
-    early, records = 0, []
+    records = ErrorRecords()
     for i, marker in enumerate(markers):
         if marker[1] not in ("ERROR", "FATAL", "CRITICAL"):
             continue
@@ -65,9 +71,9 @@ def errors(text, workshop_dir=None):
         ):
             continue
         if command and marker.start() < command.start():
-            early += 1
+            records.early += 1
         records.append((marker.start(), lines))
-    return early, records
+    return records.early, records
 
 
 @dataclass
@@ -112,7 +118,9 @@ def inspect(run, launch, text, run_id):
         dll = start.partition(field)[2]
         expected = run.mods_dir / run.folder / run.proj.config.build.dll
         if run.proj.config.package_id.lower() in wanted:
-            valid = bool(dll) and Path(dll).resolve() == expected.resolve()
+            valid = (
+                Path(dll).is_absolute() and Path(dll).resolve() == expected.resolve()
+            )
         else:
             valid = dll == "none"
             expected = "none"

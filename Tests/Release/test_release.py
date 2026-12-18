@@ -1064,6 +1064,19 @@ class CheckSource(unittest.TestCase):
     def test_a_good_mod(self):
         self.assertEqual(self.check(self.files), ("1.0.0", []))
 
+    def test_invalid_utf8_reports_both_files(self):
+        self.settings = config(
+            MINIMAL
+            + DECLARATIONS
+            + '[translations]\nkey_prefix = "Example."\ncode = ["Source"]\n'
+        )
+        files = dict(
+            self.files, **{"CHANGELOG.md": b"xxx\x80", "Source/Demo.cs": b"\xff"}
+        )
+        _, problems = self.check(files)
+        self.assertIn("CHANGELOG.md: invalid UTF-8 at byte 3", problems)
+        self.assertIn("Source/Demo.cs: invalid UTF-8 at byte 0", problems)
+
     def test_a_file_the_checkout_holds_otherwise(self):
         # As a Git filter, an eol attribute or core.autocrlf would leave it.
         commit = repository(self.dir, self.files)

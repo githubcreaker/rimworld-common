@@ -10,19 +10,21 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 import xml.etree.ElementTree as ET
-from pathlib import Path
-from unittest.mock import patch
+from pathlib import Path, PureWindowsPath
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(HERE / sub) for sub in ("Release", "InGame")]
+sys.path[:0] = [str(HERE / sub) for sub in ("Release", "InGame", "Runner")]
 import logs
 import plan
 import recovery
 import release
 import runner
 import session
+import validate
 import workshop
 from test_release import ABOUT, DECLARATIONS, MINIMAL, git, repository
 
@@ -80,6 +82,17 @@ def make_mod(folder, pid):
         folder / "About/About.xml",
         f"<ModMetaData><packageId>{pid}</packageId></ModMetaData>",
     )
+
+
+class Fingerprint(unittest.TestCase):
+    def test_names_use_git_separators_even_on_windows(self):
+        module = Mock()
+        module.name = "runner.py"
+        module.suffix = ".py"
+        module.relative_to.return_value = PureWindowsPath("InGame", "runner.py")
+        module.read_bytes.return_value = b"example"
+        with patch.object(Path, "iterdir", side_effect=[[], [], [module], []]):
+            self.assertEqual(list(release.common_hashes()), ["InGame/runner.py"])
 
 
 class External(unittest.TestCase):
@@ -283,6 +296,185 @@ class Runner(unittest.TestCase):
         with self.assertRaises(release.Failure):
             self.prepare("--with-mod", str(self.root / "other"))
 
+    def test_validate_only_group_with_only_item(self):
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        settings = self.repo / release.SETTINGS
+        text = (
+            SETTINGS
+            + 'mods = [{ workshop_id = "1", package_id = "demo.extra", name = "Extra" }]\n'
+        )
+        write(settings, text)
+        with contextlib.chdir(self.repo):
+            self.assertEqual(validate.main([]), 0)
+            with self.assertRaisesRegex(release.Failure, "last test group"):
+                workshop.remove_from_settings(workshop.project(self.repo), "1")
+        self.assertEqual(settings.read_text(), text)
+
+    def test_dependencies_are_checked_in_every_launch_with_extras(self):
+        folder = self.root / "workshop/222"
+        make_mod(folder, "demo.extra")
+        steam = Mock()
+        steam.subscribe.return_value = False, folder
+
+        def add(pid, alternatives=()):
+            entry = "<packageId>demo.extra</packageId>"
+            others = "".join(f"<li>{other}</li>" for other in alternatives)
+            write(
+                folder / "About/About.xml",
+                (
+                    f"<ModMetaData>{entry}<modDependencies><li><packageId>{pid}</packageId>"
+                    f"<displayName>Library</displayName><downloadUrl>https://example.com</downloadUrl>"
+                    f"<alternativePackageIds>{others}</alternativePackageIds></li></modDependencies></ModMetaData>"
+                ),
+            )
+            planner = workshop.Planner(
+                workshop.project(self.repo),
+                steam,
+                self.runplan.place,
+                [],
+                ["all"],
+                (1, 7),
+            )
+            planner.add("222")
+            return [m.package_id for m in planner.planned]
+
+        # An item declared in [workshop] is active in save only. The mod
+        # under test is also absent during load.
+        write(
+            self.profile,
+            PROFILE.replace('["$extras", "$mod"', '["$workshop", "$extras", "$mod"'),
+        )
+        for dependency in ("someone.addon", "me.demo"):
+            with (
+                self.subTest(pid=dependency),
+                self.assertRaisesRegex(release.Failure, "all/load"),
+            ):
+                add(dependency)
+        self.assertEqual(add("demo.harness"), ["demo.extra"])
+        self.assertEqual(add("someone.addon", ["demo.harness"]), ["demo.extra"])
+        # A prepare hook can supply an otherwise absent dependency when extras are present.
+        write(self.profile, 'hooks = "hooks.py"\n' + self.profile.read_text())
+        write(
+            self.profile.with_name("hooks.py"),
+            'def prepare(run):\n    if run.extras:\n        run.scenarios["load"].mods.insert(0, "someone.addon")\n',
+        )
+        self.assertEqual(add("someone.addon"), ["demo.extra"])
+        self.assertEqual(
+            {call.args for call in steam.subscribe.call_args_list}, {("222",)}
+        )
+
+    def test_transitive_dependency_is_checked_with_the_complete_group(self):
+        write(self.profile, 'hooks = "hooks.py"\n' + PROFILE)
+        write(
+            self.profile.with_name("hooks.py"),
+            'def prepare(run):\n    if "demo.top" in run.extras:\n'
+            "        for scenario in run.scenarios.values():\n"
+            '            scenario.mods.insert(0, "someone.addon")\n',
+        )
+        folders = {}
+        for item, pid, dependency in (
+            ("222", "demo.top", "demo.lib"),
+            ("333", "demo.lib", "someone.addon"),
+        ):
+            folders[item] = self.root / "workshop" / item
+            write(
+                folders[item] / "About/About.xml",
+                f"<ModMetaData><packageId>{pid}</packageId><modDependencies><li>"
+                f"<packageId>{dependency}</packageId><displayName>Library</displayName>"
+                "<downloadUrl>https://example.com</downloadUrl></li></modDependencies></ModMetaData>",
+            )
+        steam = Mock()
+        steam.subscribe.side_effect = lambda item: (False, folders[item])
+        planner = workshop.Planner(
+            workshop.project(self.repo), steam, self.runplan.place, [], ["core"], (1, 7)
+        )
+        planner.add("222")
+        self.assertEqual([m.workshop_id for m in planner.planned], ["333", "222"])
+
+    def test_removing_a_dependency_requires_an_alternative_in_every_launch(self):
+        place = self.runplan.place
+        write(place.app / "Version.txt", "1.7.9999")
+        write(
+            place.workshop / "222/About/About.xml",
+            "<ModMetaData><packageId>demo.extra</packageId><modDependencies><li>"
+            "<packageId>demo.lib</packageId><displayName>Library</displayName>"
+            "<alternativePackageIds><li>someone.addon</li></alternativePackageIds>"
+            "<downloadUrl>https://example.com</downloadUrl></li></modDependencies></ModMetaData>",
+        )
+        group = release.Group(
+            "demo",
+            ("all",),
+            (
+                release.Mod("333", "demo.lib", "Library"),
+                release.Mod("222", "demo.extra", "Extra"),
+            ),
+        )
+        for count, expected in ((1, ["Extra in group demo"]), (2, [])):
+            write(
+                self.profile,
+                PROFILE.replace('"$extras"', '"$workshop", "$extras"', count),
+            )
+            needs, unknown = workshop.dependents(
+                workshop.project(self.repo), "333", [group], place
+            )
+            self.assertEqual((needs, unknown), (expected, []))
+
+    def test_reference_build_uses_configured_game_paths(self):
+        write(self.profile, 'shared_properties = ["EngineVersion"]\n' + PROFILE)
+        write(
+            self.repo / release.SETTINGS,
+            SETTINGS.replace(
+                '"dotnet","build"',
+                '"dotnet","build","-p:GameDir={rimworld}","--property:EngineVersion=10",'
+                '"-p:DeployToRimWorld=true","-p:OutputPath={managed}/bad"',
+            ),
+        )
+        project = self.repo / "Tests/InGame/Harness/Demo.csproj"
+        write(
+            project,
+            r'<Project><ItemGroup><ProjectReference Update="x"/><ProjectReference Include="..\..\..\Source\Demo.csproj"/></ItemGroup></Project>',
+        )
+        run = self.prepare()
+        with patch.object(session.subprocess, "call", return_value=0) as build:
+            session.build(run)
+        build.assert_called_once()
+        args = build.call_args.args[0]
+        self.assertIn(f"-p:GameDir={self.install}", args)
+        self.assertIn("-p:EngineVersion=10", args)
+        self.assertIn("-p:DeployToRimWorld=false", args)
+        self.assertNotIn("-p:DeployToRimWorld=true", args)
+        self.assertFalse(any("OutputPath=" in arg for arg in args))
+        package = self.root / "package"
+        shutil.copytree(self.repo / "Mod", package)
+        write(package / run.proj.config.build.dll, "different")
+        inventory = self.root / "inventory"
+        write(inventory, release.folder_inventory(package))
+        run = self.prepare("--package", str(package), "--inventory", str(inventory))
+        with (
+            patch.object(session.subprocess, "call", return_value=0),
+            self.assertRaisesRegex(release.Failure, "DLL built here"),
+        ):
+            session.build(run)
+
+    def test_installed_dlcs_and_mod_flag_are_independent(self):
+        (self.runplan.place.app / "Data/Biotech").mkdir()
+        write(self.profile, "installed_dlcs = true\n" + PROFILE)
+        run = self.prepare()
+        self.assertEqual(run.launches[0].dlcs, ("Biotech",))
+        self.assertFalse(runner.use_mod_flag(run, run.launches[0]))
+        write(self.profile, "use_mod_flag = true\n" + self.profile.read_text())
+        for args, expected in (
+            ([], True),
+            (["--config", "all"], True),
+            (["--config", "core"], False),
+            (["--without-dlc", "Biotech"], False),
+        ):
+            run = self.prepare(*args)
+            self.assertEqual(runner.use_mod_flag(run, run.launches[0]), expected)
+        (run.place.app / "Data/AnotherExpansion").mkdir()
+        run = self.prepare("--config", "all")
+        self.assertFalse(runner.use_mod_flag(run, run.launches[0]))
+
     def test_extra_order_and_settings(self):
         make_mod(self.root / "extra", "Some.Extra")
         run = self.prepare("--with-mod", str(self.root / "extra"))
@@ -322,6 +514,7 @@ class Runner(unittest.TestCase):
             self.text.replace("me.demo,demo.harness", "demo.harness,me.demo"),
             self.text.replace("demo.harness", "no.mod"),
             self.text.replace("DETest_Demo", "other"),
+            self.text.replace(str(self.mods), os.path.relpath(self.mods)),
             self.text + ERROR + "late",
             self.text.split("RESULT")[0],
             ERROR + "error\n" + self.text.replace("Command line arguments", "unknown"),
@@ -470,6 +663,27 @@ class Runner(unittest.TestCase):
         self.assertIn("aborted: no colony saved", str(self.inspect(abort).problems))
         self.assertIn("ambiguous", str(self.inspect(self.text * 2).problems))
 
+    def test_abort_before_start_does_not_time_out_during_exit_grace(self):
+        run = self.runplan
+        run.start_timeout = 1
+        run.results.mkdir(parents=True)
+        log = (
+            f"{INFO}Command line arguments: -detestrun=core-save-{os.getpid()}-abc\n"
+            f"{INFO}[DETEST] RESULT FAIL checks=0 aborted: no save\n"
+        )
+        with (
+            patch.object(runner.subprocess, "Popen") as process,
+            patch.object(runner, "stop"),
+            patch.object(runner, "wait_game", side_effect=[False, False, True]),
+            patch.object(runner.secrets, "token_hex", return_value="abc"),
+            patch.object(runner, "player_log", return_value=log),
+            patch.object(runner.time, "monotonic", side_effect=[0, 0.1, 1.1]),
+        ):
+            process.return_value.returncode = 0
+            result = runner.play(run, self.launch)
+        self.assertIn("aborted: no save", str(result.problems))
+        self.assertNotIn("within 1 s", str(result.problems))
+
     def test_alternate_first_status_and_mod_membership(self):
         self.runplan.profile.update(log_format="test", check_mod_order=False)
         listing = " with mods:\n  - ludeon.rimworld\n  - demo.harness\n  - Me.Demo\n"
@@ -534,6 +748,97 @@ class Runner(unittest.TestCase):
             (i, [line]) for i, line in enumerate(same["FAKE_ERRORS"]["removal-load"])
         ]
         self.assertEqual(same["errors"](self.launch, "aborted", errors), [])
+
+    def test_srl_fake_patch_depends_on_loaded_mods_even_with_reload_alias(self):
+        example = HERE.parent / "Examples/SameRoomLovin-Continued"
+        profile = tomllib.loads((example / "runner.toml").read_text())
+        run = self.runplan
+        run.hooks = runpy.run_path(str(example / "hooks.py"))
+        run.tag = "SRLTEST"
+        run.profile["log_format"] = "test"
+        run.results.mkdir(parents=True)
+        run.savedata.mkdir()
+        shutil.copy2(HERE / "Runner/fake_game.py", run.place.managed / "RimWorld")
+        shutil.copytree(self.repo / "Mod", self.mods / run.folder)
+        make_mod(self.mods / "Harness", "demo.harness")
+        pid = "Meltup.PolyamoryBeds.Vanilla"
+        make_mod(self.mods / "Beds", pid)
+        with patch.dict(
+            os.environ,
+            FAKE_TAG=run.tag,
+            FAKE_PACKAGE="me.demo",
+            FAKE_DLL=run.proj.config.build.dll,
+            FAKE_FIELD="demo",
+            FAKE_FORMAT="test",
+            FAKE_MODE="",
+            FAKE_ERRORS=json.dumps(run.hooks["FAKE_ERRORS"]),
+            FAKE_ERROR_RULES=json.dumps(run.hooks["FAKE_ERROR_RULES"]),
+        ):
+            for name, dlcs, expected in (
+                ("polyamory", (), True),
+                ("polyamory", ("Ideology",), False),
+                ("allmods", ("Biotech",), True),
+                ("allmods", ("Biotech", "Ideology"), False),
+                ("reload", ("Biotech",), False),
+            ):
+                with self.subTest(scenario=name, dlcs=dlcs):
+                    launch = self.launch
+                    launch.name, launch.dlcs = name, dlcs
+                    launch.scenario.harness = profile["scenario"][name].get(
+                        "harness", ""
+                    )
+                    launch.mods = ["me.demo", "demo.harness"]
+                    if name != "reload":
+                        launch.mods.append(pid)
+                    runner.configure(run, launch, {})
+                    self.assertEqual(runner.play(run, launch).problems, [])
+                    self.assertEqual(
+                        "Patch operation" in launch.log.read_text(), expected
+                    )
+
+    def test_srl_startup_error_cannot_satisfy_a_patch_expectation(self):
+        same = runpy.run_path(
+            str(HERE.parent / "Examples/SameRoomLovin-Continued/hooks.py")
+        )
+        self.launch.name = "polyamory"
+        text = (
+            ERROR
+            + same["POLYAMORY_ERROR"]
+            + "\n"
+            + INFO
+            + "Command line arguments: test\n"
+        )
+        early, records = logs.errors(text)
+        self.assertEqual(early, 1)
+        problems = same["errors"](self.launch, text, records)
+        self.assertEqual(
+            [line.split(":")[0] for line in problems],
+            ["Unexpected error", "Missing expected error"],
+        )
+
+    def test_old_wounds_skip_scan_ignores_generated_code(self):
+        old = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
+        for directory in ("bin", "obj"):
+            write(
+                self.runplan.assets / "Harness" / directory / "Generated.cs",
+                '"SKIP generated: test"',
+            )
+        old["validate"](self.runplan)
+        write(self.runplan.assets / "Harness/Real.cs", '"SKIP missing: test"')
+        with self.assertRaisesRegex(release.Failure, "missing"):
+            old["validate"](self.runplan)
+
+    def test_rebuff_addon_screenshots_and_menu_language_change(self):
+        example = HERE.parent / "Examples/MoreOrLessRebuff/runner.toml"
+        profile = tomllib.loads(example.read_text())
+        scenarios = profile["scenario"]
+        self.assertIn("-mlrtestshots={out}", profile["defaults"]["args"])
+        for suffix in ("", "-off", "-on", "-language"):
+            self.assertEqual(
+                scenarios["addon-last" + suffix]["args"], ["-mlrtestaddon=last"]
+            )
+        german = plan.Scenario(**(profile["defaults"] | scenarios["german"]))
+        self.assertEqual((german.quick, german.language), (False, "English"))
 
     def launch_game(self, mode, *, measure=False, expected=1):
         run = self.runplan
