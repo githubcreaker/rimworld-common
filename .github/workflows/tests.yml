@@ -1,0 +1,17 @@
+name: Tests
+"on":
+  - push
+  - pull_request
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the shared test suite
+        run: python3 -m unittest discover -s Tests
+      - name: Check the revision pin
+        run: python3 -I Tests/run.py fingerprint

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Stand-in for the game in a temporary installation. Derive the evidence from the files it was given."""
+
+import json
+import os
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+def fake():
+    args = dict(arg[1:].split("=", 1) for arg in sys.argv[1:] if "=" in arg)
+    tag = os.environ["FAKE_TAG"]
+    scenario = args[tag.lower()]
+    run_id = args[tag.lower() + "run"]
+    savedata = Path(args["savedatafolder"])
+    mods = Path(__file__).parents[2] / "Mods"
+    active = [
+        li.text or ""
+        for li in ET.parse(savedata / "Config/ModsConfig.xml").findall("activeMods/li")
+    ]
+    folders = {}
+    for path in mods.glob("*/About/About.xml"):
+        pid = (ET.parse(path).findtext("packageId") or "").lower()
+        if pid in folders:
+            raise ValueError(f"Duplicate mod {pid}")
+        folders[pid] = path.parents[1]
+    for pid in active:
+        if not pid.startswith("ludeon.") and pid not in folders:
+            raise ValueError(f"No staged mod {pid}")
+    pid = os.environ["FAKE_PACKAGE"].lower()
+    dll = folders[pid] / os.environ["FAKE_DLL"] if pid in active else "none"
+    if isinstance(dll, Path) and not dll.is_file():
+        raise ValueError(f"Missing {dll}")
+    field = os.environ["FAKE_FIELD"]
+    alt = os.environ["FAKE_FORMAT"] == "test"
+    stamp = "2026-01-01 00:00:00.000"
+    info = f"{stamp} INFO [Verse] "
+    prefix = f"{info}[{tag}] "
+    mode = os.environ.get("FAKE_MODE", "")
+    if mode == "wrong-mods":
+        active.pop()
+    start = f"{prefix}start scenario={scenario} run={run_id}"
+    if not alt:
+        start += " mods=" + ",".join(active)
+    log = Path(os.environ["LOG_DIR"]) / "Player.log"
+    with log.open("w", encoding="utf-8") as f:
+        print(info + "Command line arguments: " + " ".join(sys.argv[1:]), file=f)
+        print(info + "Initializing new game with mods:", file=f)
+        for mod in active:
+            print("  - " + mod, file=f)
+        print(info + "Finished reading mods", file=f)
+        if mode in ("wrong-mods", "no-start"):
+            f.flush()
+            time.sleep(30)
+            return
+        print(start + f" {field}={dll}", file=f)
+        if mode == "hang":
+            f.flush()
+            time.sleep(30)
+            return
+        if mode == "checks":
+            print(prefix + "PASS loaded the fixture", file=f)
+            print(prefix + "SKIP optional: not active", file=f)
+            print(prefix + "NOTE coverage: one extra def", file=f)
+            print(prefix + "coverage: 9 defs", file=f)
+            print(prefix + "FAIL check-the-save: bad save", file=f)
+            print(prefix + f"RESULT FAIL scenario={scenario} checks=1", file=f)
+            return
+        for error in json.loads(os.environ["FAKE_ERRORS"]).get(scenario, []):
+            print(f"{stamp} ERROR [Verse] {error}", file=f)
+        print(prefix + ("TEST smoke PASS: ok" if alt else "PASS smoke"), file=f)
+        print(prefix + f"RESULT PASS scenario={scenario} checks=1", file=f)
+        if mode == "no-exit":
+            f.flush()
+            time.sleep(30)
+
+
+if __name__ == "__main__":
+    fake()

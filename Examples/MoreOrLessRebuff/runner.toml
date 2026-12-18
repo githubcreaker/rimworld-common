@@ -1,0 +1,34 @@
+prefix = "MLR"
+dll_field = "moreorlessrebuff"
+mod_folder = "MLRTest_MoreOrLessRebuff"
+settings = "MoreOrLessRebuffMod"
+layout = "per-config"
+work = "moreorlessrebuff-ingame-tests"
+
+[local]
+MLRTest_Harness = "Harness"
+MLRTest_AddOn = "AddOn"
+MLRTest_Remover = "Remover"
+
+[overlays]
+"MLRTest_Harness/Languages" = "Languages"
+
+[defaults]
+mods = ["$extras", "$mod", "mlrtest.harness"]
+args = ["-mlrtestshots={out}"]
+
+[scenario]
+reload = { parent = "main" }
+language = { parent = "main", quick = false }
+german = { parent = "main", quick = false }
+addon = { parent = "main", mods = ["$extras", "mlrtest.addon", "$mod", "mlrtest.harness"] }
+addon-off = { parent = "addon" }
+addon-on = { parent = "addon-off", mods = ["$extras", "mlrtest.addon", "$mod", "mlrtest.harness"] }
+addon-language = { parent = "addon-on", quick = false, mods = ["$extras", "mlrtest.addon", "$mod", "mlrtest.harness"] }
+addon-last = { parent = "main", harness = "addon", mods = ["$extras", "$mod", "mlrtest.harness", "mlrtest.addon"], args = ["-mlrtestaddon=last"] }
+addon-last-off = { parent = "addon-last", harness = "addon-off", args = ["-mlrtestaddon=last"] }
+addon-last-on = { parent = "addon-last-off", harness = "addon-on", mods = ["$extras", "$mod", "mlrtest.harness", "mlrtest.addon"], args = ["-mlrtestaddon=last"] }
+addon-last-language = { parent = "addon-last-on", quick = false, harness = "addon-language", mods = ["$extras", "$mod", "mlrtest.harness", "mlrtest.addon"], args = ["-mlrtestaddon=last"] }
+remove = { parent = "main", mods = ["$extras", "$mod", "mlrtest.harness", "mlrtest.remover"] }
+restore = { parent = "remove" }
+load = { parent = "save", quick = false }

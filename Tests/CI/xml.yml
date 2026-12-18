@@ -1,0 +1,38 @@
+name: XML
+"on":
+  - push
+  - pull_request
+permissions:
+  contents: read
+jobs:
+  xml:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mod
+          persist-credentials: false
+      - name: Read the pinned common commit
+        id: pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          IFS= read -r header < mod/Tests/Release/common.sha256
+          if [[ ! "$header" =~ ^"# commit "([a-f0-9]{40})$ ]]; then
+            echo "Invalid common.sha256 commit header" >&2
+            exit 1
+          fi
+          echo "commit=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: githubcreaker/rimworld-common
+          ref: ${{ steps.pin.outputs.commit }}
+          path: common
+          persist-credentials: false
+      - name: Verify the shared tools
+        shell: bash
+        run: python3 -I common/Tests/run.py fingerprint | cmp mod/Tests/Release/common.sha256 -
+      - name: Test the XML check
+        run: python3 -I -m unittest discover -s common/Tests/Release -p test_xmlcheck.py
+      - name: Check the mod
+        run: python3 -I common/Tests/run.py --repo mod xml

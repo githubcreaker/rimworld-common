@@ -1,0 +1,3 @@
+[environment]
+python-version = "3.11"
+extra-paths = ["Tests/Release", "Tests/InGame", "Tests/Deploy", "Tests/Runner"]

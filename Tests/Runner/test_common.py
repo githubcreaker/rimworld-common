@@ -1,0 +1,680 @@
+"""The shared command and runner work with a fourth, made-up mod, without a game, Steam or .NET."""
+
+import contextlib
+import io
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(HERE / sub) for sub in ("Release", "InGame")]
+import logs
+import plan
+import recovery
+import release
+import runner
+import session
+import workshop
+from test_release import ABOUT, DECLARATIONS, MINIMAL, git, repository
+
+SETTINGS = """
+[mod]
+folder = "Mod"
+package = "Demo"
+package_id = "me.demo"
+files = ["1.7/Assemblies/Demo.dll", "About/About.xml"]
+[build]
+project = "Source/Demo.csproj"
+dll = "1.7/Assemblies/Demo.dll"
+command = ["dotnet","build"]
+[tests]
+runner = ["{python}", "-I", "{common}/run.py", "game"]
+runner_mods = ["demo.harness", "someone.addon"]
+scenarios = ["save", "load"]
+without_mod = ["load"]
+[tests.configs]
+core = []
+all = ["Biotech"]
+[[tests.groups]]
+name = "demo"
+configs = ["core","all"]
+"""
+
+PROFILE = """
+prefix = "DE"
+mod_folder = "DETest_Demo"
+dll_field = "demo"
+settings = "DemoSettings"
+[local]
+DETest_Harness = "Harness"
+[workshop]
+"someone.addon" = "111"
+[defaults]
+mods = ["$extras", "$mod", "demo.harness"]
+[scenario.load]
+parent = "save"
+mods = ["$extras", "demo.harness"]
+need_pass = true
+quick = false
+"""
+INFO = "2026-12-01 12:34:56.000  INFO [Verse] "
+ERROR = "2026-12-01 12:34:56.000 ERROR [Verse] "
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def make_mod(folder, pid):
+    write(
+        folder / "About/About.xml",
+        f"<ModMetaData><packageId>{pid}</packageId></ModMetaData>",
+    )
+
+
+class External(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "repo with spaces"
+        self.root.mkdir()
+        self.out = self.root.parent / "output"
+        self.common = self.root.parent / "common"
+        self.common.mkdir()
+        self.revision = repository(
+            self.common,
+            {
+                f"Tests/{name}": (HERE / name).read_bytes()
+                for name in release.common_hashes()
+            },
+        )
+        self.tool = self.common / "Tests/run.py"
+        self.pin = subprocess.check_output(
+            [sys.executable, "-I", self.tool, "fingerprint"]
+        )
+        self.assertTrue(self.pin.startswith(f"# commit {self.revision}\n".encode()))
+
+    def cli(self, *args):
+        return subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(self.tool),
+                "--repo",
+                str(self.root),
+                "release",
+                *args,
+            ],
+            cwd=self.root.parent,
+            env=dict(os.environ, RIMWORLD_DIR=str(self.root / "no-game")),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def prepare(self, pin):
+        settings = (
+            MINIMAL.replace(
+                '["About/About.xml"]', '["About/About.xml", "About/Preview.png"]'
+            )
+            + DECLARATIONS
+        )
+        files = {
+            release.SETTINGS: settings.encode(),
+            "Example/About/About.xml": ABOUT.format(version="1.0.0").encode(),
+            "Example/About/Preview.png": b"png",
+            "CHANGELOG.md": b"# Changelog\n\n## 1.0.0\n\n- First.\n",
+        }
+        if pin:
+            files[release.LOCK] = pin
+        repository(self.root, files)
+
+    def test_external_tool_commit_and_verify(self):
+        self.prepare(self.pin)
+        (self.root / release.SETTINGS).write_text("broken")
+        done = self.cli("qualify", "--out", str(self.out))
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotEqual(self.cli("check", "--worktree").returncode, 0)
+        report = self.out / release.REPORT
+        git(self.root, "tag", "-a", "-m", "Test release", "v1.0.0")
+        self.assertEqual(self.cli("verify", "--report", str(report)).returncode, 0)
+        data = json.loads(report.read_text())
+        self.assertEqual(data["common_commit"], self.revision)
+        report.write_text(json.dumps(dict(data, common_commit="1" * 40)))
+        self.assertEqual(self.cli("verify", "--report", str(report)).returncode, 1)
+        data["tool_sha256"].pop("InGame/logs.py")
+        report.write_text(json.dumps(data))
+        self.assertEqual(self.cli("verify", "--report", str(report)).returncode, 1)
+
+    def test_missing_pin_cannot_publish(self):
+        self.prepare(None)
+        done = self.cli("qualify", "--out", str(self.out))
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertFalse(
+            json.loads((self.out / release.REPORT).read_text())["eligible"]
+        )
+
+    def test_wrong_pin_stops_check(self):
+        self.prepare(b"stale")
+        (self.root / release.LOCK).write_bytes(self.pin)
+        done = self.cli("check")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("differs from the shared tools", done.stdout)
+        self.assertEqual(self.cli("check", "--worktree").returncode, 0)
+
+    def test_pin_needs_the_commit_even_if_hashes_match(self):
+        self.prepare(self.pin)
+        git(self.common, "commit", "--allow-empty", "-m", "Another revision")
+        self.assertEqual(self.cli("check").returncode, 1)
+        self.tool.write_text(self.tool.read_text() + "\n# changed\n")
+        done = subprocess.run(
+            [sys.executable, "-I", self.tool, "fingerprint"],
+            check=False,
+            capture_output=True,
+        )
+        self.assertEqual(done.returncode, 2)
+        self.assertFalse(done.stdout)
+
+
+class Runner(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.work = self.root / "work"
+        self.install = self.root / "RimWorld"
+        self.mods = self.install / "RimWorld.app/Mods"
+        self.logs = self.root / "Logs"
+        self.mods.mkdir(parents=True)
+        write(self.install / "RimWorld.app/Contents/MacOS/RimWorld", "")
+        (self.install / "RimWorld.app/Data/Core").mkdir(parents=True)
+        write(self.logs / "Player.log", "old log")
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                RIMWORLD_DIR=str(self.install),
+                LOG_DIR=str(self.logs),
+                WORKSHOP_DIR=str(self.root / "workshop"),
+                DE_TEST_DIR=str(self.work),
+            )
+        )
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.profile = self.repo / "Tests/InGame/runner.toml"
+        write(self.repo / release.SETTINGS, SETTINGS)
+        write(self.profile, PROFILE)
+        make_mod(self.repo / "Tests/InGame/Harness", "demo.harness")
+        make_mod(self.repo / "Mod", "me.demo")
+        write(self.repo / "Mod/1.7/Assemblies/Demo.dll", "mod")
+        self.runplan = self.prepare("--config", "core")
+        self.launch = self.runplan.launches[0]
+        self.text = (
+            INFO
+            + "Command line arguments: -detestrun=abc\n"
+            + INFO
+            + f"[DETEST] start scenario=save run=abc mods=ludeon.rimworld,me.demo,demo.harness demo={self.mods}/DETest_Demo/1.7/Assemblies/Demo.dll\r\n"
+            + INFO
+            + "[DETEST] SKIP a dependency: not loaded\n"
+            + INFO
+            + "[DETEST] RESULT PASS scenario=save checks=3\n"
+        )
+
+    def prepare(self, *args):
+        return plan.Run(workshop.project(self.repo), list(args))
+
+    def test_documented_profile_works_with_release_example(self):
+        def example(path):
+            return (HERE / path).read_text().split("```toml\n", 1)[1].split("```", 1)[0]
+
+        write(self.repo / release.SETTINGS, example("Release/RELEASE.md"))
+        write(self.profile, example("InGame/README.md"))
+        make_mod(self.repo / "Tests/InGame/Harness", "someone.mymodtests")
+        make_mod(self.repo / "My Mod", "someone.MyMod")
+        run = self.prepare("--plan", "--config", "core", "load")
+        self.assertEqual(run.names, ["main", "load"])
+        self.assertEqual(
+            run.launches[-1].mods,
+            ["brrainz.harmony", "someone.MyMod", "someone.mymodtests"],
+        )
+
+    def test_plans_and_prerequisites(self):
+        run = self.prepare("--config", "all", "load")
+        self.assertEqual(run.names, ["save", "load"])
+        self.assertEqual(
+            logs.active(run.launches[1]),
+            ["ludeon.rimworld", "ludeon.rimworld.biotech", "demo.harness"],
+        )
+        self.assertNotIn("-quicktest", run.launches[1].args)
+        self.assertEqual(run.proj.group_items(), {"111"})
+        self.assertEqual(
+            workshop.entries_of(run.proj, [], run.place),
+            [("someone.addon", self.root / "workshop/111")],
+        )
+        self.assertEqual(
+            run.proj.tested_path, self.repo / "Tests/InGame/tested-mods.tsv"
+        )
+
+    def test_bad_inputs_fail_before_staging(self):
+        for bad in (
+            PROFILE.replace("quick =", "quik ="),
+            PROFILE.replace("save", "load"),
+            PROFILE.replace("$mod", "unknown.mod"),
+            PROFILE.replace("DETest_Demo", "../outside"),
+            PROFILE.replace("111", "0"),
+            PROFILE.replace('Harness"', '../Harness"'),
+        ):
+            with self.subTest(profile=bad), self.assertRaises(release.Failure):
+                self.profile.write_text(bad)
+                self.prepare()
+        self.assertFalse(self.work.exists())
+
+    def test_reject_duplicate_mod(self):
+        make_mod(self.root / "other", "DEMO.HARNESS")
+        with self.assertRaises(release.Failure):
+            self.prepare("--with-mod", str(self.root / "other"))
+
+    def test_extra_order_and_settings(self):
+        make_mod(self.root / "extra", "Some.Extra")
+        run = self.prepare("--with-mod", str(self.root / "extra"))
+        run.savedata.mkdir(parents=True)
+        runner.configure(run, run.launches[1], {"save": b"saved settings"})
+        xml = ET.parse(run.savedata / "Config/ModsConfig.xml")
+        self.assertEqual(
+            [v.text for v in xml.findall("activeMods/li")],
+            ["ludeon.rimworld", "some.extra", "demo.harness"],
+        )
+        self.assertEqual(run.settings.read_bytes(), b"saved settings")
+        runner.configure(run, run.launches[0], {})
+        self.assertFalse(run.settings.exists())
+
+    def inspect(self, text):
+        return logs.inspect(self.runplan, self.launch, text, "abc")
+
+    def test_evidence(self):
+        result = self.inspect(ERROR + "engine\n" + self.text)
+        self.assertEqual(
+            (result.problems, result.early, result.checks, result.skips),
+            ([], 1, 3, ["a dependency"]),
+        )
+        self.assertFalse(
+            self.inspect(
+                self.text.replace("Command line arguments", "unknown")
+            ).problems
+        )
+
+    def test_bad_evidence(self):
+        for text in (
+            "",
+            self.text.replace("abc", "def"),
+            self.text.replace("checks=3", "checks=0"),
+            self.text.replace("PASS", "FAIL"),
+            self.text.replace("scenario=save checks", "scenario=load checks"),
+            self.text.replace("me.demo,demo.harness", "demo.harness,me.demo"),
+            self.text.replace("demo.harness", "no.mod"),
+            self.text.replace("DETest_Demo", "other"),
+            self.text + ERROR + "late",
+            self.text.split("RESULT")[0],
+            ERROR + "error\n" + self.text.replace("Command line arguments", "unknown"),
+        ):
+            with self.subTest(log=text):
+                self.assertTrue(self.inspect(text).problems)
+
+    def test_alternate_log(self):
+        self.runplan.profile["log_format"] = "test"
+        listing = " with mods:\n  - ludeon.rimworld\n  - Me.Demo\n  - demo.harness (incompatible version)\n"
+        text = listing + INFO + "[DETEST] TEST one PASS: ok\n" + self.text
+        self.assertEqual(self.inspect(text).checks, 1)
+        self.assertFalse(self.inspect(text).problems)
+        self.assertEqual(logs.game_mods(text + listing), logs.active(self.launch))
+        self.assertFalse(logs.game_mods(listing))
+        self.assertFalse(logs.game_mods(listing + "  - pending"))
+        self.assertEqual(logs.game_mods(listing + "\n"), logs.active(self.launch))
+
+    def test_extra_mod_inside_install_is_restored(self):
+        self.work.mkdir()
+        original = self.mods / "Installed"
+        make_mod(original, "extra.installed")
+        write(original / release.WORKSHOP_ID, "12345")
+        run = self.prepare("--with-mod", str(original))
+        run.digests = {"extra.installed": workshop.folder_sum(original)}
+        run.changed = set()
+        with session.staged(run):
+            copy = self.mods / "DETest_Extra1"
+            self.assertFalse(original.exists())
+            self.assertEqual(plan.package_id(copy), "extra.installed")
+            self.assertFalse((copy / release.WORKSHOP_ID).exists())
+            self.assertFalse(run.changed)
+        self.assertEqual((original / release.WORKSHOP_ID).read_text(), "12345")
+        self.assertFalse(copy.exists())
+
+    def test_locks_exclude_other_mods(self):
+        with (
+            patch.object(session.sys, "platform", "darwin"),
+            patch.object(workshop, "game_running", return_value=False),
+            session.locked(self.runplan),
+            self.assertRaises(release.Failure),
+            session.locked(self.runplan),
+        ):
+            self.fail("lock not held")
+        self.assertFalse(list(self.root.rglob(".rimworld-common-lock")))
+
+    def test_interrupted_stage_restores_links_and_logs(self):
+        self.work.mkdir()
+        original = self.mods / "Existing"
+        make_mod(original, "me.demo")
+        linked = self.mods / "Linked"
+        linked.symlink_to(original.name)
+        make_mod(self.mods / "Other", "other.mod")
+        with self.assertRaises(KeyboardInterrupt), session.staged(self.runplan):
+            self.assertFalse(linked.is_symlink())
+            self.assertTrue((self.mods / "Other").is_dir())
+            (self.logs / "Player.log").write_text("new")
+            (self.logs / "Player-prev.log").write_text("more")
+            raise KeyboardInterrupt()
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(os.readlink(linked), original.name)
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+        self.assertFalse((self.logs / "Player-prev.log").exists())
+        self.assertEqual(
+            {p.name for p in self.mods.iterdir()}, {"Other", "Linked", "Existing"}
+        )
+        self.assertFalse(list(self.work.iterdir()))
+
+    def test_restore_conflict_preserves_both(self):
+        self.work.mkdir()
+        original = self.mods / "Existing"
+        make_mod(original, "me.demo")
+        with self.assertRaises(release.Failure), session.staged(self.runplan):
+            write(original / "new", "new files")
+        self.assertTrue(
+            (
+                recovery.location(self.runplan) / "parked-mods/Existing/About/About.xml"
+            ).is_file()
+        )
+        self.assertEqual((original / "new").read_text(), "new files")
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+
+    def test_unowned_work_and_test_mod_are_preserved(self):
+        write(self.runplan.savedata / "keep", "save")
+        with self.assertRaises(release.Failure):
+            session.reset_owned(self.runplan.savedata, "DETEST")
+        self.assertTrue((self.runplan.savedata / "keep").exists())
+        make_mod(self.mods / "DETest_Demo", "unrelated.mod")
+        with self.assertRaises(release.Failure), session.staged(self.runplan):
+            self.fail("overwrote an unrelated mod")
+
+    def test_changed_during_run(self):
+        row = ("some.mod", "workshop 9", "1", "", "", "sum")
+        path = self.root / "mods.tsv"
+        runner.write_list(path, [(row, "as tested")], {"some.mod"})
+        rows = workshop.read_rows(path, workshop.LIST_HEADER)
+        self.assertEqual(workshop.record(None, rows, {"some.mod"})[0], [])
+
+    def test_package_tamper_stops_next_launch(self):
+        run = self.runplan
+        run.results.mkdir(parents=True)
+        run.inventory = release.folder_inventory(self.repo / "Mod")
+
+        def alter(*args):
+            (self.mods / run.folder / "extra").touch()
+            return self.inspect(self.text)
+
+        with (
+            session.staged(run),
+            patch.object(runner, "play", side_effect=alter) as play,
+        ):
+            table = io.StringIO()
+            self.assertEqual(runner.run_launches(run, table), 1)
+            self.assertEqual(play.call_count, 1)
+            self.assertIn("package copy changed", table.getvalue())
+
+    def test_explicit_settings_override_inherited_settings(self):
+        own = self.root / self.runplan.settings.name
+        write(own, "<chosen/>")
+        run = self.prepare("--mod-config", str(own))
+        run.savedata.mkdir(parents=True)
+        for launch in run.launches:
+            runner.configure(run, launch, {"save": b"parent"})
+            self.assertEqual(run.settings.read_text(), "<chosen/>")
+
+    def test_scenario_lists_are_independent(self):
+        self.profile.write_text(
+            PROFILE.replace('mods = ["$extras", "demo.harness"]', "").replace(
+                "[defaults]", '[defaults]\nargs = ["abc"]'
+            )
+        )
+        path = self.repo / release.SETTINGS
+        path.write_text(SETTINGS.replace('without_mod = ["load"]', ""))
+        run = self.prepare()
+        run.scenarios["load"].mods.insert(0, "extra.mod")
+        run.scenarios["load"].args.append("another")
+        self.assertEqual(
+            run.scenarios["save"].mods, ["$extras", "$mod", "demo.harness"]
+        )
+        self.assertEqual(run.profile["defaults"]["args"], ["abc"])
+
+    def test_abort_text_and_duplicate_results(self):
+        abort = self.text.replace(
+            "PASS scenario=save checks=3", "FAIL checks=0 aborted: no colony saved"
+        )
+        self.assertIn("aborted: no colony saved", str(self.inspect(abort).problems))
+        self.assertIn("ambiguous", str(self.inspect(self.text * 2).problems))
+
+    def test_alternate_first_status_and_mod_membership(self):
+        self.runplan.profile.update(log_format="test", check_mod_order=False)
+        listing = " with mods:\n  - ludeon.rimworld\n  - demo.harness\n  - Me.Demo\n"
+        text = (
+            listing
+            + INFO
+            + "[DETEST] TEST one FAIL: expected PASS: abc SKIP: b\n"
+            + self.text
+        )
+        result = self.inspect(text)
+        self.assertEqual((result.checks, result.skips), (0, []))
+        self.assertIn("failed check: one", result.problems)
+        passed = text.replace("one FAIL:", "one PASS:")
+        self.assertFalse(self.inspect(passed).problems)
+        self.assertTrue(self.inspect(passed.replace("Me.Demo", "wrong.mod")).problems)
+
+    def test_legacy_work_and_other_results_survive(self):
+        with patch.dict(os.environ, TMPDIR=str(self.root), DE_TEST_DIR=""):
+            self.assertEqual(self.prepare().work, self.root / "demo-ingame-tests")
+        run = self.runplan
+        write(run.savedata / ".de-ingame-tests-savedata", "")
+        keep = [
+            "all-load.log",
+            "all-coverage.tsv",
+            "all/settings-window.png",
+            "all/player-main.log",
+        ]
+        for name in keep:
+            write(run.results / name, "keep")
+        write(self.launch.log, "old")
+        session.prepare_results(run)
+        session.reset_owned(run.savedata, run.tag)
+        self.assertFalse(self.launch.log.exists())
+        self.profile.write_text('layout = "per-config"\n' + PROFILE)
+        write(run.results / "core/settings-window.png", "old")
+        session.prepare_results(self.prepare("--config", "core"))
+        self.assertFalse((run.results / "core/settings-window.png").exists())
+        for name in keep:
+            self.assertEqual((run.results / name).read_text(), "keep")
+
+    def test_unknown_results_are_preserved(self):
+        write(self.launch.log, "personal")
+        with self.assertRaises(release.Failure):
+            session.prepare_results(self.runplan)
+        self.assertEqual(self.launch.log.read_text(), "personal")
+
+    def test_mod_specific_hooks(self):
+        old = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
+        self.runplan.args.perf = 2
+        self.assertEqual(old["matching_saves"](self.runplan, "core"), {})
+        for args in (["--perf", "1"], ["--preview", str(self.work)]):
+            with self.assertRaisesRegex(release.Failure, "--without-dlc"):
+                self.runplan.args = plan.arguments(
+                    args + ["--without-dlc", "Biotech"], old
+                )
+                old["prepare"](self.runplan)
+        same = runpy.run_path(
+            str(HERE.parent / "Examples/SameRoomLovin-Continued/hooks.py")
+        )
+        self.launch.name = "removal-load"
+        errors = [
+            (i, [line]) for i, line in enumerate(same["FAKE_ERRORS"]["removal-load"])
+        ]
+        self.assertEqual(same["errors"](self.launch, "aborted", errors), [])
+
+    def launch_game(self, mode, *, measure=False, expected=1):
+        run = self.runplan
+        write(run.place.app / "Version.txt", "1.7.9999")
+        shutil.copy2(HERE / "Runner/fake_game.py", run.place.managed / "RimWorld")
+        self.launch.measure = measure
+        run.timeout = 1 if mode == "hang" else 10
+        run.start_timeout = 1 if mode == "no-start" else 9
+        output = io.StringIO()
+        with (
+            patch.dict(
+                os.environ,
+                FAKE_TAG=run.tag,
+                FAKE_DLL=run.proj.config.build.dll,
+                FAKE_PACKAGE="me.demo",
+                FAKE_FIELD="demo",
+                FAKE_FORMAT="checks",
+                FAKE_ERRORS="{}",
+                FAKE_MODE=mode,
+            ),
+            patch.object(workshop, "game_running", return_value=False),
+            patch.object(session.sys, "platform", "darwin"),
+            patch.object(session, "build"),
+            patch.object(runner, "EXIT_GRACE", 0.5),
+            contextlib.redirect_stdout(output),
+        ):
+            began = time.monotonic()
+            if expected in (2, 130):
+                # The CLI maps a setup failure to exit 2. Run it through the real dispatcher.
+                dispatch = runpy.run_path(str(HERE / "run.py"))["main"]
+                with (
+                    patch.object(runner, "Run", return_value=self.runplan),
+                    contextlib.chdir(self.repo),
+                    contextlib.redirect_stderr(output),
+                ):
+                    status = dispatch(["game"])
+            else:
+                status = runner.execute(self.runplan)
+            self.assertEqual(status, expected, output.getvalue())
+            self.assertLess(time.monotonic() - began, 7, output.getvalue())
+        self.assertFalse(list(self.mods.iterdir()))
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+        self.assertFalse(recovery.location(self.runplan).exists())
+        return output.getvalue()
+
+    def test_real_process_overall_timeout_and_peak_memory(self):
+        output = self.launch_game("hang", measure=True)
+        self.assertIn("stopped after 1s", output)
+        self.assertRegex(
+            self.launch.stdout.read_text(), r"[1-9][0-9]*  maximum resident set size"
+        )
+
+    def test_real_process_start_timeout(self):
+        output = self.launch_game("no-start", expected=2)
+        self.assertIn("didn't start within 1 s", output)
+        self.assertFalse(self.runplan.launches[1].log.exists())
+
+    def test_real_process_wrong_mods(self):
+        self.assertIn(
+            "without demo.harness", self.launch_game("wrong-mods", expected=2)
+        )
+
+    def test_real_process_exit_deadline(self):
+        self.assertIn("after RESULT", self.launch_game("no-exit"))
+
+    def test_real_process_archived_checks_and_summary(self):
+        output = self.launch_game("checks")
+        for text in (
+            "PASS loaded the fixture",
+            "FAIL check-the-save",
+            "SKIP optional",
+            "NOTE coverage",
+            "coverage: 9 defs",
+            "Summary",
+        ):
+            self.assertIn(text, output)
+        self.assertRegex(output, r"FAILED core: save in [\d.]+ s")
+
+    def test_real_process_pass(self):
+        self.assertIn("PASSED core: load", self.launch_game("", expected=0))
+
+    def test_interrupt_reaps_the_stand_in_and_restores_the_install(self):
+        wait = runner.wait_game
+        children = []
+
+        def interrupt_once(process, timeout, measure):
+            if not children:
+                children.append(process)
+                raise KeyboardInterrupt
+            return wait(process, timeout, measure)
+
+        with patch.object(runner, "wait_game", side_effect=interrupt_once):
+            self.launch_game("hang", expected=130)
+        self.assertEqual(len(children), 1)
+        self.assertIsNotNone(children[0].returncode)
+
+    def test_recover_after_abrupt_exit(self):
+        original = self.mods / "Installed"
+        make_mod(original, "me.demo")
+        write(original / "my-file", "important")
+        write(self.logs / "Player-prev.log", "older log")
+        # The child exits without unwinding either context manager.
+        program = """
+import os, sys
+from pathlib import Path
+sys.path[:0] = sys.argv[1:]
+import plan, session, workshop
+run = plan.Run(workshop.project(Path.cwd()), ["--config", "core"])
+session.sys.platform = "darwin"
+workshop.game_running = lambda: False
+with session.locked(run), session.staged(run):
+    (run.logs / "Player.log").write_text("substitute")
+    (run.logs / "Player-prev.log").unlink()
+    os._exit(73)
+"""
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", program, HERE / "InGame", HERE / "Release"],
+            cwd=self.repo,
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(done.returncode, 73, done.stderr)
+        self.assertEqual(
+            {p.name for p in self.mods.iterdir()}, {"DETest_Demo", "DETest_Harness"}
+        )
+        self.assertFalse(original.exists())
+        with (
+            patch.object(session.sys, "platform", "darwin"),
+            patch.object(workshop, "game_running", return_value=False),
+            session.locked(self.prepare("--work", str(self.root / "next"))),
+        ):
+            self.assertEqual(list(self.mods.iterdir()), [original])
+            self.assertEqual((original / "my-file").read_text(), "important")
+            self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+            self.assertEqual((self.logs / "Player-prev.log").read_text(), "older log")
+        self.assertFalse(recovery.location(self.runplan).exists())
+
+    def test_recovery_does_not_trust_tampered_backup(self):
+        folder = recovery.start(self.runplan, [], ["Demo"])
+        write(folder / "log-backup/Player.log", "bad")
+        with self.assertRaisesRegex(release.Failure, "Changed log backup"):
+            recovery.restore(self.runplan)
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")

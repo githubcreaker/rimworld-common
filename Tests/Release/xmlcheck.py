@@ -1,0 +1,1418 @@
+#!/usr/bin/env python3
+"""Checks the XML of a RimWorld mod's repository, without the game. XML.md here says what it checks, and how to use it
+in another mod's repository: it is one file, with nothing to install but Python 3.9 or later.
+
+From the repository's root:
+
+    python3 xmlcheck.py [--mod DIR] [--version-file FILE ...] [PATH ...]
+
+With no PATH it checks every file git lists, committed or not, except those git ignores (every file under the current
+folder outside a git repository); with PATHs, the files and folders given. Every XML file must be well-formed, as must
+project files (.csproj, .props, .targets) and XSL. Each folder holding About/About.xml is a mod, and its files are
+checked by where they are, as the game reads them: About.xml, Manifest.xml, LoadFolders.xml, Keyed and DefInjected
+translations, Defs and Patches.
+
+The files a mod's Defs, Patches and translations are in count as the game loads them, for each version the mod
+supports: from the folders LoadFolders.xml lists for it, or else the version's own folder, Common and the mod's top.
+
+--mod names the mod the version files belong to (by default the only folder with About/About.xml); --version-file a
+.csproj or .props whose <Version> must be that mod's version, with About.xml's <modVersion> and Manifest.xml's
+<version>. It prints one problem a line, as path:line: message, and exits 1 if there are any, 2 on a wrong argument.
+"""
+
+import argparse
+import codecs
+import os
+import re
+import subprocess
+import sys
+import xml.parsers.expat
+from pathlib import Path
+
+XML_SUFFIXES = {
+    ".xml",
+    ".xsl",
+    ".xslt",
+    ".csproj",
+    ".props",
+    ".targets",
+    ".resx",
+    ".nuspec",
+}
+ROOTS = {
+    ".csproj": "Project",
+    ".props": "Project",
+    ".targets": "Project",
+    ".resx": "root",
+    ".nuspec": "package",
+}
+
+# The elements the game reads in About.xml, by what each holds.
+ABOUT_TEXT = {
+    "packageId",
+    "name",
+    "shortName",
+    "author",
+    "modIconPath",
+    "modVersion",
+    "url",
+    "description",
+    "steamAppId",
+}
+ABOUT_LISTS = {
+    "authors",
+    "supportedVersions",
+    "loadBefore",
+    "loadAfter",
+    "incompatibleWith",
+    "forceLoadBefore",
+    "forceLoadAfter",
+}
+PACKAGE_LISTS = {
+    "loadBefore",
+    "loadAfter",
+    "incompatibleWith",
+    "forceLoadBefore",
+    "forceLoadAfter",
+}
+BY_VERSION = {
+    "descriptionsByVersion",
+    "modDependenciesByVersion",
+    "loadBeforeByVersion",
+    "loadAfterByVersion",
+    "incompatibleWithByVersion",
+}
+ABOUT_OBSOLETE = {"targetVersion": "the game ignores it: use <supportedVersions>"}
+ABOUT_REQUIRED = ("name", "packageId", "description", "supportedVersions")
+DEPENDENCY_ELEMENTS = {
+    "packageId",
+    "displayName",
+    "downloadUrl",
+    "steamWorkshopUrl",
+    "alternativePackageIds",
+}
+# Manifest.xml is read by mod managers, such as Fluffy's Mod Manager, not by the game.
+MANIFEST_TEXT = {
+    "identifier",
+    "version",
+    "manifestUri",
+    "downloadUri",
+    "showCrossPromotions",
+}
+MANIFEST_LISTS = {
+    "targetVersions",
+    "dependencies",
+    "incompatibleWith",
+    "loadBefore",
+    "loadAfter",
+    "suggests",
+}
+
+GAME_VERSION = re.compile(r"[0-9]+\.[0-9]+")
+VERSION_TAG = re.compile(r"v[0-9]+\.[0-9]+")
+# The folders of a mod's files that the game reads as XML: Defs, Patches and translations, in each folder it loads.
+CONTENT = ("Defs", "Patches", "Languages")
+# The attributes that make the game load a folder LoadFolders.xml lists only with other mods active, or not.
+CONDITIONS = ("IfModActive", "IfModActiveAll", "IfModNotActive")
+# Defs the game names itself when they have no defName, from another field: (that field, the name it makes).
+NAMED_BY = {
+    "SongDef": ("clipPath", lambda value: re.split(r"[/\\]", value)[-1]),
+    "ScatterableDef": ("texturePath", lambda value: "Scatterable_" + value),
+}
+# An argument's name in a text, as {PAWN}, or its number, as {0}, which the game reads with spaces around it too.
+ARGUMENT_NAME = re.compile(r"[A-Za-z0-9]+")
+ARGUMENT_NUMBER = re.compile(r"\s*[+-]?[0-9]+\s*")
+SUB_SYMBOL = re.compile(r"[A-Za-z0-9_]*")
+# The sub-symbols whose choices the game splits at each :, with how many options each takes.
+CHOICES = {
+    "gender": (2, 3),
+    "genderResolved": (2, 3),
+    "humanlike": (2,),
+    "multiple": (2,),
+}
+BOMS = (
+    (codecs.BOM_UTF32_LE, "UTF-32"),
+    (codecs.BOM_UTF32_BE, "UTF-32"),
+    (codecs.BOM_UTF16_LE, "UTF-16"),
+    (codecs.BOM_UTF16_BE, "UTF-16"),
+)
+
+
+class Node:
+    """An element, with the line it starts on, its attributes, the text directly in it, and its child elements. The
+    root also has the line of the document's <!DOCTYPE>, if it has one."""
+
+    __slots__ = ("attrs", "children", "doctype", "line", "parts", "tag")
+
+    def __init__(self, tag, attrs, line):
+        self.tag, self.attrs, self.line, self.parts, self.children = (
+            tag,
+            attrs,
+            line,
+            [],
+            [],
+        )
+        self.doctype = None
+
+    @property
+    def text(self):
+        return self.raw.strip()
+
+    @property
+    def raw(self):
+        """The text as written, with any spaces and line breaks around it, which the game keeps in some places."""
+        return "".join(self.parts)
+
+    def find(self, tag):
+        return next((c for c in self.children if c.tag == tag), None)
+
+
+class Malformed(Exception):
+    def __init__(self, line, message):
+        super().__init__(message)
+        self.line = line
+
+
+def parse(data):
+    """The document's root element; raises Malformed with the line where it isn't well-formed XML."""
+    parser = xml.parsers.expat.ParserCreate()
+    stack, top, doctype = [], [], []
+
+    def start(tag, attrs):
+        node = Node(tag, attrs, parser.CurrentLineNumber)
+        (stack[-1].children if stack else top).append(node)
+        stack.append(node)
+
+    def text(data):
+        if stack:
+            stack[-1].parts.append(data)
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = lambda tag: stack.pop()
+    parser.CharacterDataHandler = text
+    parser.StartDoctypeDeclHandler = lambda *_: doctype.append(parser.CurrentLineNumber)
+    try:
+        parser.Parse(data, True)
+    except xml.parsers.expat.ExpatError as e:
+        raise Malformed(
+            e.lineno,
+            f"not well-formed XML: {xml.parsers.expat.ErrorString(e.code)}, column {e.offset + 1}",
+        ) from None
+    top[0].doctype = doctype[0] if doctype else None
+    return top[0]
+
+
+def encoding_of(data):
+    """The encoding a file's bytes are in, by its byte-order mark or how its first characters are written, as an XML
+    parser tells: UTF-8 unless they say otherwise."""
+    for bom, name in BOMS:
+        if data.startswith(bom):
+            return name
+    if data[:4] in (b"<\0?\0", b"\0<\0?"):
+        return "UTF-16"
+    if data[:4] in (b"<\0\0\0", b"\0\0\0<"):
+        return "UTF-32"
+    return "UTF-8"
+
+
+def declared_encoding(data):
+    """The encoding the XML declaration names, or None."""
+    name = encoding_of(data)
+    if name == "UTF-8":
+        codec = "utf-8"
+    elif any(data.startswith(bom) for bom, _ in BOMS):
+        codec = name.lower()  # the byte-order mark says which way round
+    else:
+        codec = name.lower() + ("-le" if data[:1] == b"<" else "-be")
+    found = re.match(
+        r"""<\?xml\s[^>]*?\bencoding\s*=\s*["']([^"']+)""",
+        data.decode(codec, errors="replace").lstrip("\ufeff"),
+    )
+    return found.group(1) if found else None
+
+
+def load_folder(text):
+    """The folder a LoadFolders.xml entry names, from the mod's folder ("" for the folder itself), as the game finds it
+    on macOS and Linux, and why it can't, if it can't: (folder, None) or (None, why). The game keeps the entry's
+    text as it is, but for / or \\ alone, which name the mod's folder."""
+    if text in ("/", "\\", ""):
+        return "", None
+    if text != text.strip():
+        return (
+            None,
+            f"the folder {text!r} has spaces or line breaks around it, which the game keeps in its name",
+        )
+    if text.startswith(("/", "\\")):
+        return None, (
+            f"the folder {text!r} starts with {text[0]}, so the game reads it from the disk's root, not the mod's"
+        )
+    if "\\" in text:
+        return (
+            None,
+            f"the folder {text!r} has a \\, which macOS and Linux read as part of a name: use /",
+        )
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if ".." in parts:
+        return None, f"the folder {text!r} leads out of the mod"
+    return "/".join(parts), None
+
+
+def version_number(text):
+    """A version, as 1.6, as numbers to compare, or None for one that isn't."""
+    parts = text.split(".")
+    if len(parts) < 2 or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def folders_for(version, folders, entries):
+    """The folders the game loads a mod's files from when it runs a version, as major.minor (None for none known),
+    first the one whose files win: (folder, whether only other mods' being active or not makes it load). folders are
+    the mod's top folders; entries LoadFolders.xml's lists, as load_folder_entries gives them, empty without it.
+
+    With LoadFolders.xml the game takes the list of the newest version it gives up to the one it runs, even an
+    empty one, then <default>; the last folder listed wins. Without one, or with neither, it loads the version's
+    folder, or the newest older one there is, then Common, then the mod's own folder."""
+    number = version_number(version) if version else None
+    running = number + (10**9,) if number else None  # the version's every build
+    if entries:
+        listed = None
+        older = [
+            k for k in entries
+            if k != "default" and version_number(k) and running and version_number(k) <= running
+        ]  # fmt: skip
+        if older:
+            listed = entries[max(older, key=version_number)]
+        elif "default" in entries:
+            listed = entries["default"]
+        if listed is not None:
+            found = []
+            for text, conditional in reversed(listed):
+                folder, _ = load_folder(text)
+                if folder is not None:
+                    found.append((folder, conditional))
+            return found
+    found = []
+    if running:
+        if version in folders:
+            found.append(version)
+        else:
+            numbered = sorted(
+                (version_number(f), f) for f in folders if GAME_VERSION.fullmatch(f)
+            )
+            below = [f for n, f in numbered if n <= running]
+            above = [f for n, f in numbered if n > running]
+            if below or above:
+                found.append(below[-1] if below else above[0])
+    if "Common" in folders:
+        found.append("Common")
+    found.append("")
+    return [(f, False) for f in found]
+
+
+def load_folder_entries(root):
+    """LoadFolders.xml's lists, by version as the game reads the element's name, lower-cased and without its v
+    ("default" too): each entry's text as written, and whether only other mods' being active or not loads it."""
+    entries = {}
+    for child in root.children:
+        key = child.tag.lower()
+        key = key.removeprefix("v")
+        listed = entries.setdefault(key, [])
+        for li in child.children:
+            if li.tag == "li":
+                listed.append((li.raw, any(a in li.attrs for a in CONDITIONS)))
+    return entries
+
+
+def valid_package_id(value):
+    """Whether the game takes a package ID: 1 to 60 letters, digits and dots, with a dot, not first or last, and never
+    two in a row."""
+    return (
+        0 < len(value) <= 60
+        and all(c.isascii() and (c.isalnum() or c == ".") for c in value)
+        and "." in value
+        and not value.startswith(".")
+        and not value.endswith(".")
+        and ".." not in value
+    )
+
+
+def is_url(value, schemes=("https://", "http://")):
+    return (
+        value.startswith(schemes)
+        and " " not in value
+        and len(value) > max(len(s) for s in schemes)
+    )
+
+
+class Checker:
+    def __init__(self):
+        self.problems = []
+
+    def add(self, path, line, message, also=()):
+        """A problem at a line of a file. also names the other files or folders it involves, such as the file that
+        gave a key first, so that it is reported when any of them is checked."""
+        self.problems.append((str(path), line, message, tuple(str(a) for a in also)))
+
+    def children(self, path, node, known, obsolete=None):
+        """Each child known and given once; returns them by tag."""
+        found = {}
+        for child in node.children:
+            if obsolete and child.tag in obsolete:
+                self.add(
+                    path,
+                    child.line,
+                    f"<{child.tag}> is obsolete: {obsolete[child.tag]}",
+                )
+            elif child.tag not in known:
+                self.add(
+                    path,
+                    child.line,
+                    f"<{node.tag}> has an element <{child.tag}> it doesn't take",
+                )
+            elif child.tag in found:
+                self.add(path, child.line, f"<{child.tag}> is given more than once")
+            else:
+                found[child.tag] = child
+        return found
+
+    def items(self, path, node, package_ids=False):
+        """The text of a list's <li> items, each one there, not empty and not given twice."""
+        values, seen = [], set()
+        for child in node.children:
+            if child.tag != "li":
+                self.add(
+                    path, child.line, f"<{node.tag}> holds <{child.tag}>, not <li>"
+                )
+                continue
+            value = child.text
+            if not value:
+                self.add(path, child.line, f"an empty <li> in <{node.tag}>")
+                continue
+            if package_ids and not valid_package_id(value):
+                self.add(
+                    path,
+                    child.line,
+                    f"{value!r} in <{node.tag}> isn't a package ID the game takes",
+                )
+            elif package_ids and child.raw != value:
+                self.add(path, child.line, spaced(value, f"in <{node.tag}>"))
+            key = value.lower() if package_ids else value
+            if key in seen:
+                self.add(path, child.line, f"{value} is given twice in <{node.tag}>")
+            seen.add(key)
+            values.append(value)
+        return values
+
+    # ----- About.xml
+
+    def about(self, path, root, folders):
+        """Returns the mod's package ID, version and supported versions, for the checks across files."""
+        if root.tag != "ModMetaData":
+            self.add(path, root.line, f"the root is <{root.tag}>, not <ModMetaData>")
+            return None, None, []
+        found = self.children(
+            path,
+            root,
+            ABOUT_TEXT | ABOUT_LISTS | {"modDependencies"} | BY_VERSION,
+            ABOUT_OBSOLETE,
+        )
+        for tag in ABOUT_REQUIRED:
+            if tag not in found:
+                self.add(path, root.line, f"<{tag}> is missing")
+        if "author" not in found and "authors" not in found:
+            self.add(path, root.line, "<author> or <authors> is missing")
+        elif "author" not in found and not any(
+            li.text for li in found["authors"].children
+        ):
+            self.add(path, found["authors"].line, "<authors> lists no author")
+        for tag in ABOUT_TEXT & set(found):
+            if found[tag].children:
+                self.add(path, found[tag].line, f"<{tag}> holds elements, not text")
+            elif not found[tag].text:
+                self.add(path, found[tag].line, f"<{tag}> is empty")
+        own = found["packageId"].text if "packageId" in found else ""
+        if own and not valid_package_id(own):
+            self.add(
+                path,
+                found["packageId"].line,
+                f"the package ID {own!r} isn't one the game takes: letters, digits and dots, as Author.ModName",
+            )
+        elif own and found["packageId"].raw != own:
+            self.add(
+                path,
+                found["packageId"].line,
+                "the package ID has spaces or line breaks around it, which the game keeps, so it isn't one the game"
+                " takes",
+            )
+        if "ludeon" in own.lower():
+            self.add(
+                path,
+                found["packageId"].line,
+                "the package ID has the word Ludeon, which the game keeps for its own content",
+            )
+        if "url" in found and found["url"].text and not is_url(found["url"].text):
+            self.add(
+                path,
+                found["url"].line,
+                f"<url> isn't a web address: {found['url'].text!r}",
+            )
+        if "steamAppId" in found and not found["steamAppId"].text.isdigit():
+            self.add(path, found["steamAppId"].line, "<steamAppId> isn't a number")
+        lists = {}
+        for tag in ABOUT_LISTS & set(found):
+            lists[tag] = self.items(path, found[tag], package_ids=tag in PACKAGE_LISTS)
+        versions = lists.get("supportedVersions")
+        if versions is not None:
+            if not versions and not found["supportedVersions"].children:
+                self.add(
+                    path,
+                    found["supportedVersions"].line,
+                    "<supportedVersions> lists no version",
+                )
+            for li in found["supportedVersions"].children:
+                if li.text and not GAME_VERSION.fullmatch(li.text):
+                    self.add(
+                        path,
+                        li.line,
+                        f"the version {li.text!r} isn't the game's major.minor, as 1.6",
+                    )
+            mod = str(path)[: -len("About/About.xml")]
+            for folder in sorted(folders - set(versions)):
+                self.add(
+                    path,
+                    found["supportedVersions"].line,
+                    f"the mod has a folder {folder}, a version <supportedVersions> doesn't list",
+                    also=[mod + folder],
+                )
+        # Each list as the game reads it, by tag: (the values, the line it comes from).
+        plain = {
+            tag: (lists.get(tag, []), found[tag].line if tag in found else root.line)
+            for tag in PACKAGE_LISTS
+        }
+        plain["modDependencies"] = (
+            self.dependencies(path, found["modDependencies"], own)
+            if "modDependencies" in found
+            else [],
+            found["modDependencies"].line if "modDependencies" in found else root.line,
+        )
+        overrides = {}
+        for tag in BY_VERSION & set(found):
+            by_version = self.by_version(path, found[tag], own)
+            # Marked IsNull, the whole element is null, and the game reads the plain list for every version.
+            null = found[tag].attrs.get("IsNull", "").lower() == "true"
+            if tag != "descriptionsByVersion" and not null:
+                overrides[tag[: -len("ByVersion")]] = by_version
+            if tag[: -len("ByVersion")] in PACKAGE_LISTS:
+                for entry in by_version.values():
+                    if entry and own and own.lower() in (v.lower() for v in entry[0]):
+                        self.add(path, entry[1], f"<{tag}> names this mod itself")
+        for tag in PACKAGE_LISTS & set(lists):
+            for value in lists[tag]:
+                if own and value.lower() == own.lower():
+                    self.add(path, found[tag].line, f"<{tag}> names this mod itself")
+        # The game reads a <...ByVersion> element's entry for the version it runs, even an empty one, in place of
+        # the plain list, so the lists must agree for each version, as the game reads them.
+        for version in versions or [None]:
+            read = dict(plain)
+            for tag, by_version in overrides.items():
+                if version is not None and by_version.get(version) is not None:
+                    read[tag] = by_version[version]
+            changed = any(read[tag] is not plain[tag] for tag in read)
+            where = f", for {version}" if changed else ""
+            incompatible = {v.lower() for v in read["incompatibleWith"][0]}
+            for tag in ("modDependencies", "loadAfter", "loadBefore"):
+                for value in read[tag][0]:
+                    if value.lower() in incompatible:
+                        self.add(
+                            path,
+                            read["incompatibleWith"][1],
+                            f"{value} is in <incompatibleWith> and also needed or ordered against{where}",
+                        )
+            for first, second in (
+                ("loadBefore", "loadAfter"),
+                ("forceLoadBefore", "forceLoadAfter"),
+            ):
+                for value in sorted(
+                    {v.lower() for v in read[first][0]}
+                    & {v.lower() for v in read[second][0]}
+                ):
+                    self.add(
+                        path,
+                        read[first][1],
+                        f"{value} is in both <{first}> and <{second}>{where}",
+                    )
+        version = found["modVersion"].text if "modVersion" in found else None
+        return own, version, list(versions or [])
+
+    def dependencies(self, path, node, own):
+        names = []
+        for li in node.children:
+            if li.tag != "li":
+                self.add(path, li.line, f"<{node.tag}> holds <{li.tag}>, not <li>")
+                continue
+            parts = self.children(path, li, DEPENDENCY_ELEMENTS)
+            package_id = parts["packageId"].text if "packageId" in parts else ""
+            if not package_id:
+                self.add(path, li.line, "a dependency without a <packageId>")
+            elif not valid_package_id(package_id):
+                self.add(
+                    path,
+                    parts["packageId"].line,
+                    f"the dependency {package_id!r} isn't a package ID the game takes",
+                )
+            elif parts["packageId"].raw != package_id:
+                self.add(
+                    path, parts["packageId"].line, spaced(package_id, "as a dependency")
+                )
+            elif package_id.lower() in (n.lower() for n in names):
+                self.add(path, li.line, f"the dependency {package_id} is given twice")
+            elif own and package_id.lower() == own.lower():
+                self.add(path, li.line, "the mod depends on itself")
+            names.append(package_id)
+            if not ("displayName" in parts and parts["displayName"].text):
+                self.add(
+                    path, li.line, f"the dependency {package_id} has no <displayName>"
+                )
+            links = [
+                parts[t].text
+                for t in ("downloadUrl", "steamWorkshopUrl")
+                if t in parts and parts[t].text
+            ]
+            if not links and "ludeon" not in package_id.lower():
+                self.add(
+                    path,
+                    li.line,
+                    f"the dependency {package_id} has neither <downloadUrl> nor <steamWorkshopUrl>",
+                )
+            if (
+                "downloadUrl" in parts
+                and parts["downloadUrl"].text
+                and not is_url(parts["downloadUrl"].text)
+            ):
+                self.add(
+                    path, parts["downloadUrl"].line, "<downloadUrl> isn't a web address"
+                )
+            if (
+                "steamWorkshopUrl" in parts
+                and parts["steamWorkshopUrl"].text
+                and not is_url(parts["steamWorkshopUrl"].text, ("steam://", "https://"))
+            ):
+                self.add(
+                    path,
+                    parts["steamWorkshopUrl"].line,
+                    "<steamWorkshopUrl> isn't a steam:// or https:// address",
+                )
+            if "alternativePackageIds" in parts:
+                self.items(path, parts["alternativePackageIds"], package_ids=True)
+        return names
+
+    def by_version(self, path, node, own):
+        """The lists a <...ByVersion> element gives, by version, as the game reads them, each with the line it starts
+        on: the version from the element's name without its v, the first of a version only, and one marked IsNull
+        as None, as the game then keeps the plain list."""
+        found = {}
+        for child in node.children:
+            if not VERSION_TAG.fullmatch(child.tag):
+                self.add(
+                    path,
+                    child.line,
+                    f"<{node.tag}> holds <{child.tag}>, not a version as <v1.6>",
+                )
+                continue
+            version = child.tag[1:]
+            if version in found:
+                self.add(
+                    path, child.line, f"<{child.tag}> is given twice in <{node.tag}>"
+                )
+                continue
+            if node.tag == "descriptionsByVersion":
+                if not child.text:
+                    self.add(path, child.line, f"<{child.tag}> is empty")
+                values = None
+            elif node.tag == "modDependenciesByVersion":
+                values = self.dependencies(path, child, own)
+            else:
+                values = self.items(path, child, package_ids=True)
+            null = child.attrs.get("IsNull", "").lower() == "true"
+            found[version] = None if null else (values, child.line)
+        return found
+
+    # ----- Manifest.xml
+
+    def manifest(self, path, root):
+        if root.tag != "Manifest":
+            self.add(path, root.line, f"the root is <{root.tag}>, not <Manifest>")
+            return None
+        found = self.children(path, root, MANIFEST_TEXT | MANIFEST_LISTS)
+        for tag in ("identifier", "version"):
+            if tag not in found or not found[tag].text:
+                self.add(path, root.line, f"<{tag}> is missing or empty")
+        for tag in ("manifestUri", "downloadUri"):
+            if tag in found and not is_url(found[tag].text):
+                self.add(path, found[tag].line, f"<{tag}> isn't a web address")
+        for tag in MANIFEST_LISTS & set(found):
+            self.items(path, found[tag])
+        return found["version"].text if "version" in found else None
+
+    # ----- LoadFolders.xml, Defs, Patches
+
+    def load_folders(self, path, root, prefix, files):
+        """Returns its lists, as load_folder_entries gives them."""
+        if root.tag != "loadFolders":
+            self.add(path, root.line, f"the root is <{root.tag}>, not <loadFolders>")
+            return {}
+        for child in root.children:
+            if not VERSION_TAG.fullmatch(child.tag.lower()) and child.tag != "default":
+                self.add(
+                    path,
+                    child.line,
+                    f"<{child.tag}> isn't a version, as <v1.6>, or <default>",
+                )
+            elif not child.children:
+                self.add(
+                    path,
+                    child.line,
+                    f"<{child.tag}> lists no folder, so the game loads none of the mod's files for it",
+                )
+            for li in child.children:
+                if li.tag != "li":
+                    self.add(path, li.line, f"<{child.tag}> holds <{li.tag}>, not <li>")
+                    continue
+                folder, problem = load_folder(li.raw)
+                if problem:
+                    self.add(path, li.line, problem)
+                elif folder and not any(
+                    f.startswith(f"{prefix}{folder}/") for f in files
+                ):
+                    self.add(path, li.line, f"the folder {folder!r} isn't in the mod")
+        return load_folder_entries(root)
+
+    def defs(self, path, root):
+        """Returns the Defs the file gives the game, as (type, defName, line), for the checks across files."""
+        found = []
+        if root.tag != "Defs":
+            self.add(path, root.line, f"the root is <{root.tag}>, not <Defs>")
+            return found
+        for node in root.children:
+            if node.attrs.get("Abstract", "").lower() == "true":
+                continue  # the game makes no Def of it: it is a parent for others
+            name = node.find("defName")
+            if name is None:
+                named = named_by(node)
+                if named is None:
+                    field = NAMED_BY.get(node.tag, ("",))[0]
+                    self.add(
+                        path,
+                        node.line,
+                        f"a <{node.tag}> with no <defName>, and not Abstract"
+                        + (
+                            f", nor a <{field}> the game names it from" if field else ""
+                        ),
+                    )
+                elif named:
+                    found.append((node.tag, named, node.line))
+                continue
+            if not name.text:
+                self.add(path, name.line, "an empty <defName>")
+                continue
+            found.append((node.tag, name.text, name.line))
+        return found
+
+    def patches(self, path, root):
+        if root.tag != "Patch":
+            self.add(path, root.line, f"the root is <{root.tag}>, not <Patch>")
+            return
+        for node in root.children:
+            if node.tag != "Operation":
+                self.add(
+                    path, node.line, f"<Patch> holds <{node.tag}>, not <Operation>"
+                )
+            elif not node.attrs.get("Class"):
+                self.add(path, node.line, "an <Operation> with no Class")
+
+    # ----- Translations
+
+    def keyed(self, path, root, keys):
+        """keys holds those of the language's files in one folder so far, to find one given twice. Returns the file's
+        own, as {key: (text, line)}."""
+        own = {}
+        if root.tag != "LanguageData":
+            self.add(path, root.line, f"the root is <{root.tag}>, not <LanguageData>")
+            return own
+        for node in root.children:
+            if node.children:
+                self.add(path, node.line, f"{node.tag} holds elements, not text")
+            elif not node.text:
+                self.add(path, node.line, f"{node.tag} is empty")
+            if node.tag in keys:
+                self.add(
+                    path,
+                    node.line,
+                    f"{node.tag} is given twice, first in {keys[node.tag][0]}",
+                    also=[keys[node.tag][2]],
+                )
+                continue
+            keys[node.tag] = (f"{path}:{node.line}", node.text, path, node.line)
+            own[node.tag] = (node.text, node.line)
+            for problem in grammar_problems(node.text):
+                self.add(path, node.line, f"{node.tag}: {problem}")
+        return own
+
+    def def_injected(self, path, root, keys):
+        if root.tag != "LanguageData":
+            self.add(path, root.line, f"the root is <{root.tag}>, not <LanguageData>")
+            return
+        for node in root.children:
+            key = node.tag
+            if node.tag == "rep":  # the older form, which the game still reads
+                parts = {c.tag: c for c in node.children}
+                if "path" not in parts or "trans" not in parts:
+                    self.add(path, node.line, "a <rep> without its <path> and <trans>")
+                    continue
+                key = parts["path"].text
+            elif not node.tag.endswith(".slateRef"):  # which can hold any XML
+                for li in node.children:
+                    if li.tag != "li":
+                        self.add(
+                            path, li.line, f"{node.tag} holds <{li.tag}>, not <li>"
+                        )
+                if not node.children and not node.text:
+                    self.add(path, node.line, f"{node.tag} is empty")
+            if key in keys:
+                self.add(
+                    path,
+                    node.line,
+                    f"{key} is given twice, first in {keys[key][0]}:{keys[key][1]}",
+                    also=[keys[key][0]],
+                )
+            keys.setdefault(key, (path, node.line))
+
+    def across_versions(self, found):
+        """Reports the problems found for a mod's versions, once each, naming the versions when a problem's file loads
+        in others too."""
+        for (path, line, message), (seen, also) in found.problems.items():
+            loaded_in = found.loaded_in.get(path, seen)
+            if len(seen) < len(loaded_in):
+                message += ", for " + ", ".join(
+                    sorted(seen, key=lambda v: (version_number(v) or (), v))
+                )
+            self.add(path, line, message, also=sorted(also))
+
+
+class Found:
+    """Problems found across files for each version a mod supports, as {(path, line, message): (versions, also)},
+    and the versions the game loads each file in."""
+
+    def __init__(self):
+        self.problems, self.loaded_in = {}, {}
+
+    def note(self, version, path, line, message, also=()):
+        seen, related = self.problems.setdefault((path, line, message), (set(), set()))
+        seen.add(version)
+        related.update(also)
+
+    def loaded(self, version, folders, files):
+        """The files the game loads from a mod's folders, by their path in the folder, the first folder's winning,
+        in the order the game reads them: files gives each file's (folder, path in it) and (path, ...)."""
+        loaded = {}
+        for folder in folders:
+            for (where, relative), entry in sorted(
+                files.items(), key=lambda f: read_order(f[0][1])
+            ):
+                if where == folder:
+                    loaded.setdefault(relative, entry)
+        for entry in loaded.values():
+            self.loaded_in.setdefault(entry[0], set()).add(version)
+        return loaded
+
+
+def read_order(relative):
+    """Where a file comes in the order the game, from 1.7.5031, reads one load folder's Defs or Patches: files in
+    fewer folders first, then by each folder's name and the file's in turn, case ignored, then case counting. It reads
+    the load folders one after another, the one whose files win first."""
+    parts = relative.split("/")
+    return len(parts), [(p.upper(), p) for p in parts]
+
+
+def duplicate_defs(found, version, folders, defs):
+    """Each defName given twice for one type of Def among the files the game loads from these folders."""
+    seen = {}
+    for path, entries in found.loaded(version, folders, defs).values():
+        for tag, name, line in entries:
+            if (tag, name) in seen:
+                first = seen[(tag, name)]
+                found.note(version, path, line,
+                     f"the {tag} {name} is defined twice, first in {first[0]}:{first[1]}", [first[0]])  # fmt: skip
+            else:
+                seen[(tag, name)] = (path, line)
+
+
+def translations(found, version, folders, keyed):
+    """Each translation's keys and arguments against English's, among the Keyed files the game loads from these
+    folders. keyed gives each file's (folder, path in it) and (path, language, {key: (text, line)})."""
+    languages, paths = {}, {}
+    for path, language, keys in found.loaded(version, folders, keyed).values():
+        merged = languages.setdefault(language, {})
+        paths.setdefault(language, set()).add(path)
+        for key, (text, line) in keys.items():
+            merged.setdefault(key, (text, path, line))
+    english = languages.get("English", {})
+    for language, keys in sorted(languages.items()):
+        if language == "English" or not keys:
+            continue
+        if not english:
+            _, path, line = min(keys.values(), key=lambda e: (e[1], e[2]))
+            found.note(version, path, line,
+                 f"a {language} translation with no English to follow", paths[language])  # fmt: skip
+            continue
+        for key, (text, path, line) in sorted(keys.items()):
+            if key not in english:
+                found.note(version, path, line, f"{key} isn't an English key", paths["English"])  # fmt: skip
+                continue
+            wanted, given = arguments(english[key][0]), arguments(text)
+            if given - wanted:
+                found.note(version, path, line,
+                     f"{key} uses arguments English doesn't: {', '.join(sorted(given - wanted))}",
+                     [english[key][1]])  # fmt: skip
+            if wanted - given:
+                found.note(version, path, line,
+                     f"{key} leaves out English's arguments: {', '.join(sorted(wanted - given))}",
+                     [english[key][1]])  # fmt: skip
+
+
+def named_by(node):
+    """The name the game gives a Def with no defName, from another of its fields; "" when it takes it from a parent,
+    unknown here, and None when it gives none."""
+    if node.tag not in NAMED_BY:
+        return None
+    field, make = NAMED_BY[node.tag]
+    value = node.find(field)
+    if value is not None and value.text:
+        return make(value.text)
+    return "" if node.attrs.get("ParentName") else None
+
+
+def spaced(value, where):
+    return f"{value!r} {where} has spaces or line breaks around it, which the game keeps, so it names no mod"
+
+
+class Placeholder:
+    """A {...} in a text, as the game reads it: a function, as {lookup: ...}, with its name and arguments, or an
+    argument, as {PAWN_definite} or {COUNT_multiple ? times : time}, with its name, sub-symbol and options."""
+
+    __slots__ = (
+        "function",
+        "inside",
+        "label",
+        "name",
+        "options",
+        "question",
+        "sub",
+        "under",
+    )
+
+    def __init__(self):
+        self.function, self.question, self.under = False, False, False
+        self.inside = self.label = self.name = self.options = self.sub = ""
+
+
+def read_placeholder(text, start, found, problems):
+    """Reads the {...} at start as the game's GrammarResolverSimple does, adding it, and those nested in its options
+    or arguments, to found. Returns where it ends, after its }, or None if it isn't closed."""
+    size = len(text)
+    i = start + 1
+    # {{...}: the game shows the text up to the } as it is.
+    if i < size and text[i] == "{":
+        end = text.find("}", i)
+        return None if end < 0 else end + 1
+    here = Placeholder()
+    # A function's name ends at a :, which must come before any {, }, ? or a space after the name.
+    j, begun = i, False
+    while j < size and text[j] not in "{}?" and not (text[j] == " " and begun):
+        if text[j] == ":":
+            here.function, here.name, i = True, text[i:j], j + 1
+            break
+        begun = begun or text[j] != " "
+        j += 1
+    while i < size and text[i] != "}":
+        c = text[i]
+        if c == "{":
+            if here.function or here.question:
+                end = read_placeholder(text, i, found, problems)
+                if end is None:
+                    return None
+                i = end
+                continue
+            problems.append(
+                f"a {{ inside {{{text[start + 1 :].split('}')[0]}}}, where the game reads one only in a choice's"
+                " options or a function's arguments"
+            )
+        elif here.function:
+            here.options += c
+        elif c == "_" and not here.under:
+            here.under = True
+        elif c == "?" and not here.question:
+            here.question = True
+        elif here.question:
+            here.options += c
+        elif here.under:
+            here.sub += c
+        else:
+            here.label += c
+        i += 1
+    if i >= size:
+        return None
+    here.inside = text[start + 1 : i]
+    if here.question:
+        here.sub = here.sub.rstrip(" ")
+    found.append(here)
+    return i + 1
+
+
+def placeholders(text):
+    """Each {...} in a text, nested ones too, as the game reads them; and what in the text it can't read."""
+    found, problems = [], []
+    i = 0
+    while i < len(text):
+        if text[i] == "}":
+            problems.append("a } with no { before it")
+            i += 1
+        elif text[i] == "{":
+            end = read_placeholder(text, i, found, problems)
+            if end is None:
+                problems.append("a { that isn't closed")
+                break
+            if text.startswith("{{", i) and text.startswith("}", end):
+                end += 1  # {{0}} shows as {0}
+            i = end
+        else:
+            i += 1
+    return found, problems
+
+
+def grammar_problems(text):
+    """What in a translated text the game can't read as an argument, as {NAME} or {NAME_definite}, a choice, as
+    {COUNT_multiple ? times : time}, or a function, as {lookup: ...}. The game keeps the spaces in an argument's name
+    and sub-symbol, but for those before a ?, and in a function's name."""
+    found, problems = placeholders(text)
+    for here in found:
+        shown = f"{{{here.inside}}}"
+        if here.function:
+            if not here.name.strip():
+                problems.append(f"{shown} gives a function no name")
+            elif here.name != here.name.strip():
+                problems.append(
+                    f"{shown}: the game reads the function's name with the space before it"
+                )
+        elif not here.inside.strip():
+            problems.append("an empty {}")
+        elif not (
+            ARGUMENT_NAME.fullmatch(here.label) or ARGUMENT_NUMBER.fullmatch(here.label)
+        ):
+            if ARGUMENT_NAME.fullmatch(here.label.strip()):
+                problems.append(
+                    f"{shown}: the game reads the argument's name with its spaces, as {here.label!r}"
+                )
+            elif re.fullmatch(r"\s*[A-Za-z][A-Za-z0-9]*\s+:.*", here.inside, re.DOTALL):
+                problems.append(
+                    f"{shown}: the game reads a function only with the : right after its name"
+                )
+            else:
+                problems.append(f"{shown} isn't an argument, a choice or a function")
+        elif here.under and not SUB_SYMBOL.fullmatch(here.sub):
+            if SUB_SYMBOL.fullmatch(here.sub.strip()):
+                problems.append(
+                    f"{shown}: the game reads the sub-symbol with its spaces, as {here.sub!r}"
+                )
+            else:
+                problems.append(f"{shown} isn't an argument, a choice or a function")
+        elif here.question and here.sub in CHOICES:
+            count = here.options.count(":") + 1
+            if count == 1:
+                problems.append(f"{shown} has a ? with no : after it")
+            elif count not in CHOICES[here.sub]:
+                wanted = " or ".join(str(n) for n in CHOICES[here.sub])
+                problems.append(
+                    f"{shown} gives {count} options, where {here.sub} takes {wanted}"
+                )
+    return problems
+
+
+def arguments(text):
+    """The arguments a text uses, by name, without the grammar after an underscore ({PAWN_definite} is PAWN), and
+    without functions: a translation may use other grammar and functions, in another order."""
+    found, _ = placeholders(text)
+    names = set()
+    for here in found:
+        if here.function:
+            continue
+        if ARGUMENT_NAME.fullmatch(here.label):
+            names.add(here.label)
+        elif ARGUMENT_NUMBER.fullmatch(here.label):
+            names.add(str(int(here.label)))
+    return names
+
+
+# ----- Files
+
+
+def listed_files(root):
+    """The files git lists, committed or not, but for those it ignores; outside a repository, every file but hidden
+    ones and build output."""
+    done = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if done.returncode == 0:
+        names = [os.fsdecode(n) for n in done.stdout.split(b"\0") if n]
+        return sorted({n for n in names if (Path(root) / n).is_file()})
+    files = []
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("bin", "obj")]
+        files += [
+            os.path.relpath(os.path.join(folder, n), root).replace(os.sep, "/")
+            for n in names
+        ]
+    return sorted(files)
+
+
+def version_of(path, data):
+    """The <Version> a project file gives, which must be given once."""
+    root = parse(data)
+    found = [n for n in walk(root) if n.tag == "Version"]
+    if len(found) != 1:
+        raise Malformed(root.line, f"<Version> is given {len(found)} times, not once")
+    return found[0].text
+
+
+def walk(node):
+    yield node
+    for child in node.children:
+        yield from walk(child)
+
+
+def from_root(root, given):
+    """A path given on the command line, absolute or from root, as a path from root, as git lists files: "." for
+    root itself, and "../" first for one outside it."""
+    path = Path(given) if Path(given).is_absolute() else Path(root) / given
+    return Path(os.path.relpath(path.resolve(), Path(root).resolve())).as_posix()
+
+
+def selection(root, paths, files):
+    """The files and folders paths name, from root, as prefixes of the files' paths ("" for all of them)."""
+    selected = []
+    for given in paths:
+        path = Path(given) if Path(given).is_absolute() else Path(root) / given
+        if not path.exists():
+            raise ValueError(f"{given} doesn't exist")
+        relative = from_root(root, given)
+        if relative == ".." or relative.startswith("../"):
+            raise ValueError(f"{given} is outside {Path(root).resolve()}")
+        prefix = "" if relative == "." else relative
+        if prefix and not any(
+            (f == prefix or f.startswith(prefix + "/"))
+            and Path(f).suffix.lower() in XML_SUFFIXES
+            for f in files
+        ):
+            if prefix in files:
+                raise ValueError(
+                    f"{given} isn't a file the check reads: XML, a project file or a stylesheet"
+                )
+            raise ValueError(
+                f"{given} holds no file the check reads; git may ignore it"
+            )
+        selected.append(prefix)
+    return selected
+
+
+def mod_folders(files):
+    """Each mod's folder, "." for the repository's root, with its About.xml: a file About/About.xml, its name's case
+    ignored, as the game finds it."""
+    found = {}
+    for name in files:
+        parts = name.split("/")
+        if (
+            len(parts) >= 2
+            and parts[-2] == "About"
+            and parts[-1].lower() == "about.xml"
+        ):
+            folder = "/".join(parts[:-2]) or "."
+            if folder not in found or parts[-1] == "About.xml":
+                found[folder] = name
+    return found
+
+
+def skipped_by_game(name, prefixes):
+    """Whether the game skips a file in a mod's Defs or Patches: one whose name starts with a dot, as macOS's ._
+    files do."""
+    parts = name.split("/")
+    return (
+        parts[-1].startswith(".")
+        and any(p in ("Defs", "Patches") for p in parts[:-1])
+        and any(name.startswith(p) for p in prefixes)
+    )
+
+
+def content_place(relative, folders):
+    """Where a mod's file is among the folders the game may load its files from: (folder, path in it), that path
+    starting with Defs, Patches or Languages; None for a file in none of them."""
+    best = None
+    for folder in folders:
+        if folder and not relative.startswith(folder + "/"):
+            continue
+        rest = relative[len(folder) + 1 :] if folder else relative
+        if (
+            "/" in rest
+            and rest.split("/")[0] in CONTENT
+            and (best is None or len(folder) > len(best[0]))
+        ):
+            best = (folder, rest)
+    return best
+
+
+def check(root=".", paths=None, mod=None, version_files=()):
+    """Every problem in the repository at root, as (path, line, message). paths limits the problems to those in
+    these files and folders, while every file is still read, so that a mod's files are checked together."""
+    root = Path(root)
+    files = listed_files(root)
+    selected = selection(root, paths, files) if paths else [""]
+    abouts = mod_folders(files)
+    mods = sorted(abouts)
+    prefixes = ["" if m == "." else m + "/" for m in mods]
+    if mod is not None:
+        mod = from_root(root, mod)
+        if mod not in abouts:
+            raise ValueError(f"{mod} has no About/About.xml")
+    checker = Checker()
+    parsed = {}
+    for name in files:
+        suffix = Path(name).suffix.lower()
+        if suffix not in XML_SUFFIXES or skipped_by_game(name, prefixes):
+            continue
+        data = (root / name).read_bytes()
+        encoding = (
+            encoding_of(data) if any(name.startswith(p) for p in prefixes) else "UTF-8"
+        )
+        if encoding != "UTF-8":
+            checker.add(
+                name, 1, f"the file is in {encoding}, not UTF-8 as the game reads it"
+            )
+        try:
+            parsed[name] = parse(data)
+        except Malformed as e:
+            checker.add(name, e.line, str(e))
+            continue
+        declared = declared_encoding(data)
+        if (
+            encoding == "UTF-8"
+            and declared
+            and declared.lower() not in ("utf-8", "utf8")
+        ):
+            checker.add(
+                name,
+                1,
+                f"the encoding is {declared}, not UTF-8 as the game reads it",
+            )
+        expected = ROOTS.get(suffix)
+        tag = parsed[name].tag
+        if expected and tag != expected:
+            checker.add(
+                name, parsed[name].line, f"the root is <{tag}>, not <{expected}>"
+            )
+        if suffix in (".xsl", ".xslt") and tag.split(":")[-1] not in (
+            "stylesheet",
+            "transform",
+        ):
+            checker.add(
+                name, parsed[name].line, f"the root is <{tag}>, not an XSL stylesheet"
+            )
+
+    versions_by_mod = {}
+    version_paths = {}  # the files each mod's versions come from
+    for folder in mods:
+        prefix = "" if folder == "." else folder + "/"
+        inside = [f[len(prefix) :] for f in files if f.startswith(prefix)]
+        top = {f.split("/")[0] for f in inside if "/" in f}
+        # The game finds LoadFolders.xml with its name's case ignored, as it does About.xml.
+        load_folders_file = next(
+            (f for f in sorted(inside, key=lambda f: f != "LoadFolders.xml") if f.lower() == "loadfolders.xml"),
+            None,
+        )  # fmt: skip
+        entries = {}
+        if load_folders_file and prefix + load_folders_file in parsed:
+            name = prefix + load_folders_file
+            entries = checker.load_folders(name, parsed[name], prefix, files)
+        versions = {}
+        version_paths[folder] = []
+        supported = []
+        if abouts[folder] in parsed:
+            name = abouts[folder]
+            # The version folders must be supported versions, unless LoadFolders.xml picks the folders, which may be
+            # any.
+            version_folders = (
+                set()
+                if load_folders_file
+                else {f for f in top if GAME_VERSION.fullmatch(f)}
+            )
+            _, version, supported = checker.about(name, parsed[name], version_folders)
+            versions["About/About.xml <modVersion>"] = version
+            version_paths[folder].append(name)
+        if prefix + "About/Manifest.xml" in parsed:
+            name = prefix + "About/Manifest.xml"
+            versions["About/Manifest.xml <version>"] = checker.manifest(
+                name, parsed[name]
+            )
+            version_paths[folder].append(name)
+        # Every folder some version may load the files of, so that each file is checked by where it is in one.
+        candidates = {"", "Common"} | {f for f in top if GAME_VERSION.fullmatch(f)}
+        for listed in entries.values():
+            candidates |= {
+                f for f, _ in map(load_folder, (t for t, _ in listed)) if f is not None
+            }
+        defs, keyed, keyed_folders, injected = {}, {}, {}, {}
+        for relative in inside:
+            name = prefix + relative
+            node = parsed.get(name)
+            place = content_place(relative, candidates)
+            if node is None or place is None:
+                continue
+            where, rest = place
+            parts = rest.split("/")
+            if parts[0] in ("Defs", "Patches") and rest.endswith(".xml"):
+                if node.doctype is not None:
+                    checker.add(
+                        name,
+                        node.doctype,
+                        "the file has a <!DOCTYPE>, which the game refuses in Defs and Patches, so it skips the file",
+                    )
+                if parts[0] == "Defs":
+                    defs[(where, rest)] = (name, checker.defs(name, node))
+                else:
+                    checker.patches(name, node)
+            elif parts[0] == "Languages" and len(parts) >= 4 and parts[2] == "Keyed":
+                own = checker.keyed(
+                    name, node, keyed_folders.setdefault((where, parts[1]), {})
+                )
+                keyed[(where, rest)] = (name, parts[1], own)
+            elif (
+                parts[0] == "Languages"
+                and len(parts) >= 5
+                and parts[2] == "DefInjected"
+            ):
+                checker.def_injected(
+                    name, node, injected.setdefault((where, parts[1], parts[3]), {})
+                )
+        # The checks across files, among those the game loads for each supported version.
+        supported = list(dict.fromkeys(supported)) or [None]
+        found = Found()
+        for version in supported:
+            loaded = folders_for(version, top, entries)
+            # A folder that only other mods' being active, or not, loads is checked with the folders always loaded,
+            # not with another such folder, which may never load with it.
+            for extra in [None] + [f for f, conditional in loaded if conditional]:
+                chosen_folders = [
+                    f for f, conditional in loaded if not conditional or f == extra
+                ]
+                duplicate_defs(found, version, chosen_folders, defs)
+            translations(found, version, [f for f, _ in loaded], keyed)
+        checker.across_versions(found)
+        versions_by_mod[folder] = versions
+
+    if version_files:
+        if mod is None:
+            if len(mods) != 1:
+                raise ValueError(
+                    f"give --mod: there are {len(mods)} folders with About/About.xml, {', '.join(mods)}"
+                )
+            mod = mods[0]
+        versions = versions_by_mod[mod]
+        for given in version_files:
+            # From root, as the selection is, so that naming the file finds a problem with its version.
+            name = from_root(root, given)
+            try:
+                data = (root / given).read_bytes()
+            except OSError as e:
+                raise ValueError(f"{given} can't be read: {e.strerror}") from None
+            version_paths[mod].append(name)
+            try:
+                versions[f"{name} <Version>"] = version_of(name, data)
+            except Malformed as e:
+                checker.add(name, e.line, str(e))
+    for folder, versions in versions_by_mod.items():
+        given = {where: v for where, v in versions.items() if v is not None}
+        where = abouts[folder]
+        if len(set(given.values())) > 1:
+            listed = "; ".join(
+                f"{w}: {v if v is not None else 'none'}" for w, v in versions.items()
+            )
+            checker.add(
+                where, 1, f"the version differs: {listed}", also=version_paths[folder]
+            )
+        elif given and len(given) < len(versions):
+            missing = ", ".join(w for w, v in versions.items() if v is None)
+            value = next(iter(given.values()))
+            checker.add(
+                where,
+                1,
+                f"the version, {value}, isn't given in {missing}",
+                also=version_paths[folder],
+            )
+
+    def chosen(path, related):
+        """Whether a problem at path, also involving the related files and folders, is in the selection."""
+        return any(
+            not w
+            or path == w
+            or path.startswith(w + "/")
+            or any(
+                r == w or r.startswith(w + "/") or w.startswith(r + "/")
+                for r in related
+            )
+            for w in selected
+        )
+
+    problems = {p[:3] for p in checker.problems if chosen(p[0], p[3])}
+    return sorted(problems, key=lambda p: (p[0], p[1], p[2]))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        metavar="PATH",
+        help="files and folders to check (default: all)",
+    )
+    parser.add_argument("--mod", help="the mod folder the version files belong to")
+    parser.add_argument(
+        "--version-file",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="a .csproj or .props whose <Version> is the mod's",
+    )
+    args = parser.parse_args(argv)
+    try:
+        problems = check(".", args.paths, args.mod, args.version_file)
+    except ValueError as e:
+        print(f"xmlcheck: {e}", file=sys.stderr)
+        return 2
+    for path, line, message in problems:
+        print(f"{path}:{line}: {message}")
+    print(f"xmlcheck: {len(problems)} problem(s)", file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

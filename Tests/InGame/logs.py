@@ -1,0 +1,162 @@
+"""Read evidence from one launch, including the run ID, actual mods, DLL and errors."""
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import workshop
+
+RECORD = re.compile(r"^\d{4}-\d\d-\d\d [0-9:.]+ +([A-Z]+) \[([^\]]+)\] ?", re.MULTILINE)
+
+
+def game_mods(text):
+    """Only use a completed list. A second list may be in progress when the watcher reads the log."""
+    lists = re.findall(r" with mods:\r?\n((?:  - [^\n]*\n)+)(?!  - )(?=[^\n]*\n)", text)
+    return (
+        [
+            line[4:].removesuffix(" (incompatible version)").lower()
+            for line in lists[-1].splitlines()
+        ]
+        if lists
+        else []
+    )
+
+
+def start_line(text, tag, harness, run_id):
+    marker = f"[{tag}] start scenario={harness} run={run_id}"
+    return next(
+        (
+            line
+            for line in reversed(text.splitlines())
+            if marker + " " in line or line.endswith(marker)
+        ),
+        "",
+    )
+
+
+def active(launch):
+    return [
+        workshop.GAME_ID,
+        *(f"ludeon.rimworld.{d.lower()}" for d in launch.dlcs),
+        *(p.lower() for p in launch.mods),
+    ]
+
+
+def errors(text, workshop_dir=None):
+    markers = list(RECORD.finditer(text))
+    command = re.search(
+        r"^\d{4}-\d\d-\d\d [0-9:.]+ +INFO \[Verse\] Command line arguments:",
+        text,
+        re.MULTILINE,
+    )
+    early, records = 0, []
+    for i, marker in enumerate(markers):
+        if marker[1] not in ("ERROR", "FATAL", "CRITICAL"):
+            continue
+        end = markers[i + 1].start() if i + 1 < len(markers) else len(text)
+        lines = text[marker.end() : end].splitlines() or [""]
+        if (
+            workshop_dir
+            and lines[0].startswith(
+                "Tried loading mod with the same packageId multiple times: "
+            )
+            and len(lines) >= 3
+            and all(line.startswith(str(workshop_dir) + "/") for line in lines[1:3])
+        ):
+            continue
+        if command and marker.start() < command.start():
+            early += 1
+        records.append((marker.start(), lines))
+    return early, records
+
+
+@dataclass
+class Result:
+    started: bool
+    checks: int
+    early: int
+    mods: list[str]
+    skips: list[str]
+    problems: list[str]
+    skip: str = ""
+
+
+def inspect(run, launch, text, run_id):
+    harness = launch.scenario.harness or launch.name
+    start = start_line(text, run.tag, harness, run_id)
+    problems = []
+    mod_match = re.search(r" mods=(\S+)", start)
+    alternate = run.profile.get("log_format") == "test"
+    loaded = (
+        game_mods(text)
+        if alternate
+        else mod_match[1].lower().split(",")
+        if mod_match
+        else []
+    )
+    wanted = active(launch)
+    if not start:
+        problems.append(
+            "the harness didn't start"
+            if f"{run.tag.lower()}run={run_id}" in text
+            else "the log isn't from this launch"
+        )
+    elif sorted(loaded) != sorted(wanted):
+        problems.append(f"active mods {','.join(loaded)}, expected {','.join(wanted)}")
+    elif run.profile.get("check_mod_order", True) and [
+        m for m in loaded if not m.startswith("ludeon.")
+    ] != [m.lower() for m in launch.mods]:
+        problems.append(f"unexpected mod load order: {','.join(loaded)}")
+    if start:
+        field = " " + run.profile["dll_field"] + "="
+        dll = start.partition(field)[2]
+        expected = run.mods_dir / run.folder / run.proj.config.build.dll
+        if run.proj.config.package_id.lower() in wanted:
+            valid = bool(dll) and Path(dll).resolve() == expected.resolve()
+        else:
+            valid = dll == "none"
+            expected = "none"
+        if not valid:
+            problems.append(
+                f"{run.proj.config.folder} was loaded from {dll or 'unknown'}, expected {expected}"
+            )
+    tag = re.escape(f"[{run.tag}] ")
+    results = re.findall(tag + r"RESULT ([^\r\n]*)", text)
+    result = results[-1] if results else ""
+    skip = ""
+    if not results:
+        problems.append("no RESULT line")
+    elif len(results) != 1:
+        problems.append(f"ambiguous RESULT for {harness} ({len(results)} lines)")
+    elif result.startswith("FAIL "):
+        # Early aborts can precede scenario initialization and omit scenario=.
+        problems.append("RESULT " + result)
+    elif not re.search(rf"\bscenario={re.escape(harness)}(?: |$)", result):
+        problems.append(f"wrong RESULT for {harness}: {result}")
+    elif alternate and result.startswith("SKIP "):
+        skip = result.partition(" : ")[2] or "skipped by harness"
+    elif not result.startswith("PASS "):
+        problems.append("RESULT " + result)
+    if alternate:
+        tests = re.findall(tag + r"TEST ([^\r\n]+?) (PASS|FAIL|SKIP): ", text)
+        checks = sum(status == "PASS" for _, status in tests)
+        skips = [name for name, status in tests if status == "SKIP"]
+        problems += [
+            f"failed check: {name}" for name, status in tests if status == "FAIL"
+        ]
+    else:
+        count = re.search(r" checks=([0-9]+)\b", result)
+        checks = int(count[1]) if count else 0
+        skips = re.findall(tag + r"SKIP ([^:\r\n]+):", text)
+    if result.startswith("PASS ") and not checks:
+        problems.append("no checks ran")
+    early, records = errors(
+        text,
+        run.place.workshop if run.profile.get("ignore_workshop_duplicates") else None,
+    )
+    custom = run.call("errors", launch, text, records)
+    if custom is not None:
+        problems.extend(custom)
+    elif len(records) > early:
+        problems.append(f"{len(records) - early} error record(s) in the log")
+    return Result(bool(start), checks, early, loaded, skips, problems, skip)

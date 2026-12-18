@@ -1,0 +1,206 @@
+<Project>
+  <!-- The caller supplies RWSource, RWDll and RWFolderName from the mod's release.toml. -->
+  <PropertyGroup Condition="'$(RWModsDir)' == '' And '$(RWInstallDir)' != ''">
+    <RWModsDir Condition="$([MSBuild]::IsOSPlatform('OSX'))">$(RWInstallDir)/RimWorld.app/Mods/</RWModsDir>
+    <RWModsDir Condition="!$([MSBuild]::IsOSPlatform('OSX'))">$(RWInstallDir)/Mods/</RWModsDir>
+  </PropertyGroup>
+
+  <!--
+    A folder's path with every link in it followed, a parent folder's too, for the deploy below. Parts of the path that
+    don't exist yet are kept as they are. The task is built against an API older than FileSystemInfo.LinkTarget (.NET 6),
+    so it reads that by reflection, and stops where a path has a link it can't follow (on .NET Framework's MSBuild).
+  -->
+  <UsingTask TaskName="RwCommonRealPath" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Folder ParameterType="System.String" Required="true" />
+      <Resolved ParameterType="System.String" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        System.Reflection.PropertyInfo linkTarget = typeof(System.IO.FileSystemInfo).GetProperty("LinkTarget");
+        string Resolve(string path, int depth)
+        {
+            if (depth > 40)
+            {
+                throw new System.IO.IOException("Too many links to follow in " + path);
+            }
+            // Part by part, as the system reads a path: a link is followed before a ".." after it is applied, so that
+            // "link/.." is the parent of the link's target, not the folder that holds the link. So ".." is never
+            // removed from the text beforehand, as Path.GetFullPath would.
+            if (!System.IO.Path.IsPathRooted(path))
+            {
+                path = System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), path);
+            }
+            string root = System.IO.Path.GetPathRoot(path);
+            string current = root;
+            foreach (string part in path.Substring(root.Length).Split(new[] { System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar }, System.StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (part == ".")
+                {
+                    continue;
+                }
+                if (part == "..")
+                {
+                    current = System.IO.Path.GetDirectoryName(current) ?? root;
+                    continue;
+                }
+                string next = System.IO.Path.Combine(current, part);
+                string target = null;
+                if (linkTarget != null)
+                {
+                    target = (string)linkTarget.GetValue(new System.IO.DirectoryInfo(next));
+                }
+                else if ((System.IO.File.Exists(next) || System.IO.Directory.Exists(next)) && (System.IO.File.GetAttributes(next) & System.IO.FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new System.NotSupportedException(next + " is a link, which this MSBuild can't follow. Deploy with the .NET SDK's (dotnet build), or pass a path without links.");
+                }
+                // A relative target is read from the folder that holds the link, whose path has no links left.
+                current = target == null ? next : Resolve(System.IO.Path.Combine(current, target), depth + 1);
+            }
+            return current;
+        }
+        Resolved = Resolve(Folder, 0);
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="RimWorldCommonDeploy">
+    <Error Condition="'$(RWSource)' == '' Or '$(RWDll)' == ''" Text="Supply RWSource and RWDll from release.toml." />
+    <!-- The deploy copies the mod folder, whose DLL only a Release build writes: any other would deploy an old one. -->
+    <Error Condition="'$(Configuration)' != 'Release'" Text="Deploy a Release build, whose DLL is the one in the mod folder: python3 ../rimworld-common/Tests/run.py deploy" />
+    <!--
+      And one that writes it there. A property given on the command line (dotnet build -o sets OutputPath; OutDir,
+      AssemblyName) can send the new DLL elsewhere, or under another name, and the deploy would copy the one already in
+      the mod folder, which may be older. So the path it must have is written out here, as the command line overrides
+      any property, and compared exactly: the two could name different folders on a case-sensitive drive, and MSBuild's
+      own == ignores case.
+    -->
+    <PropertyGroup>
+      <_RwCommonBuiltDll>$([System.IO.Path]::GetFullPath($([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(TargetPath)'))))</_RwCommonBuiltDll>
+      <_RwCommonModDll>$([System.IO.Path]::GetFullPath($([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(RWSource)/$(RWDll)'))))</_RwCommonModDll>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_RwCommonModDll)')" Text="No built DLL at '$(_RwCommonModDll)'." />
+    <Error Condition="!$([System.String]::Equals('$(_RwCommonBuiltDll)', '$(_RwCommonModDll)', System.StringComparison.Ordinal))" Text="This build writes the mod's DLL to '$(_RwCommonBuiltDll)', not to the mod folder's '$(_RwCommonModDll)', so the deploy would copy one that may be older. Deploy without -o, OutputPath, OutDir or AssemblyName: python3 ../rimworld-common/Tests/run.py deploy" />
+
+    <!--
+      Full paths, with a relative RWModsDir read from this project's folder, so that the checks below compare like
+      with like.
+    -->
+    <PropertyGroup>
+      <_RwCommonModRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(RWSource)'))</_RwCommonModRoot>
+      <_RwCommonModsDir Condition="'$(RWModsDir)' != ''">$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(RWModsDir)'))</_RwCommonModsDir>
+    </PropertyGroup>
+    <Error Condition="'$(_RwCommonModsDir)' == '' Or !Exists('$(_RwCommonModsDir)')" Text="RimWorld's Mods folder was not found at '$(_RwCommonModsDir)'. On macOS, RimWorld 1.7.5031 and later keep it in RimWorld.app, and make it there when started once. Pass the game's install folder (-p:RWInstallDir=&quot;/path/to/RimWorld&quot;) or the Mods folder: python3 ../rimworld-common/Tests/run.py deploy --mods &quot;/path/to/Mods&quot;" />
+
+    <!--
+      The mirror below deletes everything else in the copy's folder, so before anything is copied or deleted, that
+      folder must be the mod's own. Its name is a single folder name, so the folder is directly in Mods. It is apart
+      from the mod folder here, neither inside it nor holding it. And it is missing, empty (but for .DS_Store) or a copy
+      of this mod, whose About/About.xml has this mod's packageId. Otherwise an empty name, "." or ".." would mirror the
+      mod over all of Mods or the folder above it, and another mod's folder name would delete that mod's files.
+      In the name's pattern, \x28 and \x29 stand for ( and ), which a condition can't hold inside a quoted string.
+    -->
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(RWFolderName)', '^[A-Za-z0-9]$|^[A-Za-z0-9][A-Za-z0-9 ._\x28\x29-]*[A-Za-z0-9\x29]$'))" Text="RWFolderName '$(RWFolderName)' isn't a single folder name. The deploy mirrors the mod into that folder in Mods and deletes anything else in it, so it takes only letters, digits, spaces and . _ - ( ), starting with a letter or digit and ending with one or ')', as in MyMod." />
+    <PropertyGroup>
+      <_RwCommonModDir>$([MSBuild]::NormalizeDirectory('$(_RwCommonModsDir)', '$(RWFolderName)'))</_RwCommonModDir>
+      <_RwCommonModDirParent>$([MSBuild]::NormalizeDirectory('$(_RwCommonModDir)', '..'))</_RwCommonModDirParent>
+    </PropertyGroup>
+    <Error Condition="'$(_RwCommonModDir)' == '$(_RwCommonModsDir)' Or '$(_RwCommonModDirParent)' != '$(_RwCommonModsDir)'" Text="The deploy folder '$(_RwCommonModDir)' isn't a folder directly in RimWorld's Mods folder, '$(_RwCommonModsDir)'. Pass a single folder name with -p:RWFolderName." />
+    <!--
+      Links: the copy and the mirror below would go through a link in that folder, or through the folder itself if it is
+      one, into files elsewhere, such as another mod's, which the mirror would delete, or the mod folder here. So the
+      folder must be a real folder, not a link or a file, and hold no link (a symbolic link, or on Windows a junction or
+      another reparse point), to a folder or a file, even one that points nowhere. The folder itself is checked first,
+      and what it holds once it is known to be apart from the mod folder, below. Its path loses its trailing separator,
+      with which the attributes would be the target's. Exists follows a link, so one that points nowhere shows up only
+      among the Mods folder's files.
+    -->
+    <PropertyGroup>
+      <_RwCommonModDirPath>$([System.IO.Path]::TrimEndingDirectorySeparator('$(_RwCommonModDir)'))</_RwCommonModDirPath>
+      <_RwCommonModDirAttributes Condition="Exists('$(_RwCommonModDirPath)')">$([System.IO.File]::GetAttributes('$(_RwCommonModDirPath)'))</_RwCommonModDirAttributes>
+      <_RwCommonModDirDangling Condition="'$(_RwCommonModDirAttributes)' == ''">$([System.IO.Directory]::GetFiles('$(_RwCommonModsDir)', '$(RWFolderName)'))</_RwCommonModDirDangling>
+    </PropertyGroup>
+    <Error Condition="('$(_RwCommonModDirAttributes)' != '' And ($(_RwCommonModDirAttributes.Contains('ReparsePoint')) Or !$(_RwCommonModDirAttributes.Contains('Directory')))) Or '$(_RwCommonModDirDangling)' != ''" Text="'$(_RwCommonModDirPath)' is a link or a file, not a folder, and the deploy would copy the mod and delete files through it. Delete it, or pass another folder name with -p:RWFolderName." />
+    <!--
+      The two folders are compared with every link in their paths followed, a parent folder's too, so that a path that
+      reaches the mod folder through a link, such as a Mods folder that links to this repository, can't pass for another.
+      Lowercase, as macOS and Windows folder names are case-insensitive by default.
+    -->
+    <RwCommonRealPath Folder="$(_RwCommonModRoot)">
+      <Output TaskParameter="Resolved" PropertyName="_RwCommonModRootReal" />
+    </RwCommonRealPath>
+    <RwCommonRealPath Folder="$(_RwCommonModDir)">
+      <Output TaskParameter="Resolved" PropertyName="_RwCommonModDirReal" />
+    </RwCommonRealPath>
+    <PropertyGroup>
+      <_RwCommonModRootRealLower>$([MSBuild]::EnsureTrailingSlash('$(_RwCommonModRootReal)'))</_RwCommonModRootRealLower>
+      <_RwCommonModRootRealLower>$(_RwCommonModRootRealLower.ToLowerInvariant())</_RwCommonModRootRealLower>
+      <_RwCommonModDirRealLower>$([MSBuild]::EnsureTrailingSlash('$(_RwCommonModDirReal)'))</_RwCommonModDirRealLower>
+      <_RwCommonModDirRealLower>$(_RwCommonModDirRealLower.ToLowerInvariant())</_RwCommonModDirRealLower>
+    </PropertyGroup>
+    <Error Condition="$(_RwCommonModDirRealLower.StartsWith('$(_RwCommonModRootRealLower)')) Or $(_RwCommonModRootRealLower.StartsWith('$(_RwCommonModDirRealLower)'))" Text="The deploy folder '$(_RwCommonModDir)', which is '$(_RwCommonModDirReal)' with its links followed, overlaps the mod folder it copies from, '$(_RwCommonModRootReal)', so the deploy would copy the mod onto itself or delete files around it. Pass RimWorld's Mods folder with -p:RWModsDir." />
+    <!--
+      Listing the folder's contents doesn't follow the links in it, which it lists. Each list in a property of its own,
+      which makes it a list of items; within a longer text, it would be the array's type name. The second item group
+      would test an empty path if the first gave no items.
+    -->
+    <PropertyGroup Condition="'$(_RwCommonModDirAttributes)' != ''">
+      <_RwCommonFoldersThere>$([System.IO.Directory]::GetDirectories('$(_RwCommonModDir)', '*', System.IO.SearchOption.AllDirectories))</_RwCommonFoldersThere>
+      <_RwCommonFilesThere>$([System.IO.Directory]::GetFiles('$(_RwCommonModDir)', '*', System.IO.SearchOption.AllDirectories))</_RwCommonFilesThere>
+    </PropertyGroup>
+    <ItemGroup>
+      <_RwCommonEntryThere Include="$(_RwCommonFoldersThere);$(_RwCommonFilesThere)" />
+    </ItemGroup>
+    <ItemGroup Condition="'@(_RwCommonEntryThere)' != ''">
+      <_RwCommonLinkThere Include="@(_RwCommonEntryThere)" Condition="$([System.IO.File]::GetAttributes('%(_RwCommonEntryThere.Identity)').ToString().Contains('ReparsePoint'))" />
+    </ItemGroup>
+    <Error Condition="'@(_RwCommonLinkThere)' != ''" Text="'$(_RwCommonModDir)' holds links, which the deploy would copy or delete through, into files outside it: @(_RwCommonLinkThere, ', '). Delete them." />
+
+    <XmlPeek XmlInputPath="$(_RwCommonModRoot)About/About.xml" Query="/ModMetaData/packageId/text()">
+      <Output TaskParameter="Result" PropertyName="_RwCommonPackageId" />
+    </XmlPeek>
+    <Error Condition="'$(_RwCommonPackageId)' == ''" Text="No packageId was found in '$(_RwCommonModRoot)About/About.xml', and the deploy needs it to tell a copy of this mod from another folder." />
+    <ItemGroup>
+      <_RwCommonAlreadyThere Include="$(_RwCommonModDir)**" Exclude="$(_RwCommonModDir)**/.DS_Store" />
+    </ItemGroup>
+    <!--
+      A copy whose About.xml can't be read counts as another folder. XmlPeek's error becomes a warning, and the next one
+      stops the deploy.
+    -->
+    <XmlPeek Condition="Exists('$(_RwCommonModDir)About/About.xml')" XmlInputPath="$(_RwCommonModDir)About/About.xml" Query="/ModMetaData/packageId/text()" ContinueOnError="true">
+      <Output TaskParameter="Result" PropertyName="_RwCommonPackageIdThere" />
+    </XmlPeek>
+    <Error Condition="'@(_RwCommonAlreadyThere)' != '' And '$(_RwCommonPackageIdThere)' != '$(_RwCommonPackageId)'" Text="'$(_RwCommonModDir)' holds files but isn't a copy of this mod, as its About/About.xml doesn't have packageId $(_RwCommonPackageId). The deploy would delete them. Pass another folder name with -p:RWFolderName, or, if it's an old copy of this mod, delete it first." />
+
+    <PropertyGroup>
+      <_RwCommonIdHere>$(_RwCommonModRoot)About/PublishedFileId.txt</_RwCommonIdHere>
+      <_RwCommonIdThere>$(_RwCommonModDir)About/PublishedFileId.txt</_RwCommonIdThere>
+      <_RwCommonCopyIdBack Condition="Exists('$(_RwCommonIdThere)') And !Exists('$(_RwCommonIdHere)')">true</_RwCommonCopyIdBack>
+    </PropertyGroup>
+
+    <!-- The Workshop ID that RimWorld wrote after the first upload. -->
+    <PropertyGroup Condition="Exists('$(_RwCommonIdThere)') And Exists('$(_RwCommonIdHere)')">
+      <_HereId>$([System.IO.File]::ReadAllText('$(_RwCommonIdHere)').Trim())</_HereId>
+      <_ThereId>$([System.IO.File]::ReadAllText('$(_RwCommonIdThere)').Trim())</_ThereId>
+    </PropertyGroup>
+    <Warning Condition="'$(_HereId)' != '$(_ThereId)'" Text="The Workshop IDs differ. Deploying the one from the source folder." />
+    <Copy Condition="'$(_RwCommonCopyIdBack)' == 'true'" SourceFiles="$(_RwCommonIdThere)" DestinationFolder="$(_RwCommonModRoot)About" />
+    <Warning Condition="'$(_RwCommonCopyIdBack)' == 'true'" Text="Copied About/PublishedFileId.txt back from $(_RwCommonModDir): commit it, so that later uploads update the same Workshop item." />
+
+    <ItemGroup>
+      <_RwCommonDeploy Include="$(_RwCommonModRoot)**" Exclude="$(_RwCommonModRoot)**/.DS_Store" />
+      <_RwCommonDeployed Include="@(_RwCommonDeploy->'$(_RwCommonModDir)%(RecursiveDir)%(Filename)%(Extension)')" />
+    </ItemGroup>
+    <!-- Every file, every time: skipping one whose size and time are unchanged would keep a copy that differs. -->
+    <Copy SourceFiles="@(_RwCommonDeploy)" DestinationFiles="@(_RwCommonDeployed)" />
+
+    <!-- Mirror: anything else in the copy (an old file, a .DS_Store) would be uploaded too. Empty folders are left. -->
+    <ItemGroup>
+      <_RwCommonInMods Include="$(_RwCommonModDir)**" />
+      <_RwCommonStale Include="@(_RwCommonInMods->'%(FullPath)')" Exclude="@(_RwCommonDeployed->'%(FullPath)')" />
+    </ItemGroup>
+    <Delete Files="@(_RwCommonStale)" />
+    <Message Importance="high" Text="Deployed $(_RwCommonPackageId) to $(_RwCommonModDir): @(_RwCommonDeploy->Count()) files, @(_RwCommonStale->Count()) stale file(s) removed." />
+  </Target>
+
+</Project>

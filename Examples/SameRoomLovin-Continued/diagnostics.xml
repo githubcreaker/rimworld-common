@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<SettingsBlock>
+  <ModSettings Class="SameRoomLovin.SRL_Settings">
+    <SRL_diagnostic_logging>True</SRL_diagnostic_logging>
+  </ModSettings>
+</SettingsBlock>

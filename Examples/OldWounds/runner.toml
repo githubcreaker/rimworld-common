@@ -1,0 +1,20 @@
+prefix = "OW"
+dll_field = "oldwounds"
+mod_folder = "OWTest_OldWounds"
+work = "oldwounds-ingame-tests"
+hooks = "hooks.py"
+ignore_workshop_duplicates = true
+
+[local]
+OWTest_Harness = "Harness"
+OWTest_Plain = "Plain"
+
+[defaults]
+mods = ["brrainz.harmony", "$extras", "$mod", "owtest.harness"]
+quick = false
+
+[scenario]
+main = { quick = true }
+load = { parent = "main" }
+remove = { parent = "main", mods = ["$extras", "owtest.plain"] }
+reinstall = { parent = "remove" }

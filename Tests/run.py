@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Run shared tests and release tools in one RimWorld mod checkout."""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE / sub) for sub in ("Release", "InGame", "Deploy", "Runner")]
+import release
+import xmlcheck
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--repo",
+        type=Path,
+        default=Path.cwd(),
+        help="mod repository root (default current directory)",
+    )
+    parser.add_argument(
+        "command",
+        choices=(
+            "xml",
+            "validate",
+            "release",
+            "workshop",
+            "game",
+            "deploy",
+            "test-deploy",
+            "test-runner",
+            "fingerprint",
+        ),
+    )
+    parser.add_argument(
+        "args", nargs=argparse.REMAINDER, help="arguments for that command, e.g. --help"
+    )
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "fingerprint":
+            if args.args:
+                parser.error("fingerprint takes no arguments")
+            print(release.fingerprint(), end="")
+            return 0
+        os.chdir(args.repo)
+        if args.command != "release" and not Path(release.SETTINGS).is_file():
+            parser.error(
+                f"no {release.SETTINGS} in {Path.cwd()}. Give --repo with a mod root"
+            )
+        if args.command == "release":
+            return release.main(args.args)
+        if args.command == "workshop":
+            import workshop
+
+            return workshop.main(args.args)
+        if args.command == "game":
+            import runner
+
+            return runner.main(args.args)
+        if args.command == "validate":
+            import validate
+
+            return validate.main(args.args)
+        if args.command == "test-runner":
+            import smoke
+
+            return smoke.main(args.args)
+        config = release.read_config(Path.cwd(), release.SETTINGS)
+        if args.command == "xml":
+            options = ["--mod", config.folder]
+            if config.build:
+                options += ["--version-file", config.build.project]
+            return xmlcheck.main(options + args.args)
+        import deploy
+
+        return deploy.main(config, args.args, test=args.command == "test-deploy")
+    except (OSError, release.Failure) as e:
+        print(f"FAILED: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

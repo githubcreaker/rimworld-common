@@ -1,0 +1,160 @@
+# Game runner
+
+Run the [shared command](../../README.md) from a mod root. Preview a plan
+before launching, especially when testing a save or a removal. For example,
+in Old Wounds the load scenario depends on the save made by `main`.
+
+```bash
+python3 -I ../rimworld-common/Tests/run.py game --plan --config core load
+python3 -I ../rimworld-common/Tests/run.py game --check-mods
+python3 -I ../rimworld-common/Tests/run.py game --config core load
+```
+
+The third command starts RimWorld. Quit the game first. The runner uses
+offscreen rendering by default. Use `--window` to watch or `--headless` to skip
+rendering where the scenario permits it. Repeat `--config` or `--with-mod DIR`
+for multiple configurations or extra mods. `--without-dlc NAME` constructs a
+configuration from installed expansions. `--mod-config FILE` adds a
+`Mod_*.xml` settings file. An explicit file for the mod itself overrides
+both a scenario fixture and inherited settings on every launch.
+Use `--dll FILE` to try a replacement DLL or
+`--package DIR --inventory FILE` to check an extracted release.
+
+## Profile
+
+Keep scenario names in execution order in `Tests/Release/release.toml`.
+The following `Tests/InGame/runner.toml` goes with the
+[release settings example](../Release/RELEASE.md#the-settings). The harness
+has package ID `someone.mymodtests` and accepts `-mmtest` and `-mmtestrun`.
+
+```toml
+prefix = "MM"
+mod_folder = "MMTest_MyMod"
+dll_field = "mymod"
+settings = "MyModSettings"
+
+[local]
+MMTest_Harness = "Harness"
+
+[defaults]
+mods = ["brrainz.harmony", "$extras", "$mod", "someone.mymodtests"]
+
+[scenario]
+load = { parent = "main", quick = false, need_pass = true }
+remove = { parent = "main", mods = ["$extras", "someone.mymodtests"] }
+```
+
+- `prefix` determines the log tag, command flags and environment variable
+  names. `mod_folder` is the staged folder under `Mods`. `dll_field` is the
+  final field on the harness start line. Optional `settings` names the class
+  in `Mod_<mod_folder>_<class>.xml`.
+- `[local]` maps destination names to folders under the mod's `Tests/InGame`.
+  Each has an `About/About.xml` and a package ID listed in `tests.runner_mods`.
+  The runner builds top-level C# projects and stages their `bin/<assembly>.dll`
+  with About, Defs, Patches and Languages. Other fixture folders are copied
+  intact. `[overlays]` adds directories, for example
+  `"MMTest_Harness/Languages" = "Languages"`.
+- `[workshop]` maps quoted package IDs to quoted Workshop item IDs for mods
+  loaded by individual scenarios. Include these package IDs in
+  `tests.runner_mods`. Keep common dependencies in `tests.base_mods` and
+  compatibility groups in `tests.groups`.
+- `[defaults]` supplies scenario fields. A `[scenario]` entry overrides only
+  the fields it sets. Arrays replace defaults in full. In `mods`, use
+  `$extras` once for the group's items or the explicit extra folders,
+  `$mod` for the tested mod and `$workshop` for all scenario items in
+  declaration order. Use literal package IDs for everything else. Core and
+  DLCs are implicit. A scenario omitting the tested mod belongs in
+  `tests.without_mod`.
+- `parent` adds an earlier prerequisite and inherits its settings snapshot.
+  Saves persist within one configuration. `need_pass = true` gates the child
+  on its parent passing. A scenario's `settings` file beside the profile
+  overrides inherited settings. `needs` lists required DLCs. A missing
+  prerequisite can skip a local run and blocks qualification.
+- `harness` selects an alternate scenario name for the C# harness.
+  `quick` enables `-quicktest` by default. Use `draw = true` for UI checks,
+  `language` to select a language, and `args` for additional flags with
+  `{mods}` and `{out}` substitutions.
+- Top-level `layout` selects `flat`, `player` or `per-config` log names.
+  `installed_dlcs = true` defaults to installed expansions for local runs.
+  `ignore_workshop_duplicates = true` allows the specific startup error
+  for two copies in the Workshop directory. This exception is off by default.
+- The runner checks mod order by default. Same Room Lovin’ uses
+  `check_mod_order = false` because the game can apply `loadAfter` to
+  `-mod=`. The runner still compares all IDs including duplicates and
+  records the actual order. Development builds allow compiler warnings.
+  Release builds keep the mod's configured warning policy.
+
+## Harness and hooks
+
+The default `checks` format uses these messages. The runner generates a
+unique run ID and checks the scenario, loaded package IDs, mod order and
+absolute DLL path. Use `none` for a launch without the mod.
+
+```text
+[MMTEST] start scenario=main run=<id> mods=<comma-separated IDs> mymod=<DLL path>
+[MMTEST] RESULT PASS scenario=main checks=3
+```
+
+Use `[MMTEST] SKIP <check name>: <reason>` for individual skipped checks.
+The alternate `log_format = "test"` reads the game's active mod list and
+counts individual `TEST` lines, as in Same Room Lovin’. Each launch needs one
+result. Multiple results would make the verdict ambiguous. A pass needs
+at least one check. A changed package stops the group immediately because
+further launches would be testing files outside the inventory.
+
+An optional top-level `hooks = "hooks.py"` loads **trusted Python code** from
+beside the profile, even when planning. Define only the functions needed.
+
+| Function | When it runs |
+| --- | --- |
+| `options(parser)` | Adds arguments before parsing. |
+| `prepare(run)` | Adjusts configuration and scenario selection before planning launches. |
+| `validate(run)` | Adds checks to the `validate` command. |
+| `before(run, launch)`, `after(run, launch)` | Run just before and after each game process. |
+| `errors(launch, text, records)` | Receives log text and pairs of character offset and message lines. Returns the list of problems in place of the default error check. |
+| `finish(run)` | Produces reports after the launch loop. |
+
+See [Old Wounds](../../Examples/OldWounds/hooks.py) for coverage, screenshots,
+`--preview` and `--perf N`. [Same Room Lovin’](../../Examples/SameRoomLovin-Continued/hooks.py)
+matches expected error records and supplies `FAKE_ERRORS` for the stand-in.
+
+## Files and recovery
+
+Set `RIMWORLD_DIR` to the folder containing `RimWorld.app`, `WORKSHOP_DIR`
+to the folder containing the numbered Workshop items, `HARMONY_DIR` to the
+Harmony mod folder, and `LOG_DIR` to the game's logs directory if they differ
+from the macOS defaults. Use `--work DIR` or `<prefix>_TEST_DIR` for scratch
+space. The default is `$TMPDIR/<work>` or `/tmp/<work>`. The examples
+use the same directory names as the original mod scripts.
+`<prefix>_TEST_TIMEOUT` overrides `timeout` (default 300 seconds) and
+`<prefix>_TEST_START_TIMEOUT` limits startup (default 120 seconds).
+The game has up to 15 seconds to exit after a result, within the overall
+timeout. Old Wounds benchmarks collect peak memory even on a forced stop.
+
+Each configuration starts with fresh marked `savedata`. The runner accepts
+the original scripts' markers. It keeps logs, screenshots and coverage from
+other configurations under `results`. The top-level
+[outcomes.tsv](../Release/RELEASE.md#the-test-runner) and `mods.tsv` describe
+the current invocation. Check names, time, coverage notes, screenshot paths
+and a summary go to the console and qualification's `tests/<group>/run.txt`.
+Use `--record-mods` to record tested
+versions after a successful run. `<prefix>_TESTED_MODS` selects a different
+record for the game command.
+
+The shared runner locks the install, Mods, logs and work directories. It
+temporarily moves matching installed mods aside, stages copies, uses separate
+save data, and restores the originals and both player logs on exit or a
+handled interruption. Keep other runners and the normal game closed.
+
+Directory locks disappear when the process exits. They create no entries
+inside `Mods`. If a run crashes, quit any remaining game process and run
+the shared runner again. Before staging it verifies and restores the pending
+session, even when the new run has another work folder. The recovery folder
+`.rimworld-common-recovery` lives under the install directory or beside
+`Mods` when that directory is on another volume.
+
+If an original, backup or destination has changed, the runner stops and
+preserves the conflict for inspection. Keep the recovery folder intact.
+Resolve the reported conflict before retrying. Use the original runner for
+an interrupted legacy shell run. Backups from the earlier shared prototype
+without a recovery record still need manual inspection.

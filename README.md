@@ -1,0 +1,141 @@
+# RimWorld common tests
+
+One checkout supplies the deploy target, XML and release checks, Steam Workshop
+client and game runner. Each mod owns its build, the files it ships, its test
+matrix, the C# harness and fixtures, and the expectations for each scenario.
+Fix the shared code here once. A mod can adopt a reviewed revision on its own
+release schedule.
+
+Clone [rimworld-common](https://github.com/githubcreaker/rimworld-common)
+beside the mod checkouts. An adopted mod records its exact common commit in
+the first line of `Tests/Release/common.sha256`. To reproduce that toolchain
+from the mod root, use a clean common checkout.
+
+```bash
+revision=$(awk 'NR == 1 {print $3}' Tests/Release/common.sha256)
+git -C ../rimworld-common fetch origin
+git -C ../rimworld-common switch --detach "$revision"
+python3 -I ../rimworld-common/Tests/run.py fingerprint |
+  cmp Tests/Release/common.sha256 -
+```
+
+## Try it with the existing mods
+
+From this directory, these commands use the adjacent checkouts as they are.
+They leave the game closed and leave Steam subscriptions alone.
+
+```bash
+python3 -I Tests/run.py --repo ../rimworld-more-or-less-rebuff validate
+python3 -I Tests/run.py --repo ../rimworld-old-wounds workshop status
+python3 -I Tests/run.py --repo ../rimworld-same-room-lovin game --plan removal-load
+```
+
+Use Python 3.11 or newer and Git. There are no Python packages to install.
+Builds need the mod's .NET SDK, game assemblies and any dependencies such as
+Harmony. The runner targets the macOS layout of RimWorld 1.7.5031 and later.
+Release checks also run the lint commands defined by the mod.
+
+From a **mod root**, omit `--repo`. Relative arguments, including `--out` and
+`--work`, are resolved from the selected mod root. Use `--help` after a command
+for its options.
+
+```bash
+python3 -I ../rimworld-common/Tests/run.py xml
+python3 -I ../rimworld-common/Tests/run.py release check --worktree
+python3 -I ../rimworld-common/Tests/run.py game --help
+```
+
+| Command | What it does |
+| --- | --- |
+| `validate` | Cross-checks the runner profile, shipped files, test mods, recorded versions and release groups. Tries Workshop group edits in memory. |
+| `xml [paths...]` | Checks the working tree, including test mods, translations and version consistency. See [XML rules](Tests/Release/XML.md). |
+| `workshop status` | Compares installed game and Workshop files with the last successful test record. Reports missing items, changes and duplicate package IDs. |
+| `game --plan [scenarios...]` | Shows launch order, prerequisites, DLCs and active mods. |
+| `game [scenarios...]` | Builds, stages and launches the game. Use `--config` to select configurations and `--with-mod` to add folders in load order. See [runner inputs and safety](Tests/InGame/README.md). |
+| `test-runner [--group NAME \| --all]` | Exercises packaging and the runner with real builds and a stand-in for the game. Defaults to the first group. |
+| `test-deploy` | Runs the shared MSBuild deployment tests on temporary copies. |
+| `deploy [--mods DIR] [--name NAME]` | Builds Release and mirrors the mod into a single folder under `Mods`. Defaults to the installed game and the mod's package name. |
+| `release check` | Checks HEAD in a disposable clone. Use `--commit REV` for another commit or `--worktree` for a snapshot. |
+| `release qualify --out DIR` | Rebuilds and compares the DLL, creates and extracts a deterministic ZIP, then runs the configured groups against the extracted package. |
+| `release verify --report FILE [--staging DIR]` | Compares a qualified report, annotated tag, source, download and optional upload folder. Publishing stays manual. |
+
+**Deploy mirrors files.** It removes stale files in the selected destination.
+It can copy a Workshop ID back into the mod when the destination has one.
+Use `test-deploy` for a rehearsal. The shared command imports
+[RimWorld.targets](Tests/Deploy/RimWorld.targets) for its own MSBuild invocation.
+Existing IDE builds and deploy targets keep their current behavior.
+
+**Steam subscriptions are shared across projects.** The [Workshop commands](Tests/Release/RELEASE.md#workshoppy)
+`add` and `remove` edit the selected mod's release groups and can change
+subscriptions. Their checks cover that mod's input files only. Use
+`remove ITEM --keep-subscribed` when another project needs the item.
+`subscribe` and `unsubscribe` change subscriptions directly.
+
+## Adopt the framework in one mod
+
+1. Keep `Tests/Release/release.toml`. It already defines the package, build,
+   scenarios, configurations, allowed skips and groups. Keep the harnesses,
+   test mods, translations, assets, tested versions and project-specific
+   lint or image tools in the mod.
+
+2. Put the files listed below in that mod's `Tests/InGame/`. Until a profile
+   exists there, the shared commands can try the matching example by package
+   name. Once the release runner uses `{common}`, the local profile is required.
+
+   | Mod | Files from its example |
+   | --- | --- |
+   | [More or Less Rebuff](Examples/MoreOrLessRebuff/) | `runner.toml` |
+   | [Old Wounds](Examples/OldWounds/) | `runner.toml`, `hooks.py`, `report.sh` |
+   | [Same Room Lovin’](Examples/SameRoomLovin-Continued/) | `runner.toml`, `hooks.py`, `diagnostics.xml` |
+
+3. Replace the `runner` line in `[tests]` in the mod's `release.toml`.
+
+   ```toml
+   runner = ["{python}", "-I", "{common}/run.py", "game"]
+   ```
+
+4. Review the shared commit and record its ID and checksums in the mod.
+   Run these commands from the mod root. XML CI can adopt this step
+   independently of switching the game runner.
+
+   ```bash
+   common=../rimworld-common/Tests
+   pin=Tests/Release/common.sha256
+   python3 -I "$common/run.py" fingerprint > "$pin.new" && mv "$pin.new" "$pin"
+   mkdir -p .github/workflows
+   cp "$common/CI/xml.yml" .github/workflows/xml.yml
+   python3 -I ../rimworld-common/Tests/run.py validate
+   python3 -I ../rimworld-common/Tests/run.py release check --worktree
+   python3 -I ../rimworld-common/Tests/run.py test-deploy
+   python3 -I ../rimworld-common/Tests/run.py test-runner --all
+   ```
+
+5. Compare a real game run with the mod's existing runner. Update its
+   documentation, repository tests, scripts and CI callers before retiring
+   vendored tools. Keep mod-specific assertions. Commit the profile, supporting
+   files, runner setting and checksum file together in the mod when ready.
+
+The checkout used for `release qualify` runs the **selected commit's** runner.
+An unchanged mod still invokes its original shell script. `test-runner`
+rehearses the switch in a temporary snapshot. A missing checksum file allows
+release checks with a warning and blocks release eligibility. A mismatch fails
+the release check. To update, review the common revision, regenerate the pin
+and inspect the diff. The [XML workflow](Tests/CI/xml.yml) reads that commit,
+checks out the shared repository beside the mod, compares the entire pin,
+then runs the shared XML tests and checker. Push the common commit before
+using it in a mod's CI.
+
+See the [release reference](Tests/Release/RELEASE.md) for the full settings,
+evidence format and publishing steps. A new mod can start with its
+[sample configuration](Tests/Release/RELEASE.md#the-settings) and the
+[minimal runner profile](Tests/InGame/README.md#profile).
+
+## Test the framework
+
+From this checkout run `python3 -m unittest discover -s Tests`. These tests use
+temporary repositories, a simulated Steam client and stand-in processes
+for timeouts, wrong mods, exit failures and crash recovery. Run
+`validate`, `test-deploy` and `test-runner --all` against each mod for integration
+coverage. The last command needs the installed game assemblies and Workshop
+items. It checks the runner's staging, log parsing and restoration with generated
+logs. Only a real game run exercises the C# assertions inside RimWorld.

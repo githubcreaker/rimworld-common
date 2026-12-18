@@ -1,0 +1,425 @@
+"""Resolve a mod's scenario descriptions into ordered launches. This step never starts the game."""
+
+import argparse
+import os
+import re
+import runpy
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import release
+import workshop
+from release import Failure
+
+DLCS = ("Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey")
+
+
+def require(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def input_file(base, name):
+    require(
+        isinstance(name, str) and not release.path_problem(name),
+        f"Invalid relative path {name!r}",
+    )
+    path = release.inside(base, name)
+    if path is None:
+        raise Failure(f"Missing file or folder {name!r} inside {base}")
+    return path
+
+
+def package_id(folder):
+    pid = workshop.text_of(workshop.about(folder), "packageId")
+    if problem := release.package_id_problem(pid):
+        raise Failure(
+            f"{folder}/About/About.xml has invalid packageId {pid!r}: {problem}"
+        )
+    return pid
+
+
+def table(value, where, allowed=None):
+    require(isinstance(value, dict), f"{where} must be a table")
+    if allowed and (unknown := value.keys() - set(allowed.split())):
+        raise Failure(f"Unknown setting in {where}: {', '.join(sorted(unknown))}")
+    return value
+
+
+@dataclass
+class Scenario:
+    mods: list[str]
+    harness: str = ""
+    parent: str = ""
+    needs: list[str] = field(default_factory=list)
+    args: list[str] = field(default_factory=list)
+    language: str = "English"
+    quick: bool = True
+    draw: bool = False
+    need_pass: bool = False
+    settings: str = ""
+
+
+@dataclass
+class Launch:
+    config: str
+    dlcs: tuple
+    name: str
+    scenario: Scenario
+    mods: list[str]
+    out: Path
+    log: Path
+    stdout: Path
+    args: list[str]
+    measure: bool = False
+
+
+def arguments(argv, hooks):
+    parser = argparse.ArgumentParser(
+        description="Run the mod's in-game scenarios on macOS."
+    )
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument(
+        "--check-mods",
+        action="store_true",
+        help="read-only check of game and Workshop versions",
+    )
+    action.add_argument(
+        "--record-mods",
+        action="store_true",
+        help="update the tested list after a passing run",
+    )
+    action.add_argument(
+        "--plan",
+        action="store_true",
+        help="print the launch plan without building or running",
+    )
+    view = parser.add_mutually_exclusive_group()
+    view.add_argument("--window", action="store_true")
+    view.add_argument("--headless", action="store_true")
+    configs = parser.add_mutually_exclusive_group()
+    configs.add_argument("--config", action="append", default=[])
+    configs.add_argument("--without-dlc", action="append", choices=DLCS, default=[])
+    parser.add_argument("--with-mod", type=Path, action="append", default=[])
+    parser.add_argument("--mod-config", type=Path, action="append", default=[])
+    parser.add_argument("--work", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--package", type=Path)
+    source.add_argument("--dll", type=Path)
+    parser.add_argument("--inventory", type=Path)
+    parser.add_argument(
+        "scenarios", nargs="*", help="default all, in release.toml order"
+    )
+    if "options" in hooks:
+        hooks["options"](parser)
+    args = parser.parse_args(argv)
+    require(
+        bool(args.package) == bool(args.inventory),
+        "--package and --inventory go together",
+    )
+    for path in args.mod_config:
+        require(
+            path.is_file() and path.match("Mod_?*.xml"),
+            f"Expected a Mod_<folder>_<class>.xml file: {path}",
+        )
+    if args.dll:
+        require(args.dll.is_file(), f"No DLL at {args.dll}")
+    return args
+
+
+class Run:
+    def __init__(self, proj, argv):
+        self.proj = proj
+        self.place = workshop.places()
+        self.harmony = Path(
+            os.environ.get("HARMONY_DIR") or self.place.workshop / "2009463077"
+        ).resolve()
+        self.inputs = proj.profile_path.parent
+        self.assets = proj.root / "Tests/InGame"
+        self.profile = p = table(
+            proj.profile,
+            proj.profile_path,
+            "prefix dll_field mod_folder work timeout local overlays defaults scenario workshop settings hooks "
+            "layout log_format installed_dlcs ignore_workshop_duplicates check_mod_order",
+        )
+        require(
+            proj.config.build, "The shared in-game runner needs [build] in release.toml"
+        )
+        require(p, f"Supply {self.assets}/runner.toml")
+        for key in ("prefix", "dll_field", "mod_folder"):
+            require(
+                isinstance(p.get(key), str) and release.NAME.fullmatch(p[key]),
+                f"Missing or invalid {key}",
+            )
+        for key in ("installed_dlcs", "ignore_workshop_duplicates", "check_mod_order"):
+            require(isinstance(p.get(key, False), bool), f"{key} must be true or false")
+        require(
+            p.get("layout", "flat") in ("flat", "per-config", "player"),
+            "Unknown results layout",
+        )
+        require(
+            p.get("log_format", "checks") in ("checks", "test"), "Unknown log format"
+        )
+        self.prefix = p["prefix"]
+        self.tag = self.prefix.upper() + "TEST"
+        if override := os.environ.get(self.prefix + "_TESTED_MODS"):
+            tests = replace(proj.tests, tested_mods=str(Path(override).resolve()))
+            self.proj = replace(proj, config=replace(proj.config, tests=tests))
+        self.folder = p["mod_folder"]
+        self.hooks = (
+            runpy.run_path(str(input_file(self.inputs, p["hooks"])))
+            if "hooks" in p
+            else {}
+        )
+        self.args = arguments(argv, self.hooks)
+        self.paths()
+        known = self.mod_sources()
+        self.read_scenarios(known)
+        self.select_launches()
+        self.destinations()
+
+    def paths(self):
+        p, a, proj = self.profile, self.args, self.proj
+        self.timeout = os.environ.get(self.prefix + "_TEST_TIMEOUT") or p.get(
+            "timeout", 300
+        )
+        self.start_timeout = os.environ.get(self.prefix + "_TEST_START_TIMEOUT") or 120
+        default_work = p.get("work", proj.config.package.lower() + "-ingame-tests")
+        require(
+            isinstance(default_work, str) and release.NAME.fullmatch(default_work),
+            "Invalid work folder name",
+        )
+        self.work = Path(
+            a.work
+            or os.environ.get(self.prefix + "_TEST_DIR")
+            or Path(os.environ.get("TMPDIR") or "/tmp") / default_work
+        ).resolve()
+        require("=" not in str(self.work), f"The game can't use '=' in {self.work}")
+        self.results = self.work / "results"
+        self.savedata = self.work / "savedata"
+        self.mods_dir = self.place.app / "Mods"
+        self.logs = Path(
+            os.environ.get("LOG_DIR")
+            or Path.home()
+            / "Library/Application Support/Ludeon Studios/RimWorld by Ludeon Studios/Logs"
+        ).resolve()
+        self.screen = (1280, 800)
+        self.inventory = None
+        self.settings = None
+        if "settings" in p:
+            require(
+                isinstance(p["settings"], str)
+                and release.NAME.fullmatch(p["settings"]),
+                "Invalid settings class",
+            )
+            self.settings = (
+                self.savedata / "Config" / f"Mod_{self.folder}_{p['settings']}.xml"
+            )
+
+    def mod_sources(self):
+        p, a, proj = self.profile, self.args, self.proj
+        self.local = {}
+        known = {proj.config.package_id.lower()}
+        for name, src in table(p.get("local", {}), "local").items():
+            require(release.NAME.fullmatch(name), f"Invalid test folder {name}")
+            folder = input_file(self.assets, src)
+            pid = package_id(folder).lower()
+            require(
+                pid in proj.tests.runner_mods and pid not in known,
+                f"Duplicate or unlisted test mod {pid}",
+            )
+            self.local[name] = folder
+            known.add(pid)
+        self.overlays = {}
+        for name, src in table(p.get("overlays", {}), "overlays").items():
+            require(
+                not release.path_problem(name) and name.split("/")[0] in self.local,
+                f"Invalid overlay {name}",
+            )
+            self.overlays[name] = input_file(self.assets, src)
+        self.items = {}
+        for mod in (*proj.tests.base_mods, *proj.scenario_mods):
+            pid = mod.package_id.lower()
+            require(pid not in known, f"Duplicate {pid}")
+            self.items[pid] = (
+                mod.package_id,
+                self.harmony
+                if pid == "brrainz.harmony"
+                else self.place.workshop / mod.workshop_id,
+            )
+            known.add(pid)
+        self.extras = {}
+        for folder in a.with_mod:
+            pid = package_id(folder)
+            require(
+                pid.lower() not in known and pid.lower() not in proj.tests.runner_mods,
+                f"Duplicate --with-mod or runner mod {pid}",
+            )
+            self.extras[pid] = folder.resolve()
+            known.add(pid.lower())
+        return known
+
+    def read_scenarios(self, known):
+        p, proj = self.profile, self.proj
+        overrides = table(p.get("scenario", {}), "scenario")
+        require(
+            not (overrides.keys() - set(proj.tests.scenarios)),
+            "runner.toml overrides an unknown scenario",
+        )
+        require(
+            len(set(proj.tests.scenarios)) == len(proj.tests.scenarios),
+            "Duplicate scenario",
+        )
+        self.scenarios = {}
+        for name in proj.tests.scenarios:
+            fields = table(p.get("defaults", {}), "defaults") | table(
+                overrides.get(name, {}), name
+            )
+            try:
+                sc = Scenario(**deepcopy(fields))
+            except TypeError as e:
+                raise Failure(f"Scenario {name}: {e}") from None
+            for key in ("mods", "args", "needs"):
+                values = getattr(sc, key)
+                require(
+                    isinstance(values, list)
+                    and all(isinstance(v, str) and v for v in values),
+                    f"Invalid {name}.{key}",
+                )
+            for key in ("quick", "draw", "need_pass"):
+                require(isinstance(getattr(sc, key), bool), f"Invalid {name}.{key}")
+            for key in ("language", "harness", "parent", "settings"):
+                require(isinstance(getattr(sc, key), str), f"Invalid {name}.{key}")
+            require(
+                release.NAME.fullmatch(sc.harness or name),
+                f"Invalid harness for {name}",
+            )
+            require(
+                not sc.parent or sc.parent in self.scenarios,
+                f"{name} needs an earlier parent scenario",
+            )
+            require(set(sc.needs) <= set(DLCS), f"Unknown DLC in {name}")
+            if sc.settings:
+                require(
+                    self.settings and input_file(self.inputs, sc.settings).is_file(),
+                    f"Invalid settings in {name}",
+                )
+            ids = [m.lower() for m in self.expand(sc.mods)]
+            require(
+                len(ids) == len(set(ids)) and set(ids) <= known,
+                f"Unknown or duplicate mods in {name}: {ids}",
+            )
+            require(sc.mods.count("$extras") == 1, f"{name} must include $extras once")
+            require(
+                not sc.need_pass or sc.parent, f"{name} needs a parent for need_pass"
+            )
+            with_mod = proj.config.package_id.lower() in ids
+            require(
+                with_mod == (name not in proj.tests.without_mod),
+                f"{name} disagrees with tests.without_mod",
+            )
+            require(
+                not with_mod
+                or all(m.package_id.lower() in ids for m in proj.tests.base_mods),
+                f"{name} omits a base mod",
+            )
+            self.scenarios[name] = sc
+
+    def select_launches(self):
+        p, a, proj = self.profile, self.args, self.proj
+        self.configs = dict(proj.tests.configs)
+        if p.get("installed_dlcs") or a.without_dlc:
+            for dlc in DLCS:
+                self.configs.setdefault(dlc, (dlc,))
+            self.configs["default"] = tuple(
+                d
+                for d in DLCS
+                if d not in a.without_dlc and (self.place.app / "Data" / d).is_dir()
+            )
+        self.selected = a.config or (
+            ["default"] if "default" in self.configs else list(self.configs)
+        )
+        self.call("prepare", self)
+        for val in (self.timeout, self.start_timeout):
+            require(
+                re.fullmatch(r"[1-9][0-9]*", str(val)),
+                "Timeouts must be positive whole seconds",
+            )
+        require(
+            len(set(self.selected)) == len(self.selected), "Duplicate configuration"
+        )
+        self.names = []
+
+        def include(name):
+            if name in self.names:
+                return
+            require(name in self.scenarios, f"Unknown scenario {name}")
+            if parent := self.scenarios[name].parent:
+                include(parent)
+            self.names.append(name)
+
+        for name in a.scenarios or self.scenarios:
+            include(name)
+        for config in self.selected:
+            require(
+                config in self.configs and set(self.configs[config]) <= set(DLCS),
+                f"Unknown configuration or DLC in {config}",
+            )
+        self.launches = [self.launch(c, n) for c in self.selected for n in self.names]
+
+    def destinations(self):
+        proj, a = self.proj, self.args
+        self.used = {pid.lower() for launch in self.launches for pid in launch.mods}
+        self.required = [entry for pid, entry in self.items.items() if pid in self.used]
+        self.copies = {
+            self.folder: a.package or input_file(proj.root, proj.config.folder)
+        }
+        self.remote = {}
+        for kind, entries in (("Item", self.required), ("Extra", self.extras.items())):
+            for n, (pid, path) in enumerate(entries, 1):
+                suffix = "Harmony" if pid.lower() == "brrainz.harmony" else f"{kind}{n}"
+                self.remote[f"{self.prefix}Test_{suffix}"] = (pid, path)
+        destinations = [self.folder, *self.local, *self.remote]
+        require(
+            len({s.lower() for s in destinations}) == len(destinations),
+            "Two mods use the same test folder",
+        )
+
+    def call(self, name, *args):
+        if name in self.hooks:
+            return self.hooks[name](*args)
+
+    def expand(self, tokens):
+        values = {
+            "$mod": [self.proj.config.package_id],
+            "$extras": list(self.extras),
+            "$workshop": [m.package_id for m in self.proj.scenario_mods],
+        }
+        return [pid for token in tokens for pid in values.get(token, [token])]
+
+    def launch(self, config, name):
+        sc = self.scenarios[name]
+        ids = self.expand(sc.mods)
+        layout = self.profile.get("layout", "flat")
+        out = self.results / config if layout == "per-config" else self.results
+        label = (
+            name
+            if layout == "per-config" or config == "default"
+            else f"{config}-{name}"
+        )
+        log = out / (f"{label}.log" if layout == "flat" else f"player-{label}.log")
+        args = (["-quicktest"] if sc.quick else []) + release.expand(
+            sc.args, {"mods": ",".join(ids), "out": out}
+        )
+        return Launch(
+            config,
+            self.configs[config],
+            name,
+            sc,
+            ids,
+            out,
+            log,
+            out / f"stdout-{label}.txt",
+            args,
+        )

@@ -1,0 +1,283 @@
+# Releasing a RimWorld mod
+
+Run the [shared command](../../README.md) from the mod root. It uses the
+settings at `Tests/Release/release.toml` in the selected checkout. Keep
+release output in a new or empty directory outside the repository.
+
+```bash
+python3 -I ../rimworld-common/Tests/run.py release check
+python3 -I ../rimworld-common/Tests/run.py release qualify --out ~/Releases/MyMod-1.0.0
+python3 -I ../rimworld-common/Tests/run.py release verify --report ~/Releases/MyMod-1.0.0/release-report.json
+```
+
+Exit status 0 means success, 1 means a failed check or ineligible candidate,
+and 2 means the command could not run. These commands leave tagging,
+pushing and uploading to the maintainer.
+
+## check
+
+The default source is a clone of HEAD. Select another revision with
+`--commit REV`. Use `--worktree` to take a snapshot of files Git tracks or
+would add, excluding nested repositories. Existing tags apply to snapshots
+too. A snapshot cannot be the commit named by an existing version tag.
+
+The first line of `Tests/Release/common.sha256` is `# commit <full SHA>`.
+The remaining lines are SHA-256 checksums relative to the shared `Tests`
+directory. The release check verifies both the revision and the files.
+A missing pin produces a warning and
+blocks eligibility. A mismatch fails the check. See the [adoption
+instructions](../../README.md#adopt-the-framework-in-one-mod).
+
+The following checks run before a build.
+
+- [XML validation](XML.md) covers test mods, shipped content and project files.
+- Metadata must match the configured package ID, optional manifest identifier,
+  and reviewed declarations. The tool evaluates version overrides and flags
+  conditional declarations it cannot verify. Versions use three numbers and
+  must agree with the evaluated Release project. Each supported game version
+  needs a DLL in a folder that always loads for that version.
+- The changelog needs a nonempty `## X.Y.Z` section for the current version
+  first, followed by earlier versions in descending order. An existing tag
+  must be annotated and point to the selected commit.
+- The mod folder must match `mod.files` exactly, with regular non-executable
+  files. Checkout bytes must agree with Git. The check rejects ambiguous
+  names and checks copies, including licenses, against their originals.
+  An update requires the correct `About/PublishedFileId.txt`. This file
+  stays out of the download.
+- The tool looks for English text for translation keys named in code and
+  runs each configured lint command.
+
+## qualify
+
+Qualification repeats the checks, then removes the current DLL in its
+checkout, rebuilds it and compares it byte for byte with the committed DLL.
+A difference can indicate a different SDK, game or dependency version.
+See `build.txt` for the compiler output.
+
+The tool builds `<package>-<version>.zip` with sorted, uncompressed entries
+and fixed dates. It writes a checksum and `inventory.txt`, checks the archive
+for unexpected files and unsafe paths, then extracts it to `extracted/<package>`.
+
+Each configured group runs against that extraction. Results go under
+`tests/<group>`, with the command output in `run.txt`. Use `--workshop DIR`
+or `WORKSHOP_DIR` to select the directory of Workshop items. `RIMWORLD_DIR`
+and `HARMONY_DIR` override the default game and Harmony locations.
+
+The report `release-report.json` records the source, `common_commit`, tools, versions,
+hashes, inventory, test evidence, eligibility and reasons for rejection.
+It contains local paths and should stay private. A working-tree snapshot,
+`--no-game`, omitted groups or a missing pin prevents eligibility. Repeat
+`--only GROUP` to investigate individual groups. A runner exit of 2 stops
+the remaining groups. Changes to the tools or checked dependencies during
+qualification can invalidate the candidate.
+
+## verify
+
+After qualification, create the annotated tag locally. Verification checks
+eligibility, the tag's target, the shared commit and hashes against the tagged
+commit's pin, the inventory against that commit, the ZIP and checksum,
+and the extracted files. It does not build or launch the game.
+
+Add `--staging DIR` to check the actual upload folder. It must match the
+inventory plus the committed Workshop ID for an update. A first upload
+must have no Workshop ID.
+
+## The settings
+
+Only `[mod]` is required for a data-only mod. Add the sections needed for
+the project. The shared game runner requires `[build]`, `[tests]` and a
+[runner profile](../InGame/README.md#profile). This example illustrates two
+supported game versions and two test groups.
+
+```toml
+[mod]
+folder = "My Mod"
+package = "MyMod"
+package_id = "someone.MyMod"
+manifest_identifier = "MyMod"
+workshop_id = "1234567890"
+files = [
+    "1.6/Assemblies/MyMod.dll",
+    "1.7/Assemblies/MyMod.dll",
+    "About/About.xml",
+    "About/Manifest.xml",
+    "About/Preview.png",
+    "LICENSE.txt",
+]
+
+[mod.copies]
+"LICENSE.txt" = "LICENSE"
+
+[mod.declarations]
+supportedVersions = ["1.6", "1.7"]
+modDependencies = ["brrainz.harmony"]
+loadAfter = ["brrainz.harmony"]
+
+[mod.declarations."1.6"]
+loadAfter = ["brrainz.harmony", "some.mod"]
+
+[release]
+changelog = "CHANGELOG.md"
+tag = "v{version}"
+manual_checks = ["The preview image reads well in the mod list."]
+lint = [["rumdl", "check", "."]]
+
+[build]
+project = "Source/MyMod/MyMod.csproj"
+dll = "1.7/Assemblies/MyMod.dll"
+command = ["dotnet", "build", "Source/MyMod", "-c", "Release",
+           "-p:GameDir={rimworld}"]
+
+[translations]
+key_prefix = "MyMod."
+code = ["Source"]
+
+[tests]
+runner = ["{python}", "-I", "{common}/run.py", "game"]
+scenarios = ["main", "load", "remove"]
+without_mod = ["remove"]
+runner_mods = ["someone.mymodtests"]
+base_mods = [
+    { workshop_id="2009463077", package_id="brrainz.harmony", name="Harmony" },
+]
+tested_mods = "Tests/InGame/tested-mods.tsv"
+
+[tests.configs]
+core = []
+all = ["Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey"]
+
+[tests.skips]
+"the Biotech checks" = { expansion = "Biotech" }
+"the Character Editor checks" = { mods = ["void.charactereditor"] }
+
+[[tests.groups]]
+name = "baseline"
+configs = ["core", "all"]
+
+[[tests.groups]]
+name = "character-editor"
+configs = ["core"]
+mods = [
+    { workshop_id="1874644848", package_id="void.charactereditor", name="CE" },
+]
+```
+
+- Use relative paths within the checkout. `files` and `dll` are relative
+  to `mod.folder`. Use letters, digits, dots, underscores and hyphens for
+  package folder, configuration, scenario and group names. Start with a
+  letter or digit.
+- Omit `workshop_id` before the first upload. Afterward, record the ID the
+  game wrote. `tag` must include `{version}` and expand to a valid tag.
+- `declarations` records the effective supported versions, dependencies,
+  incompatibilities and load order. Use version subtables for differences.
+  Express dependency alternatives as `"first.id or second.id"`.
+- `lint` runs from the mod root. A nonzero exit or a diagnostic containing
+  a file location fails the check. `manual_checks` appears in the report.
+- Command arguments can use `{python}`. The runner can also use `{common}`
+  for this checkout's absolute `Tests` path. The build accepts `{rimworld}`,
+  `{managed}` and `{harmony}`. Only the DLL named by `build.dll` is rebuilt.
+- Each release group runs all scenarios once per listed configuration.
+  The runner loads the group's Workshop items in the given order. A
+  `base_mods` entry is required whenever the mod itself is active.
+  `without_mod` names the scenarios where the tested mod must be absent.
+  `runner_mods` allows additional package IDs for fixtures and scenario
+  items. The [runner profile](../InGame/README.md) selects the actual set.
+- A named skip is expected only when its expansion is absent or none of
+  its listed mods loaded. Unexpected skips fail qualification.
+- `tested_mods` defaults to `Tests/InGame/tested-mods.tsv`.
+
+## The test runner
+
+The selected commit chooses its runner. The shared command and custom
+runners follow the same interface. The working directory is the mod clone
+and the environment supplies the game, Harmony and Workshop paths.
+
+```text
+<runner> --package DIR --inventory FILE --work DIR
+         [--config NAME ...] [--with-mod DIR ...]
+```
+
+Check the extracted package against the inventory, whose lines hold
+`<sha256> <size> <path>`. Check the staged copy before each launch and
+after the last one. Confirm the DLL path in every launch. Keep saves and
+results in the work directory and restore the installation and player logs.
+
+Write UTF-8 `results/outcomes.tsv` with this tab-separated header.
+
+```text
+config	scenario	outcome	checks	early_errors	mods	skipped	problems
+```
+
+A passing launch has outcome `PASSED`, at least one check, no early
+engine errors, the actual comma-separated package IDs in load order,
+any skipped check names separated by semicolons and an empty problems
+field. Keep each launch on one line. A configuration that cannot run
+uses scenario `*` and outcome `NOT RUN`. Return 0 for success, 1 for
+failures and 2 for setup errors.
+
+## workshop.py
+
+The Workshop client manages compatibility groups and their recorded versions.
+Start with the read-only status command. The other commands below can change
+Steam subscriptions. They need the Steam client running and RimWorld closed.
+
+```bash
+common=../rimworld-common/Tests/run.py
+python3 -I "$common" workshop status
+python3 -I "$common" workshop add ITEM --group NAME --config core
+python3 -I "$common" workshop remove ITEM --group NAME --keep-subscribed
+python3 -I "$common" workshop subscribe ITEM
+python3 -I "$common" workshop unsubscribe ITEM
+```
+
+- `status` compares the game, base mods, groups and scenario items with
+  the last tested versions. It flags duplicate package IDs. Use `--mod DIR`
+  and `--base DIR` for specific copies, adding `--groups` to include the
+  configured items too.
+- `add` subscribes, waits for the download, verifies package IDs and adds
+  missing dependencies before the requested mod. It checks dependency
+  alternatives and DLC availability and rejects ambiguous or cyclic
+  dependencies. Supply each `--config` for a new group.
+- `remove` edits the specified group or all groups. It checks remaining
+  dependencies and can drop the last reference from the tested list and
+  unsubscribe the item. Use `--keep-subscribed` for an item another project
+  needs. The client only knows about this mod's settings.
+- `subscribe` and `unsubscribe` only change subscriptions. The latter
+  refuses items still used by the selected project's tests.
+
+For automatic group edits use one `[[tests.groups]]` table per group and
+one item per line between `mods = [` and `]`. The client checks the proposed
+text before replacement and refuses concurrent edits. It spaces requests
+and backs off on Steam result 84. On failure or interruption it attempts
+to restore changed subscriptions and files and reports unresolved changes.
+After a crash, check both Git status and Steam. Run one client at a time.
+
+### The list of the versions tested
+
+The TSV columns are `package_id`, `source`, `version`, `updated` (UTC),
+`steam_version` and `sha256`. The first row after the header describes
+the game. The rest are sorted by package ID and source. The game comparison
+uses the Steam build ID and `Assembly-CSharp.dll` hash. Mod comparisons
+use file hashes, excluding Finder metadata and the Workshop ID file.
+Local folders are listed but have no Steam version to record.
+
+The shared runner writes `results/mods.tsv` with an extra `status` column.
+Use `game --record-mods` to update the baseline following a passing run.
+Only loaded Steam items with unambiguous, unchanged sources are recorded.
+Other projects and untested groups keep their records. For a custom runner,
+`workshop list --out FILE`, `differ FILE`, `sum DIR`, `game` and
+`record --results DIR` expose the same operations under the `workshop` command.
+
+## Releasing by hand
+
+1. Update versions, changelog, build output and reviewed inputs. Check the
+   working tree, then commit the mod changes locally.
+2. Qualify the commit with the game closed and review the manual checks.
+3. Tag that commit with an annotated tag and verify the report.
+4. Stage the extracted package under `RimWorld.app/Mods`. For an update,
+   include the committed Workshop ID. Verify again with `--staging`.
+5. Upload through RimWorld's mod list. Publish the tag, ZIP and checksum.
+   If the manifest points at a branch, advance that branch after the
+   download is available.
+6. After a first publication, save the new Workshop ID in the mod and
+   its release settings.
