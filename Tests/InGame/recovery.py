@@ -121,11 +121,8 @@ def disposable(run, folder, phase):
     if payload.is_symlink() or not payload.is_dir() or session_id != identity(payload):
         return False
     if phase == "restored":
-        copies, _, _ = read_record(run, payload)
-        return (
-            not any((payload / "parked-mods").iterdir())
-            and {p.name for p in (payload / "copies").iterdir()} == copies.keys()
-        )
+        read_record(run, payload, restored=True)
+        return True
     # Preparation can stop before the journal is complete. At this point
     # there can be log backups and empty destinations, never mod data.
     for item in payload.iterdir():
@@ -191,7 +188,7 @@ def start(run, move, names):
     return root
 
 
-def read_record(run, root):
+def read_record(run, root, *, restored=False):
     path = root / "session.json"
     for folder in (root, root / "parked-mods", root / "copies", root / "log-backup"):
         require(
@@ -242,7 +239,15 @@ def read_record(run, root):
                 and digest(saved) == expected,
                 f"Changed log backup: {saved}",
             )
+        if restored:
+            # The final rename happens after every original is back. A later
+            # install may replace it, so inspect only the disposable session.
+            require(
+                not any((root / "parked-mods").iterdir()), f"Parked originals in {root}"
+            )
         for name, (original, checksum) in parked.items():
+            if restored:
+                continue
             saved = root / "parked-mods" / name
             source = saved if os.path.lexists(saved) else run.mods_dir / name
             require(
@@ -253,7 +258,9 @@ def read_record(run, root):
             )
         for name, expected in copies.items():
             saved = root / "copies" / name
-            source = saved if os.path.lexists(saved) else run.mods_dir / name
+            source = (
+                saved if restored or os.path.lexists(saved) else run.mods_dir / name
+            )
             require(
                 os.path.lexists(source)
                 and identity(source) == expected

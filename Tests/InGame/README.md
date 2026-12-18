@@ -205,6 +205,8 @@ abandoned `.rimworld-prepare-*` and `.rimworld-restored-*` folders.
 It checks the runner's ownership marker, directory identities, destinations
 and contents first. Unmarked folders from older runs, links, unexpected
 contents and any parked originals are left in place.
+Once a restore has finished, cleanup checks the leftover session files
+without reading the mods you may have updated since then.
 
 If an original, backup or destination has changed, the runner stops and
 preserves the conflict for inspection. Keep the recovery folder intact.

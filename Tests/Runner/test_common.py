@@ -1,9 +1,11 @@
 """The shared command and runner work with a fourth, made-up mod, without a game, Steam or .NET."""
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
+import py_compile
 import runpy
 import shutil
 import subprocess
@@ -19,6 +21,7 @@ from unittest.mock import Mock, patch
 HERE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(HERE / sub) for sub in ("Release", "InGame", "Runner")]
 import logs
+import pinned
 import plan
 import recovery
 import release
@@ -140,12 +143,13 @@ class External(unittest.TestCase):
             check=False,
         )
 
-    def prepare(self, pin):
+    def prepare(self, pin, extra_settings=""):
         settings = (
             MINIMAL.replace(
                 '["About/About.xml"]', '["About/About.xml", "About/Preview.png"]'
             )
             + DECLARATIONS
+            + extra_settings
         )
         files = {
             release.SETTINGS: settings.encode(),
@@ -214,6 +218,89 @@ class External(unittest.TestCase):
             self.assertIn(self.revision, done.stdout)
             self.assertEqual(cached.stat().st_ino, identity)
         self.assertNotEqual(self.cli("check").returncode, 0)
+
+    def test_published_pin_from_before_the_launcher(self):
+        if (
+            not release.common_revision()
+            or git(HERE.parent, "rev-parse", "--is-shallow-repository") == "true"
+        ):
+            self.skipTest("Needs rimworld-common history, available in CI")
+        pin = (HERE / "Runner/fixtures/bd3d46b.sha256").read_bytes()
+        revision = pin.splitlines()[0].split()[-1].decode()
+        self.prepare(pin)
+        self.cache.mkdir()
+        release.clone(HERE.parent, revision, self.cache / revision)
+        done = self.cli("check")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(revision, done.stdout)
+
+    def test_child_gets_one_resolved_commit_and_keeps_other_options(self):
+        base = ["qualify", "--out", "dir with spaces", "--only=one", "--only", "two"]
+        for source in ([], ["--commit", "main"], ["--commit=main"], ["--com", "main"]):
+            with self.subTest(source=source):
+                args = Mock(command="qualify", worktree=False, commit=self.revision)
+                self.assertEqual(
+                    pinned.child_argv(args, base + source),
+                    base + ["--commit", self.revision],
+                )
+
+    def test_nested_isolated_runner_leaves_cached_checkout_untouched(self):
+        # Exercise the real qualify -> python -I run.py game invocation.
+        write(
+            self.common / "Tests/InGame/runner.py",
+            r"""
+from pathlib import Path
+import release
+
+def main(args):
+    results = Path(args[args.index("--work") + 1]) / "results"
+    results.mkdir()
+    row = "core\tmain\tPASSED\t1\t0\tludeon.rimworld,someone.example\t\t\n"
+    (results / "outcomes.tsv").write_text(release.OUTCOMES_HEADER + "\n" + row)
+    return 0
+""",
+        )
+        git(self.common, "commit", "-am", "Use a stand-in game")
+        revision = git(self.common, "rev-parse", "HEAD")
+        pin = subprocess.check_output([sys.executable, "-I", self.tool, "fingerprint"])
+        self.prepare(
+            pin,
+            """
+[tests]
+runner = ["{python}", "-I", "{common}/run.py", "game"]
+scenarios = ["main"]
+[tests.configs]
+core = []
+[[tests.groups]]
+name = "demo"
+configs = ["core"]
+""",
+        )
+        git(self.common, "commit", "--allow-empty", "-m", "Next revision")
+        done = self.cli("qualify", "--out", str(self.out))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("=== Tests: demo", done.stdout)
+        cached = self.cache / revision
+        self.assertTrue(cached.is_dir())
+        self.assertFalse(list(cached.rglob("__pycache__")))
+
+    def test_bytecode_from_an_older_cached_run_is_never_imported(self):
+        self.prepare(self.pin)
+        git(self.common, "commit", "--allow-empty", "-m", "Next revision")
+        self.assertEqual(self.cli("check").returncode, 0)
+        module = self.cache / self.revision / "Tests/Release/release.py"
+        bytecode = importlib.util.cache_from_source(str(module))
+        old = self.root.parent / "old.py"
+        write(old, 'raise SystemExit("loaded stale bytecode")')
+        py_compile.compile(
+            str(old),
+            cfile=bytecode,
+            doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        )
+        done = self.cli("check")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(Path(bytecode).is_file())
 
     def test_dirty_development_checkout_is_preserved_and_cannot_be_pinned(self):
         self.prepare(self.pin)
@@ -1232,6 +1319,33 @@ with session.locked(run), session.staged(run):
         self.assertTrue(link.is_symlink())
         self.assertTrue((copied / recovery.OWNER).is_file())
         self.assertEqual((unmanaged / "keep").read_text(), "personal")
+
+    def test_finished_restore_allows_later_replacement_of_installed_mod(self):
+        installed = self.mods / "Installed"
+        make_mod(installed, "me.demo")
+        self.interrupt_child("restored")
+        (folder,) = self.install.glob(".rimworld-restored-*")
+        installed.rename(self.root / "old-version")
+        make_mod(installed, "me.demo")
+        write(installed / "new-file", "updated")
+        parked = folder / "session/parked-mods/Installed"
+        parked.mkdir()
+        recovery.cleanup(self.runplan)
+        self.assertTrue(parked.is_dir())
+        parked.rmdir()
+        recovery.cleanup(self.runplan)
+        self.assertFalse(folder.exists())
+        self.assertEqual((installed / "new-file").read_text(), "updated")
+
+    def test_active_restore_still_checks_originals_already_returned(self):
+        installed = self.mods / "Installed"
+        make_mod(installed, "me.demo")
+        root = recovery.start(self.runplan, [installed], ["Demo"])
+        write(installed / "new-file", "updated")
+        with self.assertRaisesRegex(release.Failure, "changed original"):
+            recovery.restore(self.runplan)
+        self.assertTrue(root.is_dir())
+        self.assertEqual((installed / "new-file").read_text(), "updated")
 
     def test_recover_after_abrupt_exit(self):
         original = self.mods / "Installed"

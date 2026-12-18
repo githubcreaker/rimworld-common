@@ -39,8 +39,11 @@ common repository if available, then tries that repository's `origin` if
 the commit is missing. Subsequent runs can reuse the checkout offline.
 
 The launcher verifies the exact revision, clean `Tests/` tree and complete
-pin before running cached tools. If the revision is unavailable or the
-checks fail, the command stops. It leaves a damaged cache entry in place
+pin. When it uses the cache, it runs the tools and nested game commands
+from a fresh, verified local clone. This keeps Python bytecode from earlier
+runs out of the process and new bytecode out of the cache.
+If the revision is unavailable or the checks fail, the command stops.
+It leaves a damaged cache entry in place
 for inspection. Move that entry aside to let the next run recreate it.
 The `fingerprint` command always checks the current development checkout.
 

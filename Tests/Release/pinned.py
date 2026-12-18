@@ -1,5 +1,6 @@
 """Select the release tools from the mod source being checked, without switching branches."""
 
+import argparse
 import json
 import os
 import re
@@ -60,7 +61,7 @@ def cache_root():
     return base / "rimworld-common"
 
 
-def verify_checkout(root, pin):
+def verify_checkout(root, pin, *, cached=False):
     """Check the detached checkout before importing or executing anything in it."""
     if (
         root.is_symlink()
@@ -69,9 +70,13 @@ def verify_checkout(root, pin):
         or (root / ".git").is_symlink()
     ):
         raise Failure(f"Invalid cached checkout at {root}")
-    # Also reject untracked importable files, even when a local ignore rule hides them.
+    # Older qualifications wrote bytecode into the cache. A clean execution
+    # checkout never inherits it. Reject every untracked file there.
     unexpected = git(root, "ls-files", "--others", "-z", "--", "Tests").split(b"\0")
-    if any(name and b"/__pycache__/" not in name for name in unexpected):
+    if any(
+        name and not (cached and b"/__pycache__/" in name and name.endswith(b".pyc"))
+        for name in unexpected
+    ):
         raise Failure(f"Unexpected files under {root}/Tests")
     if release.fingerprint(root / "Tests").encode() != pin:
         raise Failure(f"{LOCK} differs from the shared tools at {root}")
@@ -139,8 +144,19 @@ def checkout(revision, pin):
                 # Another launcher may have published this revision first.
                 if not os.path.lexists(target):
                     raise
-    verify_checkout(target, pin)
+    verify_checkout(target, pin, cached=True)
     return target
+
+
+def child_argv(args, argv):
+    if args.command == "verify" or args.worktree:
+        return argv
+    # Replace branch names with the resolved mod commit, including --commit=REV
+    # and any abbreviations accepted by the release parser.
+    selector = argparse.ArgumentParser(add_help=False)
+    selector.add_argument("--commit")
+    _, rest = selector.parse_known_args(argv)
+    return [*rest, "--commit", args.commit]
 
 
 def launch(args, argv):
@@ -166,12 +182,14 @@ def launch(args, argv):
             return None
     try:
         target = checkout(revision, pin)
+        # -B still reads bytecode and a nested -I runner ignores PYTHON*
+        # variables. Run only committed files, even for older pinned runners.
+        with tempfile.TemporaryDirectory(prefix="rimworld-common-") as temp:
+            tools = release.clone(target, revision, Path(temp) / "common").dir
+            verify_checkout(tools, pin)
+            say(f"Using pinned rimworld-common {revision} from {target}")
+            command = [sys.executable, "-I", "-B", tools / "Tests/run.py", "release"]
+            return subprocess.call([*command, *child_argv(args, argv)])
     except (OSError, Failure) as exc:
         say(f"PROBLEM Cannot use {LOCK} revision {revision}: {exc}")
         return 1
-    say(f"Using pinned rimworld-common {revision} from {target}")
-    command = [sys.executable, "-I", "-B", target / "Tests/run.py", "release", *argv]
-    if args.command != "verify" and not args.worktree:
-        # Keep a moving branch name from selecting a different mod between processes.
-        command.extend(["--commit", args.commit])
-    return subprocess.call(command)
