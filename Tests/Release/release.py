@@ -2316,10 +2316,18 @@ def command_verify(args):
         report.get("tag"),
         report.get("version"),
     )
-    if not (commit and tag and version):
+    if not all(isinstance(value, str) and value for value in (commit, tag, version)):
         raise Failure(
             f"{path} names no commit, tag or version: it isn't a report of a qualified candidate"
         )
+    package = report.get("package", {})
+    if not isinstance(package, dict):
+        raise Failure(f"{path} has invalid package evidence: expected an object")
+    manual_checks = report.get("manual_checks", [])
+    if not isinstance(manual_checks, list) or not all(
+        isinstance(item, str) for item in manual_checks
+    ):
+        raise Failure(f"{path} has invalid manual checks: expected a list of strings")
     problems += tag_problems(root, tag, commit, False, True)
     relative = config_path(root)
     try:
@@ -2342,7 +2350,6 @@ def command_verify(args):
         )
 
     # The names come from the settings, not the report, so that a report changed by hand can't lead elsewhere.
-    package = report.get("package", {})
     top, name = config.package, f"{config.package}-{version}.zip"
     if (package.get("top"), package.get("zip"), package.get("inventory")) != (
         top,
@@ -2434,7 +2441,7 @@ def command_verify(args):
         say(
             f"  Once {top} is in place to upload, run verify again with --staging and that folder."
         )
-    for item in report.get("manual_checks", []):
+    for item in manual_checks:
         say("  " + item)
     return 0
 

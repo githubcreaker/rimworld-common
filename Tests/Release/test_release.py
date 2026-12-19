@@ -19,6 +19,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release
@@ -1064,6 +1065,58 @@ class CheckSource(unittest.TestCase):
     def test_a_good_mod(self):
         self.assertEqual(self.check(self.files), ("1.0.0", []))
 
+    def test_qualification_stops_on_build_failure_even_if_the_dll_matches(self):
+        repo, out = self.dir / "repo", self.dir / "candidate"
+        repo.mkdir()
+        dll = "1.7/Assemblies/Example.dll"
+        settings = (
+            MINIMAL.replace(
+                '["About/About.xml"]',
+                f'["About/About.xml", "About/Preview.png", "{dll}"]',
+            )
+            + DECLARATIONS
+            + """
+[build]
+project = "Example.csproj"
+dll = "1.7/Assemblies/Example.dll"
+command = ["{python}", "build.py"]
+"""
+        )
+        repository(
+            repo,
+            {
+                **self.files,
+                release.SETTINGS: settings.encode(),
+                "Example/About/Preview.png": b"png",
+                "Example/" + dll: b"MZ dll",
+                "Example.csproj": b"<Project><PropertyGroup><Version>1.0.0</Version></PropertyGroup></Project>",
+                "build.py": (
+                    "from pathlib import Path\n"
+                    f"Path('Example/{dll}').write_bytes(b'MZ dll')\n"
+                    "print('build failed after writing DLL')\n"
+                    "raise SystemExit(17)\n"
+                ).encode(),
+            },
+        )
+        with (
+            patch.object(release, "repository_root", return_value=repo),
+            patch.object(
+                release, "evaluated_version", return_value=evaluated_properties("1.0.0")
+            ),
+            patch.object(release, "game_environment", return_value={}),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            status = release.main(["qualify", "--out", str(out)])
+        self.assertEqual(status, 1, output.getvalue())
+        self.assertIn("the build failed, so nothing was packaged", output.getvalue())
+        self.assertIn("build failed after writing DLL", (out / "build.txt").read_text())
+        report = json.loads((out / release.REPORT).read_text())
+        self.assertFalse(report["eligible"])
+        self.assertEqual(len(report["problems"]), 1)
+        self.assertIn("the build failed, with 17", report["problems"][0])
+        self.assertNotIn("package", report)
+        self.assertFalse(list(out.glob("*.zip")))
+
     def test_invalid_utf8_reports_both_files(self):
         self.settings = config(
             MINIMAL
@@ -1853,6 +1906,68 @@ class Publishing(unittest.TestCase):
                 path.write_text(json.dumps(dict(report, **change)))
                 done = self.run_tool("verify", "--report", str(path))
                 self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+
+    def test_verify_rejects_malformed_tool_and_package_evidence(self):
+        self.tag("-a", "-m", "Example 1.0.0")
+        report = json.loads(self.report.read_text())
+        path = self.out / "invalid-evidence.json"
+        for change, status, reason in (
+            ({"commit": None}, 2, "names no commit, tag or version"),
+            ({"version": 123}, 2, "commit, tag or version"),
+            ({"tests": {}}, 1, "unexpected test groups"),
+            ({"tool_sha256": {"release.py": "bad"}}, 1, "doesn't record the tool"),
+            (
+                {"tool_sha256": {**report["tool_sha256"], "extra": "0" * 64}},
+                1,
+                "doesn't record exactly the tools",
+            ),
+            ({"package": None}, 2, "invalid package"),
+            ({"manual_checks": None}, 2, "invalid manual checks"),
+            ({"manual_checks": [True]}, 2, "invalid manual checks"),
+        ):
+            with self.subTest(change=change):
+                path.write_text(json.dumps(dict(report, **change)))
+                done = self.run_tool("verify", "--report", str(path))
+                self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                self.assertIn(reason, done.stdout)
+                self.assertNotIn("Traceback", done.stderr)
+                self.assertNotIn("PASSED:", done.stdout)
+
+    def test_verify_checks_the_inventory_against_the_tagged_source(self):
+        # Everything in the download agrees, but the preview was replaced after qualification.
+        self.tag("-a", "-m", "Example 1.0.0")
+        report = json.loads(self.report.read_text())
+        package = report["package"]
+        files = release.package_files(
+            release.mod_files(self.repo, self.commit, "Example")
+        )
+        files["About/Preview.png"] = b"changed preview"
+        inventory = release.inventory_text(files).encode()
+        data = release.make_zip(files, "Example")
+        package.update(
+            zip_sha256=release.sha256(data),
+            inventory_sha256=release.sha256(inventory),
+            files=[
+                {"path": name, "size": len(content), "sha256": release.sha256(content)}
+                for name, content in sorted(files.items())
+            ],
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            path = out / release.REPORT
+            path.write_text(json.dumps(report))
+            (out / release.INVENTORY).write_bytes(inventory)
+            (out / package["zip"]).write_bytes(data)
+            (out / (package["zip"] + ".sha256")).write_text(
+                f"{package['zip_sha256']}  {package['zip']}\n"
+            )
+            release.extract(data, out / "extracted")
+            done = self.run_tool("verify", "--report", str(path))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(
+            "the mod's files at v1.0.0 aren't those in the download", done.stdout
+        )
+        self.assertIn("FAILED: 1 problem(s)", done.stdout)
 
     def test_verify_checks_the_checksum_file(self):
         self.tag("-a", "-m", "Example 1.0.0")

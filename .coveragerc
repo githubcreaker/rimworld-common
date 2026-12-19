@@ -1,0 +1,27 @@
+[run]
+branch = True
+source = Tests, Examples
+# The CLI tests also run copies of these modules outside the checkout.
+source_pkgs = run, release, xmlcheck, pinned
+patch = subprocess, _exit
+# run.py is executed as a script, not imported by the parent process.
+disable_warnings = module-not-imported
+omit =
+    */test_*.py
+    */__init__.py
+    */fake_game.py
+    # The launcher's detached clones can contain older pinned revisions.
+    */rimworld-common-*/common/Tests/*
+
+[paths]
+common =
+    Tests
+    */common/Tests
+vendored =
+    Tests/Release
+    */Tools/Release
+
+[report]
+# Include unimported scripts in folders without __init__.py.
+include_namespace_packages = True
+precision = 1

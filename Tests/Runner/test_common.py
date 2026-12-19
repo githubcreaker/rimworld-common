@@ -485,6 +485,79 @@ configs = ["core"]
         self.assertEqual(self.cli("check", "--commit", old).returncode, 0)
         self.assertEqual(self.cli("check", "--worktree").returncode, 1)
 
+    def test_verify_rejects_invalid_commit_before_selecting_tools(self):
+        self.prepare(self.pin)
+        report = self.root.parent / "report.json"
+        report.write_text("{")
+        done = self.cli("verify", "--report", str(report))
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("isn't a report qualify wrote", done.stdout)
+        for commit in (None, 123, "HEAD", self.revision[:12], "g" * 40):
+            with self.subTest(commit=commit):
+                report.write_text(json.dumps({"commit": commit}))
+                done = self.cli("verify", "--report", str(report))
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                self.assertIn("does not name a full mod commit", done.stdout)
+        self.assertFalse(self.cache.exists())
+
+    def test_matching_revision_cannot_hide_an_incorrect_worktree_pin(self):
+        self.prepare(self.pin)
+        pin = self.root / release.LOCK
+        header, first, rest = self.pin.split(b"\n", 2)
+        pin.write_bytes(header + b"\n" + b"0" * 64 + first[64:] + b"\n" + rest)
+        done = self.cli("check", "--worktree")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f"differs from the shared tools at {self.revision}", done.stdout)
+        self.assertFalse(self.cache.exists())
+        # The committed pin still matches. A directory must not disable pinning.
+        self.assertEqual(self.cli("check").returncode, 0)
+        pin.unlink()
+        pin.mkdir()
+        done = self.cli("check", "--worktree")
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("must be a regular file", done.stdout)
+        self.assertTrue(pin.is_dir())
+
+    def test_linked_pin_is_rejected_in_worktree_and_commit(self):
+        self.prepare(self.pin)
+        pin = self.root / release.LOCK
+        target = pin.rename(pin.with_name("other.sha256"))
+        pin.symlink_to(target.name)
+        git(self.root, "add", release.LOCK, str(target))
+        git(self.root, "commit", "-m", "Replace the pin with a link")
+        for args, reason in (
+            (["--worktree"], "Refusing a linked"),
+            ([], "must be a regular file at"),
+        ):
+            with self.subTest(args=args):
+                done = self.cli("check", *args)
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                self.assertIn(reason, done.stdout)
+                self.assertIn(release.LOCK, done.stdout)
+        self.assertEqual(target.read_bytes(), self.pin)
+
+    def test_cache_refuses_redirects_and_untracked_modules(self):
+        self.prepare(self.pin)
+        git(self.common, "commit", "--allow-empty", "-m", "Next revision")
+        self.assertEqual(self.cli("check").returncode, 0)
+        cached = self.cache / self.revision
+        original = cached.rename(self.cache / "original")
+        cached.symlink_to(original, target_is_directory=True)
+        done = self.cli("check")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("Invalid cached checkout", done.stdout)
+        self.assertTrue(cached.is_symlink())
+        cached.unlink()
+        original.rename(cached)
+        extra = cached / "Tests/Release/untracked.py"
+        write(extra, "# local change")
+        done = self.cli("check")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("Unexpected files under", done.stdout)
+        self.assertEqual(extra.read_text(), "# local change")
+        extra.unlink()
+        self.assertEqual(self.cli("check").returncode, 0)
+
     def test_cached_code_is_verified_before_it_can_execute(self):
         self.prepare(self.pin)
         git(self.common, "commit", "--allow-empty", "-m", "Another revision")
@@ -1367,6 +1440,201 @@ class Runner(unittest.TestCase):
         self.assertFalse(original.exists())
         self.assertEqual((run.results / "core-coverage.tsv").read_text(), "report")
 
+    def test_old_wounds_loads_only_matched_battles_and_probes_the_on_save(self):
+        hooks = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
+        run = self.runplan
+        run.args = plan.arguments(["--perf", "2"], hooks)
+        with patch.dict(
+            os.environ, OW_PERF_COLONISTS="9", OW_PERF_RAIDERS="18", OW_PERF_TICKS="600"
+        ):
+            hooks["prepare"](run)
+        self.assertTrue(run.args.headless)
+        self.assertEqual(
+            list(run.scenarios)[1:5],
+            ["perf-on-1", "perf-off-1", "perf-off-2", "perf-on-2"],
+        )
+        self.assertIn("$mod", run.scenarios["perf-on-1"].mods)
+        self.assertNotIn("$mod", run.scenarios["perf-off-1"].mods)
+        self.assertEqual(
+            run.scenarios["perf-setup"].args,
+            ["-owperfcolonists=9", "-owperfraiders=18", "-owperfticks=600"],
+        )
+
+        def arguments(name):
+            self.launch.name = name
+            self.launch.args = []
+            self.launch.measure = False
+            hooks["before"](run, self.launch)
+            self.assertTrue(self.launch.measure)
+            return self.launch.args
+
+        # Only the last battle in a log counts. Ignore missing or aborted runs.
+        write(
+            run.results / "core-perf-on-1.log",
+            "[OWTEST] PERF a battle=799\n[OWTEST] PERF b battle=830\n",
+        )
+        write(run.results / "core-perf-off-1.log", "[OWTEST] PERF a battle=799\n")
+        write(run.results / "core-perf-on-2.log", "aborted\n")
+        self.assertEqual(arguments("perf-load-on-1"), [])
+        write(run.results / "core-perf-off-2.log", "[OWTEST] PERF a battle=830\n")
+        self.assertEqual(arguments("perf-on-1"), [])
+        for name, save in (("on-2", "on-1"), ("off-1", "off-2"), ("probe", "on-1")):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    arguments("perf-load-" + name),
+                    ["-owperfsave=OWPerf_After_perf-" + save],
+                )
+
+    def test_old_wounds_reports_benchmark_failure(self):
+        hooks = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
+        run = self.runplan
+        run.args = plan.arguments(["--perf", "1"], hooks)
+        run.names = ["perf-setup", "perf-on-1", "perf-off-1"]
+        with patch.object(subprocess, "call", return_value=1) as report:
+            with self.assertRaisesRegex(release.Failure, "Benchmark reporting failed"):
+                hooks["finish"](run)
+            report.assert_called_once_with(
+                ["bash", run.inputs / "report.sh", run.results, "core", *run.names]
+            )
+            run.args = plan.arguments([], hooks)
+            hooks["finish"](run)
+            self.assertEqual(report.call_count, 1)
+
+    def test_old_wounds_preview_and_screenshot_paths(self):
+        hooks = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
+        run = self.runplan
+        run.scenarios["main"] = self.launch.scenario
+        run.args = plan.arguments(
+            ["--preview", str(self.work), "--mouse", "120,50", "--grouped"], hooks
+        )
+        hooks["prepare"](run)
+        self.assertEqual(run.screen, (1920, 1200))
+        self.assertEqual(run.scenarios, {"preview": self.launch.scenario})
+        self.launch.name = "preview"
+        self.launch.args = []
+        hooks["before"](run, self.launch)
+        folder = self.work / "core"
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(
+            self.launch.args,
+            [f"-owtestshots={folder}", "-owpreviewmouse=120,50", "-owpreviewgrouped"],
+        )
+        for name in ("second.png", "first.png", "notes.txt"):
+            (folder / name).touch()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            hooks["after"](run, self.launch)
+        self.assertEqual(
+            out.getvalue().splitlines(),
+            [
+                f"Screenshot folder: {folder}",
+                f"Screenshot: {folder}/first.png",
+                f"Screenshot: {folder}/second.png",
+            ],
+        )
+        self.launch.name = "main"
+        run.args = plan.arguments(["--shots", str(self.work / "bad=path")], hooks)
+        with self.assertRaisesRegex(release.Failure, "screenshot path"):
+            hooks["before"](run, self.launch)
+        self.assertFalse((self.work / "bad=path").exists())
+
+    def test_old_wounds_shots_keep_normal_scenarios_and_clear_stale_coverage(self):
+        example = HERE.parent / "Examples/OldWounds"
+        hooks = runpy.run_path(str(example / "hooks.py"))
+        profile = tomllib.loads((example / "runner.toml").read_text())
+        run = self.runplan
+        run.args = plan.arguments(["--shots", str(self.work)], hooks)
+        run.scenarios["remove"] = plan.Scenario(
+            list(profile["scenario"]["remove"]["mods"])
+        )
+        hooks["prepare"](run)
+        self.assertEqual(run.scenarios["remove"].mods, ["$extras", "owtest.plain"])
+        run.extras["other.mod"] = self.root / "extra"
+        hooks["prepare"](run)
+        self.assertEqual(
+            run.scenarios["remove"].mods, ["brrainz.harmony", "$extras", "owtest.plain"]
+        )
+        self.launch.name = "main"
+        self.launch.args = []
+        hooks["before"](run, self.launch)
+        self.assertEqual(self.launch.args, [f"-owtestshots={self.work}/core"])
+        stale = run.results / "core-coverage.tsv"
+        write(stale, "previous run")
+        hooks["after"](run, self.launch)
+        self.assertFalse(stale.exists())
+
+    def test_old_wounds_rejects_invalid_benchmark_and_preview_options(self):
+        hooks = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
+        for args, reason in (
+            (["--grouped"], "with --preview"),
+            (["--mouse", "10", "--preview", "shots"], "--mouse X,Y"),
+            (["--preview", "shots", "--headless"], "needs graphics"),
+            (["--perf", "0"], "1 through 99"),
+            (["--perf", "1", "--window"], "without --window"),
+            (["--perf", "1", "--record-mods"], "no tests, package or recording"),
+        ):
+            with self.subTest(args=args):
+                self.runplan.args = plan.arguments(args, hooks)
+                with self.assertRaisesRegex(release.Failure, reason):
+                    hooks["prepare"](self.runplan)
+
+    def test_srl_reservations_only_accepts_reported_cleanup_errors_before_result(self):
+        hooks = runpy.run_path(
+            str(HERE.parent / "Examples/SameRoomLovin-Continued/hooks.py")
+        )
+        self.launch.name = "reservations"
+        first = "Exception in JobDriver fixed tick for pawn Jane driver=JobDriver_Lovin_Group_Primary (toilIndex=3)"
+        error = (
+            ERROR
+            + first
+            + "\nSystem.NullReferenceException: object\n  at Verse.AI.Toil.Cleanup ()\n"
+        )
+        result = INFO + "[SRLTEST] RESULT PASS\n"
+        count = INFO + "[SRLTEST] expected error records: 1\n"
+
+        def problems(text):
+            return hooks["errors"](self.launch, text, logs.errors(text)[1])
+
+        self.assertEqual(problems(error + count + result), [])
+        self.assertEqual(
+            problems(error + result),
+            ["Harness and log disagree on cleanup errors (1 logged)"],
+        )
+        self.assertEqual(
+            problems(count + result),
+            ["Harness and log disagree on cleanup errors (0 logged)"],
+        )
+        for text in (
+            result + error,
+            error.replace("at Verse", "at Other.Method ()\n  at Verse") + result,
+            error.replace("NullReferenceException", "ArgumentException") + result,
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(problems(text), ["Unexpected error: " + first])
+
+    def test_srl_removal_cannot_replace_a_missing_error_with_a_duplicate(self):
+        hooks = runpy.run_path(
+            str(HERE.parent / "Examples/SameRoomLovin-Continued/hooks.py")
+        )
+        self.launch.name = "removal-load"
+        first, second = hooks["FAKE_ERRORS"][self.launch.name]
+        text = (
+            (ERROR + first + "\n") * 2
+            + INFO
+            + "[SRLTEST] RESULT PASS\n"
+            + ERROR
+            + second
+        )
+        problems = hooks["errors"](self.launch, text, logs.errors(text)[1])
+        self.assertEqual(
+            problems[:2], ["Unexpected error: " + first, "Unexpected error: " + second]
+        )
+        self.assertEqual(len(problems), 3)
+        self.assertTrue(
+            problems[-1].startswith(
+                "Missing expected error: SaveableFromNode exception"
+            )
+        )
+
     def test_srl_fake_patch_depends_on_loaded_mods_even_with_reload_alias(self):
         example = HERE.parent / "Examples/SameRoomLovin-Continued"
         profile = tomllib.loads((example / "runner.toml").read_text())
@@ -1664,6 +1932,65 @@ with session.locked(run), session.staged(run):
         self.assertTrue((copied / recovery.OWNER).is_file())
         self.assertEqual((unmanaged / "keep").read_text(), "personal")
 
+    def test_cleanup_preserves_unknown_files_in_owned_scratch_folders(self):
+        for name in (
+            "notes",
+            "session/other",
+            "session/copies/Demo/notes",
+            "session/log-backup/other.log",
+        ):
+            with (
+                self.subTest(name=name),
+                recovery.scratch(self.runplan, "prepare") as payload,
+            ):
+                personal = payload.parent / name
+                write(personal, "keep")
+                recovery.cleanup(self.runplan)
+                self.assertEqual(personal.read_text(), "keep")
+                personal.unlink()
+                recovery.cleanup(self.runplan)
+                self.assertFalse(payload.parent.exists())
+
+    def test_cleanup_refuses_links_even_in_expected_locations(self):
+        for name in ("session.json", "copies/Demo", "log-backup/Player.log"):
+            with (
+                self.subTest(name=name),
+                recovery.scratch(self.runplan, "prepare") as payload,
+            ):
+                link = payload / name
+                link.parent.mkdir(exist_ok=True)
+                link.symlink_to(self.logs / "Player.log")
+                recovery.cleanup(self.runplan)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(link.read_text(), "old log")
+
+    def test_cleanup_checks_the_session_identity_before_removal(self):
+        with recovery.scratch(self.runplan, "prepare") as payload:
+            # A fresh empty directory has the right layout but the wrong identity.
+            moved = payload.rename(self.root / "moved")
+            payload.mkdir()
+            recovery.cleanup(self.runplan)
+            self.assertTrue(payload.is_dir())
+            payload.rmdir()
+            # A completed rename can leave only the valid ownership marker.
+            recovery.cleanup(self.runplan)
+            self.assertFalse(payload.parent.exists())
+            self.assertTrue(moved.is_dir())
+
+    def test_cleanup_rejects_invalid_owner_and_destination(self):
+        with recovery.scratch(self.runplan, "prepare") as payload:
+            marker = payload.parent / recovery.OWNER
+            original = json.loads(marker.read_text())
+            wrong = dict(original["destination"], logs=str(self.mods))
+            for record in ([], dict(original, destination=wrong)):
+                with self.subTest(record=record):
+                    marker.write_text(json.dumps(record))
+                    recovery.cleanup(self.runplan)
+                    self.assertTrue(payload.is_dir())
+            marker.write_text(json.dumps(original))
+            recovery.cleanup(self.runplan)
+            self.assertFalse(payload.parent.exists())
+
     def test_finished_restore_allows_later_replacement_of_installed_mod(self):
         installed = self.mods / "Installed"
         make_mod(installed, "me.demo")
@@ -1680,6 +2007,29 @@ with session.locked(run), session.staged(run):
         recovery.cleanup(self.runplan)
         self.assertFalse(folder.exists())
         self.assertEqual((installed / "new-file").read_text(), "updated")
+
+    def test_restored_cleanup_ignores_a_deleted_copy_and_its_live_replacement(self):
+        root = recovery.start(self.runplan, [], ["Demo"])
+        (root / "copies/Demo").rmdir()
+        (root / "session.json").rename(root / "restoring.json")
+        with recovery.scratch(self.runplan, "restored") as payload:
+            root.rename(payload)
+            replacement = self.mods / "Demo/notes"
+            write(replacement, "new install")
+            recovery.cleanup(self.runplan)
+            self.assertFalse(payload.parent.exists())
+            self.assertEqual(replacement.read_text(), "new install")
+
+    def test_recovery_preserves_an_unreadable_journal_for_inspection(self):
+        root = recovery.start(self.runplan, [], [])
+        journal = root / "session.json"
+        journal.write_text("{")
+        write(self.logs / "Player.log", "current log")
+        with self.assertRaisesRegex(release.Failure, "Invalid recovery record"):
+            recovery.restore(self.runplan, interrupted=True)
+        self.assertEqual(journal.read_text(), "{")
+        self.assertEqual((self.logs / "Player.log").read_text(), "current log")
+        self.assertEqual((root / "log-backup/Player.log").read_text(), "old log")
 
     def test_active_restore_still_checks_originals_already_returned(self):
         installed = self.mods / "Installed"
@@ -1758,6 +2108,29 @@ with session.locked(run), session.staged(run):
         with self.assertRaisesRegex(release.Failure, "changed original: .*Saved"):
             recovery.restore(self.runplan, interrupted=True)
         self.assertEqual((parked / "notes").read_text(), "edited")
+
+    def test_unexpected_backup_stops_restore_before_moving_files(self):
+        installed = self.mods / "Installed"
+        write(installed / "notes", "original")
+        root = recovery.start(self.runplan, [installed], ["Demo"])
+        parked = installed.rename(root / "parked-mods/Installed")
+        active = (root / "copies/Demo").rename(self.mods / "Demo")
+        write(self.logs / "Player.log", "newer log")
+        extra = root / "log-backup/Player-prev.log"
+        write(extra, "unrecorded")
+        with self.assertRaisesRegex(
+            release.Failure, "Unexpected files in .*log-backup"
+        ):
+            recovery.restore(self.runplan, interrupted=True)
+        self.assertTrue(active.is_dir())
+        self.assertFalse(installed.exists())
+        self.assertEqual((parked / "notes").read_text(), "original")
+        self.assertEqual(extra.read_text(), "unrecorded")
+        self.assertEqual((self.logs / "Player.log").read_text(), "newer log")
+        extra.unlink()
+        recovery.restore(self.runplan, interrupted=True)
+        self.assertEqual((installed / "notes").read_text(), "original")
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
 
     def test_recovery_does_not_trust_tampered_backup(self):
         folder = recovery.start(self.runplan, [], ["Demo"])

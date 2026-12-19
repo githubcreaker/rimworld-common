@@ -149,3 +149,20 @@ for timeouts, wrong mods, exit failures and crash recovery. Run
 coverage. The last command needs the installed game assemblies and Workshop
 items. It checks the runner's staging, log parsing and restoration with generated
 logs. Only a real game run exercises the C# assertions inside RimWorld.
+
+### Branch coverage
+
+Run `uv run --python 3.12 scripts/branch_coverage.py` from this checkout. The
+script runs the same unit suite with coverage.py and writes a Markdown summary,
+`coverage.json` and an interactive `index.html` under `coverage-report/`. Open
+the HTML report and select a file to see which paths the tests missed.
+
+GitHub Actions runs this separately on Ubuntu. The job summary shows branch
+and line coverage separately. The `branch-coverage` artifact contains the
+full report. There is no minimum score, and the job is informational.
+
+The report covers Python in `Tests/` and the example hooks, excluding the
+unit tests and stand-in game. It counts subprocesses and maps the CLI tests'
+temporary tool copies back to their sources. The launcher's detached clones
+are excluded because they can run older revisions. Separate mod integration
+runs and real game sessions do not contribute to these numbers.

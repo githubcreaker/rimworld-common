@@ -1869,6 +1869,59 @@ class Adding(Steamless):
         self.assertEqual((result, out), (143, "Stopped.\n"))
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
+    def test_failed_remove_reports_an_unsuccessful_resubscription(self):
+        tested = self.repository()
+        settings = self.root / "Tests/Release/release.toml"
+        original = tested.read_bytes()
+        lib = self.library(("111", "222", "333"))
+        lib.script[("subscribe", 333)] = [9]
+        replace = os.replace
+
+        def fail_second_write(source, target):
+            if target == tested:
+                self.assertNotIn("Last.Mod", settings.read_text())
+                raise OSError("cannot update the tested list")
+            replace(source, target)
+
+        with mock.patch.object(workshop.os, "replace", side_effect=fail_second_write):
+            status, output = self.command(WiredSteam(lib), "remove", "333")
+        self.assertEqual(status, 2, output)
+        self.assertIn("cannot update the tested list", output)
+        self.assertEqual(settings.read_text(), SETTINGS)
+        self.assertEqual(tested.read_bytes(), original)
+        self.assertFalse(list(self.root.rglob("*.tmp")))
+        self.assertEqual(lib.held(), ["111", "222"])
+        self.assertTrue(lib.shut_down)
+        self.assertIn(
+            "333, subscribed before: subscribing to Workshop item 333", output
+        )
+        self.assertIn("there is no such item (result 9)", output)
+        self.assertIn("workshop subscribe 333", output)
+
+    def test_remove_keeps_subscription_without_creating_a_test_record(self):
+        tested = self.repository()
+        tested.unlink()
+        steam = mock.MagicMock()
+        status, output = self.command(steam, "remove", "333", "--keep-subscribed")
+        self.assertEqual(status, 0, output)
+        steam.__enter__.assert_not_called()
+        self.assertIn("stays subscribed", output)
+        self.assertFalse(tested.exists())
+        self.assertNotIn("Last.Mod", (self.root / self.proj.settings_path).read_text())
+
+    def test_unsubscribe_rolls_back_earlier_items_on_refusal(self):
+        lib = self.library(("444", "555"))
+        lib.script[("unsubscribe", 555)] = [9]
+        status, output = self.command(WiredSteam(lib), "unsubscribe", "444", "555")
+        self.assertEqual(status, 2, output)
+        self.assertIn("unsubscribing from Workshop item 555", output)
+        self.assertEqual(lib.held(), ["444", "555"])
+        self.assertEqual(
+            [(op, item) for op, item, _, _ in lib.calls],
+            [("unsubscribe", 444), ("unsubscribe", 555), ("subscribe", 444)],
+        )
+        self.assertTrue(lib.shut_down)
+
     def test_a_failed_remove_changes_nothing(self):
         tested = self.repository()
         settings = self.root / "Tests/Release/release.toml"
@@ -2189,6 +2242,32 @@ class SteamCalls(unittest.TestCase):
 
     def times(self, lib):
         return [(operation, str(item), at) for operation, item, at, _ in lib.calls]
+
+    def test_interrupted_restore_reconciles_pending_undo_before_retry(self):
+        clock, lib, steam = self.stepped()
+        self.subscribed_to(steam, ["1", "2"])
+        clock.sleep(workshop.SPACING)
+        # Interrupt the first undo after Steam accepted it but before answering.
+        lib.script[("unsubscribe", 1)] = [(1, 3)]
+        lib.stop_at = lib.runs + 1
+        with self.quiet() as first:
+            steam.restore()
+        self.assertEqual(lib.held(), ["1", "2"])
+        self.assertIn(
+            "1, not subscribed before: Steam hadn't finished putting it back",
+            first.getvalue(),
+        )
+        self.assertIn(
+            "2, not subscribed before: stopped before it was put back", first.getvalue()
+        )
+        with self.quiet() as retry:
+            steam.restore()
+        self.assertEqual(lib.held(), [])
+        self.assertFalse(steam.pending)
+        self.assertNotIn("WARNING", retry.getvalue())
+        self.assertEqual(
+            [item for op, item, _, _ in lib.calls if op == "unsubscribe"], [1, 2]
+        )
 
     def test_requests_wait_their_turn(self):
         """The first request goes at once, the next two seconds after the one before it began, whichever way, and a
