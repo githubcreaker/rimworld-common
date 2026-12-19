@@ -411,16 +411,21 @@ configs = ["core"]
         self.assertEqual(self.cli("verify", "--report", str(report)).returncode, 0)
         data = json.loads(report.read_text())
         entry = data["tests"]["demo"]
-        for bad in (
-            {},
-            {"demo": dict(entry, exit=1)},
-            {"demo": dict(entry, problems=["failure"])},
-            {"demo": dict(entry, runs=[])},
+        for bad, reason in (
+            ({}, "doesn't cover exactly the configured test groups"),
+            ({"demo": dict(entry, exit=1)}, "demo: missing or unsuccessful group"),
+            (
+                {"demo": dict(entry, problems=["failure"])},
+                "demo: missing or unsuccessful group",
+            ),
+            ({"demo": dict(entry, runs=[])}, "demo: archived results disagree"),
         ):
             with self.subTest(groups=bad):
                 report.write_text(json.dumps(dict(data, tests=bad)))
                 done = self.cli("verify", "--report", str(report))
-                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn(reason, done.stdout, done.stdout + done.stderr)
+                self.assertNotIn("Traceback", done.stderr)
         report.write_text(json.dumps(data))
         results = self.out / "tests/demo/results"
         (results / "outcomes.tsv").write_text(release.OUTCOMES_HEADER + "\n")
@@ -1132,15 +1137,51 @@ class Runner(unittest.TestCase):
         with session.staged(run), patch.object(runner, "play", side_effect=change):
             self.assertEqual(runner.run_launches(run, io.StringIO()), 1)
 
-    def test_missing_dlc_and_parent_skips(self):
-        run = self.prepare("--config", "all")
+    def test_missing_dlc_fails_even_after_a_passing_configuration(self):
+        run = self.prepare("--config", "core", "--config", "all", "save")
+        run.args.package = self.repo / "Mod"
         run.results.mkdir(parents=True)
         table = io.StringIO()
-        with patch.object(runner, "play") as play:
+        with patch.object(runner, "play", return_value=self.inspect(self.text)) as play:
             self.assertEqual(runner.run_launches(run, table), 1)
-            play.assert_not_called()
+            play.assert_called_once_with(run, run.launches[0])
+        self.assertIn("core\tsave\tPASSED", table.getvalue())
         self.assertIn("all\t*\tNOT RUN", table.getvalue())
+        self.assertIn("not installed: Biotech", table.getvalue())
+
+    def test_skipped_launch_after_a_pass_fails_only_for_a_package(self):
+        self.runplan.results.mkdir(parents=True)
+        for packaged in (False, True):
+            for source in ("prerequisite", "harness"):
+                with self.subTest(packaged=packaged, source=source):
+                    run = self.prepare("--config", "core")
+                    if packaged:
+                        run.args.package = self.repo / "Mod"
+                    results = [self.inspect(self.text)]
+                    if source == "prerequisite":
+                        run.launches[1].scenario.needs = ["Biotech"]
+                    else:
+                        results.append(
+                            logs.Result(
+                                True,
+                                0,
+                                0,
+                                logs.active(run.launches[1]),
+                                [],
+                                [],
+                                skip="unavailable",
+                            )
+                        )
+                    table = io.StringIO()
+                    with patch.object(runner, "play", side_effect=results) as play:
+                        self.assertEqual(runner.run_launches(run, table), int(packaged))
+                    self.assertEqual(play.call_count, len(results))
+                    self.assertIn("core\tsave\tPASSED", table.getvalue())
+                    self.assertIn("core\tload\tSKIPPED", table.getvalue())
+
+    def test_skipped_parent_also_skips_its_child(self):
         run = self.runplan
+        run.results.mkdir(parents=True)
         run.args.package = self.repo / "Mod"
         run.launches[0].scenario.needs = ["Biotech"]
         table = io.StringIO()
@@ -1674,6 +1715,49 @@ with session.locked(run), session.staged(run):
             self.assertEqual((self.logs / "Player.log").read_text(), "old log")
             self.assertEqual((self.logs / "Player-prev.log").read_text(), "older log")
         self.assertFalse(recovery.location(self.runplan).exists())
+
+    def test_recovery_retry_preserves_edits_to_originals_already_in_mods(self):
+        returned, blocked, unmoved = (
+            self.mods / name for name in ("First", "Second", "Third")
+        )
+        for mod in (returned, blocked, unmoved):
+            write(mod / "notes", "original")
+        root = recovery.start(self.runplan, [returned, blocked, unmoved], [])
+        for mod in (returned, blocked):
+            mod.rename(root / "parked-mods" / mod.name)
+        write(blocked / "notes", "conflict")
+        with self.assertRaisesRegex(release.Failure, "Cannot put .* back over"):
+            recovery.restore(self.runplan, interrupted=True)
+        self.assertEqual((returned / "notes").read_text(), "original")
+        self.assertEqual((blocked / "notes").read_text(), "conflict")
+
+        blocked.rename(self.root / "conflict")
+        for mod in (returned, unmoved):
+            write(mod / "notes", "edited")
+        recovery.restore(self.runplan, interrupted=True)
+        self.assertEqual((blocked / "notes").read_text(), "original")
+        for mod in (returned, unmoved):
+            self.assertEqual((mod / "notes").read_text(), "edited")
+        self.assertFalse(root.exists())
+
+    def test_recovery_retry_still_checks_identity_and_parked_contents(self):
+        live, saved = self.mods / "Live", self.mods / "Saved"
+        for mod in (live, saved):
+            write(mod / "notes", "original")
+        root = recovery.start(self.runplan, [live, saved], [])
+        parked = saved.rename(root / "parked-mods" / saved.name)
+        (root / "session.json").rename(root / "restoring.json")
+
+        original = live.rename(self.root / "original")
+        shutil.copytree(original, live)
+        with self.assertRaisesRegex(release.Failure, "changed original: .*Live"):
+            recovery.restore(self.runplan, interrupted=True)
+        live.rename(self.root / "replacement")
+        original.rename(live)
+        write(parked / "notes", "edited")
+        with self.assertRaisesRegex(release.Failure, "changed original: .*Saved"):
+            recovery.restore(self.runplan, interrupted=True)
+        self.assertEqual((parked / "notes").read_text(), "edited")
 
     def test_recovery_does_not_trust_tampered_backup(self):
         folder = recovery.start(self.runplan, [], ["Demo"])

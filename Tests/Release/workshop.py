@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Keeps the Steam Workshop mods a RimWorld mod's in-game tests load in step: the groups of tests in release.toml,
 the list of the versions last tested, and the Steam subscriptions the mods come from. RELEASE.md here says how; the
-settings are release.toml's tests.groups, tests.base_mods and tests.tested_mods.
+settings are release.toml's tests.groups, tests.base_mods and tests.tested_mods, plus runner.toml's [workshop].
 
 From the repository root, with Python 3.11 or later and nothing to install:
 
@@ -19,10 +19,12 @@ and, for a test runner:
     python3 -I <common>/Tests/run.py workshop sum DIR
     python3 -I <common>/Tests/run.py workshop game
 
-status lists the game, the base mods and every group's mods, or the game and the mods in the folders --mod and --base
-give, or both with --groups, against the versions last tested, and warns about another subscribed item with the package
-ID of one of them. A --base folder takes the place of the base mod with its package ID. add subscribes to a Workshop
-item and to the Workshop items it depends on, waits for Steam to download them, and adds them to a group of tests.
+status compares the game, base mods, scenario mods and every group's mods with the versions last tested.
+With --mod or --base it checks the game and the specified folders. Add --groups to include the configured mods too.
+It warns when another subscribed item has the same package ID as a listed mod. A --base folder takes the place
+of the base mod with its package ID.
+
+add subscribes to a Workshop item and its dependencies, waits for Steam to download them, and adds them to a group.
 remove takes an item out of the groups, and, when no group loads it any more, out of the list of the versions tested and
 out of the subscriptions. subscribe and unsubscribe change only the subscriptions, through the Steam client, which must
 be running and signed in, as the game's own library does it: Steam shows the game as running meanwhile.
@@ -533,7 +535,7 @@ def tool_command(proj, *args):
 
 def entries_of(proj, folders, place, groups=False, bases=()):
     """The mods to list, each with its package ID and folder: those in the folders given, read from their About.xml,
-    then, with groups or without any folder, the base mods and every group's mods in the Workshop's folder. Each of
+    then, with groups or without any folder, the base, scenario and group mods in the Workshop's folder. Each of
     bases is a base mod's folder, as when the runner loads Harmony from elsewhere: it must have a base mod's package
     ID, and that base mod comes from it. A folder given that isn't there is listed as not installed when it would be a
     Workshop item the settings name. Each once, by package ID and folder, in the order of their package IDs, case

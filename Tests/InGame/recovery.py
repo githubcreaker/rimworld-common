@@ -284,19 +284,14 @@ def read_record(run, root, *, restored=False, interrupted=False):
             saved = root / "parked-mods" / name
             moved = os.path.lexists(saved)
             source = saved if moved else run.mods_dir / name
-            # New journals mark the start of restoration before returning any
-            # originals. An unmoved original may have been edited after a crash.
-            untouched = (
-                interrupted
-                and not moved
-                and path != restoring
-                and "install_id" in record
-            )
+            # On a retry, originals already in Mods may have been edited since
+            # they returned or may never have moved. Still check their identity.
+            in_place = interrupted and not moved and "install_id" in record
             require(
                 os.path.lexists(source)
                 and identity(source) == original
                 and (
-                    untouched
+                    in_place
                     or digest(source) == checksum
                     or (
                         "install_id" not in record
