@@ -152,6 +152,11 @@ logs. Only a real game run exercises the C# assertions inside RimWorld.
 
 ### Check the prose
 
+These checks cover `rimworld-common` itself. Each mod maintains its own Vale
+configuration, vocabulary and checks for Markdown, XML and C# comments.
+The shared release checker runs the lint commands defined in each mod's
+`release.toml`.
+
 Install Vale (`brew install vale` on macOS). GitHub Actions uses Vale 3.32.0.
 The rules live in [`.vale/styles`](.vale/styles) and use Vale's built-in
 dictionary. No packages or language grammars need to be downloaded.
