@@ -4,10 +4,10 @@ how, and how to use it in another mod's repository: the mod's own settings are i
 
 From the repository root, with Python 3.11 or later and nothing to install:
 
-    python3 -I ../rimworld-common/Tests/run.py release check [--commit REV | --worktree]
-    python3 -I ../rimworld-common/Tests/run.py release qualify --out DIR [--commit REV | --worktree] [--only GROUP ...] [--no-game]
+    python3 -I Tests/run.py release check [--commit REV | --worktree]
+    python3 -I Tests/run.py release qualify --out DIR [--commit REV | --worktree] [--only GROUP ...] [--no-game]
         [--workshop DIR]
-    python3 -I ../rimworld-common/Tests/run.py release verify --report DIR/release-report.json
+    python3 -I Tests/run.py release verify --report DIR/release-report.json
     python3 -m unittest discover -s <this folder>      (this tool's own tests)
 
 check reads a commit, HEAD unless --commit names another, in a clone made for it, so edits not committed play no part:
@@ -127,7 +127,7 @@ def package_id_problem(text, dependency=False):
     """Why the game doesn't take text as a mod's `packageId`, or None, as ModMetaData.TryParsePackageId and
     ModMetaData.ValidateDependencies judge it: 2 to 60 letters, digits and dots, read as written, with a dot but not
     first or last, and never two in a row. A mod's own, unlike a dependency's, can't hold the word `Ludeon`, which the
-    game keeps for its own content. Tests/InGame/run.sh checks a mod's the same way."""
+    game keeps for its own content."""
     if not all(c.isascii() and (c.isalnum() or c == ".") for c in text) or not 2 <= len(text) <= 60:  # fmt: skip
         return "it must be 2 to 60 letters, digits and dots, with nothing around them"
     if "." not in text:

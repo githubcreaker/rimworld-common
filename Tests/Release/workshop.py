@@ -5,19 +5,19 @@ settings are release.toml's tests.groups, tests.base_mods and tests.tested_mods,
 
 From the repository root, with Python 3.11 or later and nothing to install:
 
-    python3 -I <common>/Tests/run.py workshop status [--mod DIR ...] [--base DIR ...] [--groups]
-    python3 -I <common>/Tests/run.py workshop add ITEM --group NAME [--config NAME ...]
-    python3 -I <common>/Tests/run.py workshop remove ITEM [--group NAME] [--keep-subscribed]
-    python3 -I <common>/Tests/run.py workshop subscribe ITEM ...
-    python3 -I <common>/Tests/run.py workshop unsubscribe ITEM ...
+    python3 -I Tests/run.py workshop status [--mod DIR ...] [--base DIR ...] [--groups]
+    python3 -I Tests/run.py workshop add ITEM --group NAME [--config NAME ...]
+    python3 -I Tests/run.py workshop remove ITEM [--group NAME] [--keep-subscribed]
+    python3 -I Tests/run.py workshop subscribe ITEM ...
+    python3 -I Tests/run.py workshop unsubscribe ITEM ...
 
 and, for a test runner:
 
-    python3 -I <common>/Tests/run.py workshop list --out FILE [--mod DIR ...] [--base DIR ...] [--groups]
-    python3 -I <common>/Tests/run.py workshop record --results DIR
-    python3 -I <common>/Tests/run.py workshop differ FILE
-    python3 -I <common>/Tests/run.py workshop sum DIR
-    python3 -I <common>/Tests/run.py workshop game
+    python3 -I Tests/run.py workshop list --out FILE [--mod DIR ...] [--base DIR ...] [--groups]
+    python3 -I Tests/run.py workshop record --results DIR
+    python3 -I Tests/run.py workshop differ FILE
+    python3 -I Tests/run.py workshop sum DIR
+    python3 -I Tests/run.py workshop game
 
 status compares the game, base mods, scenario mods and every group's mods with the versions last tested.
 With --mod or --base it checks the game and the specified folders. Add --groups to include the configured mods too.
@@ -442,11 +442,7 @@ class Project:
 
     @property
     def profile_path(self):
-        local = self.root / "Tests/InGame/runner.toml"
-        if local.exists() or any("{common}" in part for part in self.tests.runner):
-            return local
-        # Before migration, a checkout can try the example using the same package name.
-        return release.COMMON.parent / "Examples" / self.config.package / "runner.toml"
+        return self.root / "Tests/InGame/runner.toml"
 
     @cached_property
     def profile(self):
@@ -497,7 +493,7 @@ class Project:
         return self.root / self.tested_name
 
     def group_items(self):
-        """Every Workshop item a group or the base mods load."""
+        """Every Workshop item loaded by the base mods, groups or individual scenarios."""
         return {m.workshop_id for m in (*self.tests.base_mods, *self.scenario_mods)} | {
             m.workshop_id for g in self.tests.groups for m in g.mods
         }
@@ -517,8 +513,10 @@ def project(root=None):
 
 
 def workshop_command(root, *args):
-    """Use the same isolated dispatcher as the mod's other shared commands."""
-    here = release.COMMON / "run.py"
+    """Keep advice usable after the launcher's temporary common checkout goes away."""
+    here = root / "Tests/run.py"
+    if not here.is_file():
+        here = release.COMMON / "run.py"
     try:
         shown = here.relative_to(root).as_posix()
     except ValueError:

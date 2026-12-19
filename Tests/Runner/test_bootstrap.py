@@ -1,11 +1,13 @@
 """Exercise fresh clones, offline reuse and pin changes with local Git remotes."""
 
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "Release"))
@@ -78,6 +80,42 @@ class Checkout(unittest.TestCase):
 
 
 class Bootstrap(Checkout):
+    def test_workshop_advice_survives_the_temporary_checkout(self):
+        with (self.mod / release.SETTINGS).open("a") as settings:
+            settings.write("""
+[tests]
+runner = ["{python}", "-I", "{common}/run.py", "game"]
+scenarios = ["main"]
+[tests.configs]
+core = []
+[[tests.groups]]
+name = "baseline"
+configs = ["core"]
+mods = [{workshop_id = "111", package_id = "some.mod", name = "Some Mod"}]
+""")
+        profile = self.mod / "Tests/InGame/runner.toml"
+        profile.parent.mkdir()
+        profile.write_text('prefix = "TEST"')
+        workshop = self.root / "Workshop"
+        for item in ("111", "222"):
+            about = workshop / item / "About/About.xml"
+            about.parent.mkdir(parents=True)
+            about.write_text(
+                "<ModMetaData><packageId>some.mod</packageId></ModMetaData>"
+            )
+        with patch.dict(
+            os.environ, WORKSHOP_DIR=str(workshop), RIMWORLD_DIR=str(self.root)
+        ):
+            output = self.cli("workshop", "status", expected=1)
+        advice = next(
+            line for line in output.splitlines() if "workshop unsubscribe" in line
+        )
+        command = shlex.split(advice.split("load: ")[-1])
+        self.assertEqual(
+            command, ["python3", "-I", "Tests/run.py", "workshop", "unsubscribe", "222"]
+        )
+        self.assertTrue((self.mod / command[2]).is_file())
+
     def test_sibling_can_be_dirty_and_on_another_revision(self):
         self.advance()
         self.tool.write_text("raise SystemExit('local edits ran')\n")
@@ -166,6 +204,31 @@ class Bootstrap(Checkout):
 
 
 class Pins(Checkout):
+    def test_refresh_after_pin_only_updates(self):
+        launcher = self.mod / "Tests/run.py"
+        initial = launcher.read_bytes()
+        for _ in range(2):
+            self.advance("Tests/Release/bootstrap.py")
+            self.pins("update", "--all")
+            git(self.mod, "add", release.LOCK)
+            git(self.mod, "commit", "-qm", "Update only the pin")
+        self.assertIn("launcher differs", self.pins("status"))
+        self.assertIn(
+            "0 pin(s) and 1 launcher",
+            self.pins("update", "--all", "--bootstrap", "--dry-run"),
+        )
+        self.assertEqual(launcher.read_bytes(), initial)
+        self.pins("update", "--all", "--bootstrap")
+        self.assertEqual(
+            launcher.read_bytes(),
+            (self.common / "Tests/Release/bootstrap.py").read_bytes(),
+        )
+        self.assertNotIn("launcher differs", self.pins("status"))
+        self.assertIn(
+            "Updated 0 pin(s) and 0 launcher(s)",
+            self.pins("update", "--all", "--bootstrap"),
+        )
+
     def pins(self, *args, expected=0):
         return self.cli("pins", *args, root=self.common, expected=expected)
 

@@ -227,8 +227,10 @@ mods = [
 
 ## The test runner
 
-The selected commit chooses its runner. The shared command and custom
-runners follow the same interface. The working directory is the mod clone
+The selected commit chooses its runner. Both `validate` and `test-runner`
+require the exact shared command in [the settings](#the-settings) and the
+mod's own `Tests/InGame/runner.toml`. Release qualification also supports
+custom runners that follow the same interface. The working directory is the mod clone
 and the environment supplies the game, Harmony and Workshop paths.
 
 ```text
@@ -265,12 +267,11 @@ Start with the read-only status command. The other commands below can change
 Steam subscriptions. They need the Steam client running and RimWorld closed.
 
 ```bash
-common=../rimworld-common/Tests/run.py
-python3 -I "$common" workshop status
-python3 -I "$common" workshop add ITEM --group NAME --config core
-python3 -I "$common" workshop remove ITEM --group NAME --keep-subscribed
-python3 -I "$common" workshop subscribe ITEM
-python3 -I "$common" workshop unsubscribe ITEM
+python3 -I Tests/run.py workshop status
+python3 -I Tests/run.py workshop add ITEM --group NAME --config core
+python3 -I Tests/run.py workshop remove ITEM --group NAME --keep-subscribed
+python3 -I Tests/run.py workshop subscribe ITEM
+python3 -I Tests/run.py workshop unsubscribe ITEM
 ```
 
 - `status` compares the game, base mods, groups and scenario items with
@@ -287,7 +288,7 @@ python3 -I "$common" workshop unsubscribe ITEM
   dependency, the planner looks for an ordinary Workshop alternative
   before blocking the edit. A dependency's Workshop link identifies its
   primary package only. Other alternatives must be installed or listed in
-  another group. A legacy runner without a profile guarantees group extras
+  another group. A custom runner without a profile guarantees group extras
   in every launch. It guarantees the tested mod and its base mods only
   during launches with the tested mod.
 - `remove` edits the specified group or all groups. It checks remaining

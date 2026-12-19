@@ -27,15 +27,19 @@ jobs:
         with:
           repository: githubcreaker/rimworld-common
           ref: ${{ steps.pin.outputs.commit }}
-          path: common
+          path: rimworld-common
           persist-credentials: false
       - name: Verify the shared tools
         shell: bash
         run: |-
           set -euo pipefail
-          python3 -I common/Tests/run.py fingerprint > "$RUNNER_TEMP/common.sha256"
+          python3 -I rimworld-common/Tests/run.py fingerprint > "$RUNNER_TEMP/common.sha256"
           cmp mod/Tests/Release/common.sha256 "$RUNNER_TEMP/common.sha256"
       - name: Test the XML check
-        run: python3 -I -m unittest discover -s common/Tests/Release -p test_xmlcheck.py
+        run: python3 -I -m unittest discover -s rimworld-common/Tests/Release -p test_xmlcheck.py
       - name: Check the mod
-        run: python3 -I common/Tests/run.py --repo mod xml
+        run: python3 -I rimworld-common/Tests/run.py --repo mod xml
+      - name: Validate the game profile
+        run: python3 -I rimworld-common/Tests/run.py --repo mod validate
+      - name: Test the mod scenarios
+        run: python3 -I -m unittest discover -s mod/Tests/Runner

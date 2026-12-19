@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path, PureWindowsPath
@@ -741,9 +740,8 @@ class Smoke(RunnerFixture):
         }
         self.status = 1  # Qualification always refuses to publish a snapshot.
         self.enterContext(contextlib.chdir(self.repo))
-        self.enterContext(
-            patch.object(smoke, "subprocess")
-        ).call.side_effect = self.qualify
+        self.call = self.enterContext(patch.object(smoke, "subprocess")).call
+        self.call.side_effect = self.qualify
 
     def qualify(self, command, *, cwd, env):
         self.assertIn("--worktree", command)
@@ -751,6 +749,10 @@ class Smoke(RunnerFixture):
         self.assertNotEqual(cwd, self.repo)
         self.assertEqual((cwd / "Tests/InGame/runner.toml").read_text(), PROFILE)
         self.assertFalse((cwd / release.LOCK).exists())
+        self.assertEqual(
+            (cwd / release.SETTINGS).read_bytes(),
+            (self.repo / release.SETTINGS).read_bytes(),
+        )
         self.assertEqual(
             workshop.project(cwd).tests.runner,
             ("{python}", "-I", "{common}/run.py", "game"),
@@ -767,25 +769,28 @@ class Smoke(RunnerFixture):
             write(out / "tests" / group / "run.txt", text)
         return self.status
 
-    def test_smoke_migrates_a_legacy_runner_only_in_the_snapshot(self):
-        common = self.root / "common/Tests"
-        example = common.parent / "Examples/Demo/runner.toml"
-        example.parent.mkdir(parents=True)
-        self.profile.rename(example)
-        settings = self.repo / release.SETTINGS
-        legacy = settings.read_text().replace(
-            '["{python}", "-I", "{common}/run.py", "game"]', '["bash", "Tests/run.sh"]'
-        )
-        write(settings, legacy)
+    def test_smoke_uses_the_snapshot_runner_without_rewriting_it(self):
+        path = self.repo / release.SETTINGS
+        text = path.read_text().replace("runner = [", "  runner = [")
+        write(path, text)
         write(self.repo / release.LOCK, "original pin")
-        write(self.repo / "Source/Demo.csproj", "<Project/>")
-        dispatch = runpy.run_path(str(HERE / "run.py"))["main"]
-        with patch.object(release, "COMMON", common):
-            self.assertEqual(dispatch(["validate"]), 0)
-            self.assertEqual(dispatch(["test-runner", "--all"]), 0)
-        self.assertFalse(self.profile.exists())
-        self.assertEqual(settings.read_text(), legacy)
+        self.assertEqual(smoke.main(["--all"]), 0)
+        self.assertEqual(path.read_text(), text)
         self.assertEqual((self.repo / release.LOCK).read_text(), "original pin")
+
+    def test_dispatcher_rejects_a_missing_runner_before_qualification(self):
+        path = self.repo / release.SETTINGS
+        write(path, path.read_text().replace("{common}/run.py", "{common}/missing.py"))
+        with patch.object(sys, "path", sys.path.copy()):
+            dispatch = runpy.run_path(str(HERE / "run.py"))["main"]
+            for args in (["validate"], ["test-runner", "--all"]):
+                with (
+                    self.subTest(args=args),
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    self.assertEqual(dispatch(args), 2)
+                    self.assertIn("Expected tests.runner", err.getvalue())
+        self.call.assert_not_called()
 
     def test_smoke_needs_evidence_for_every_requested_group(self):
         self.assertEqual(smoke.main(["--all"]), 0)
@@ -1031,18 +1036,49 @@ class Runner(RunnerFixture):
             ):
                 validate.main([])
 
-    def test_validate_checks_dispatcher_subcommand(self):
+    def test_validate_checks_the_entire_dispatcher_command(self):
         write(self.repo / "Source/Demo.csproj", "<Project/>")
         path = self.repo / release.SETTINGS
-        write(path, SETTINGS.replace('"game"', '"xml"'))
+        self.enterContext(contextlib.chdir(self.repo))
+        for command in (
+            ["bash", "Tests/InGame/run.sh"],
+            ["{python}", "-I", "{common}/run.pyy", "game"],
+            ["python", "-I", "{common}/run.py", "game"],
+            ["{python}", "{common}/run.py", "game"],
+            ["{python}", "-I", "{common}/run.py", "xml"],
+            ["{python}", "-I", "{common}/run.py", "game", "--plan"],
+        ):
+            with self.subTest(command=command):
+                write(
+                    path,
+                    SETTINGS.replace(
+                        '["{python}", "-I", "{common}/run.py", "game"]',
+                        json.dumps(command),
+                    ),
+                )
+                with self.assertRaisesRegex(release.Failure, "tests.runner"):
+                    validate.main([])
+        write(path, SETTINGS)
         with (
-            contextlib.chdir(self.repo),
-            self.assertRaisesRegex(release.Failure, "run.py game"),
+            patch.object(release, "COMMON", self.root / "missing"),
+            self.assertRaisesRegex(release.Failure, "run.py"),
         ):
             validate.main([])
-        write(path, SETTINGS)
-        with contextlib.chdir(self.repo):
-            self.assertEqual(validate.main([]), 0)
+        self.assertEqual(validate.main([]), 0)
+
+    def test_missing_profile_never_uses_a_package_named_example(self):
+        common = self.root / "common/Tests"
+        write(common.parent / "Examples/Demo/runner.toml", PROFILE)
+        self.profile.unlink()
+        with patch.object(release, "COMMON", common):
+            with self.assertRaisesRegex(release.Failure, "missing .*runner.toml"):
+                self.prepare()
+            # Custom release runners can still use Workshop without a profile.
+            write(
+                self.repo / release.SETTINGS,
+                SETTINGS.replace("{common}/run.py", "custom.py"),
+            )
+            self.assertEqual(workshop.project(self.repo).profile, {})
 
     def test_dependencies_are_checked_in_every_launch_with_extras(self):
         folder = self.root / "workshop/222"
@@ -1328,6 +1364,25 @@ class Runner(RunnerFixture):
                 self.text.replace("Command line arguments", "unknown")
             ).problems
         )
+
+    def test_profile_can_extend_options_and_handle_errors_including_startup(self):
+        write(self.profile, 'hooks = "hooks.py"\n' + PROFILE)
+        write(
+            self.profile.with_name("hooks.py"),
+            """
+def options(parser):
+    parser.add_argument("--fixture")
+
+def errors(launch, text, records):
+    return [f"{launch.name}: {records.early} early, {len(records)} total",
+            records[-1][1][0]]
+""",
+        )
+        run = self.prepare("--config", "core", "--fixture", "demo")
+        self.assertEqual(run.args.fixture, "demo")
+        text = ERROR + "startup\n" + self.text + ERROR + "after result\n"
+        result = logs.inspect(run, run.launches[0], text, "abc")
+        self.assertEqual(result.problems, ["save: 1 early, 2 total", "after result"])
 
     def test_bad_evidence(self):
         for text in (
@@ -2192,256 +2247,20 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
             session.prepare_results(self.runplan)
         self.assertEqual(self.launch.log.read_text(), "personal")
 
-    def test_mod_specific_hooks(self):
-        old = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
-        self.runplan.args.perf = 2
-        self.assertEqual(old["matching_saves"](self.runplan, "core"), {})
-        for args in (["--perf", "1"], ["--preview", str(self.work)]):
-            with self.assertRaisesRegex(release.Failure, "--without-dlc"):
-                self.runplan.args = plan.arguments(
-                    args + ["--without-dlc", "Biotech"], old
-                )
-                old["prepare"](self.runplan)
-        same = runpy.run_path(
-            str(HERE.parent / "Examples/SameRoomLovin-Continued/hooks.py")
-        )
-        self.launch.name = "removal-load"
-        errors = [
-            (i, [line]) for i, line in enumerate(same["FAKE_ERRORS"]["removal-load"])
-        ]
-        self.assertEqual(same["errors"](self.launch, "aborted", errors), [])
-
-    def test_old_wounds_pairs_matching_battles_and_moves_coverage(self):
-        hooks = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
+    def test_stand_in_error_rules_use_active_mods_even_with_a_harness_alias(self):
         run = self.runplan
-        run.args = plan.arguments(["--perf", "2"], hooks)
-        hooks["prepare"](run)
-        self.assertEqual(run.exit_grace, 15)
-        for name, battle in (("on-1", "830"), ("off-1", "799"), ("off-2", "830")):
-            write(
-                run.results / f"core-perf-{name}.log",
-                f"[OWTEST] PERF stats battle={battle}\n",
-            )
-        self.assertEqual(
-            hooks["matching_saves"](run, "core"),
-            {"on": "OWPerf_After_perf-on-1", "off": "OWPerf_After_perf-off-2"},
-        )
-        self.launch.name = "main"
-        original = run.savedata / "owtest-coverage.tsv"
-        write(original, "report")
-        hooks["after"](run, self.launch)
-        self.assertFalse(original.exists())
-        self.assertEqual((run.results / "core-coverage.tsv").read_text(), "report")
-
-    def test_old_wounds_loads_only_matched_battles_and_probes_the_on_save(self):
-        hooks = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
-        run = self.runplan
-        run.args = plan.arguments(["--perf", "2"], hooks)
-        with patch.dict(
-            os.environ, OW_PERF_COLONISTS="9", OW_PERF_RAIDERS="18", OW_PERF_TICKS="600"
-        ):
-            hooks["prepare"](run)
-        self.assertTrue(run.args.headless)
-        self.assertEqual(
-            list(run.scenarios)[1:5],
-            ["perf-on-1", "perf-off-1", "perf-off-2", "perf-on-2"],
-        )
-        self.assertIn("$mod", run.scenarios["perf-on-1"].mods)
-        self.assertNotIn("$mod", run.scenarios["perf-off-1"].mods)
-        self.assertEqual(
-            run.scenarios["perf-setup"].args,
-            ["-owperfcolonists=9", "-owperfraiders=18", "-owperfticks=600"],
-        )
-
-        def arguments(name):
-            self.launch.name = name
-            self.launch.args = []
-            self.launch.measure = False
-            hooks["before"](run, self.launch)
-            self.assertTrue(self.launch.measure)
-            return self.launch.args
-
-        # Only the last battle in a log counts. Ignore missing or aborted runs.
-        write(
-            run.results / "core-perf-on-1.log",
-            "[OWTEST] PERF a battle=799\n[OWTEST] PERF b battle=830\n",
-        )
-        write(run.results / "core-perf-off-1.log", "[OWTEST] PERF a battle=799\n")
-        write(run.results / "core-perf-on-2.log", "aborted\n")
-        self.assertEqual(arguments("perf-load-on-1"), [])
-        write(run.results / "core-perf-off-2.log", "[OWTEST] PERF a battle=830\n")
-        self.assertEqual(arguments("perf-on-1"), [])
-        for name, save in (("on-2", "on-1"), ("off-1", "off-2"), ("probe", "on-1")):
-            with self.subTest(name=name):
-                self.assertEqual(
-                    arguments("perf-load-" + name),
-                    ["-owperfsave=OWPerf_After_perf-" + save],
-                )
-
-    def test_old_wounds_reports_benchmark_failure(self):
-        hooks = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
-        run = self.runplan
-        run.args = plan.arguments(["--perf", "1"], hooks)
-        run.names = ["perf-setup", "perf-on-1", "perf-off-1"]
-        with patch.object(subprocess, "call", return_value=1) as report:
-            with self.assertRaisesRegex(release.Failure, "Benchmark reporting failed"):
-                hooks["finish"](run)
-            report.assert_called_once_with(
-                ["bash", run.inputs / "report.sh", run.results, "core", *run.names]
-            )
-            run.args = plan.arguments([], hooks)
-            hooks["finish"](run)
-            self.assertEqual(report.call_count, 1)
-
-    def test_old_wounds_preview_and_screenshot_paths(self):
-        hooks = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
-        run = self.runplan
-        run.scenarios["main"] = self.launch.scenario
-        run.args = plan.arguments(
-            ["--preview", str(self.work), "--mouse", "120,50", "--grouped"], hooks
-        )
-        hooks["prepare"](run)
-        self.assertEqual(run.screen, (1920, 1200))
-        self.assertEqual(run.scenarios, {"preview": self.launch.scenario})
-        self.launch.name = "preview"
-        self.launch.args = []
-        hooks["before"](run, self.launch)
-        folder = self.work / "core"
-        self.assertTrue(folder.is_dir())
-        self.assertEqual(
-            self.launch.args,
-            [f"-owtestshots={folder}", "-owpreviewmouse=120,50", "-owpreviewgrouped"],
-        )
-        for name in ("second.png", "first.png", "notes.txt"):
-            (folder / name).touch()
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            hooks["after"](run, self.launch)
-        self.assertEqual(
-            out.getvalue().splitlines(),
-            [
-                f"Screenshot folder: {folder}",
-                f"Screenshot: {folder}/first.png",
-                f"Screenshot: {folder}/second.png",
-            ],
-        )
-        self.launch.name = "main"
-        run.args = plan.arguments(["--shots", str(self.work / "bad=path")], hooks)
-        with self.assertRaisesRegex(release.Failure, "screenshot path"):
-            hooks["before"](run, self.launch)
-        self.assertFalse((self.work / "bad=path").exists())
-
-    def test_old_wounds_shots_keep_normal_scenarios_and_clear_stale_coverage(self):
-        example = HERE.parent / "Examples/OldWounds"
-        hooks = runpy.run_path(str(example / "hooks.py"))
-        profile = tomllib.loads((example / "runner.toml").read_text())
-        run = self.runplan
-        run.args = plan.arguments(["--shots", str(self.work)], hooks)
-        run.scenarios["remove"] = plan.Scenario(
-            list(profile["scenario"]["remove"]["mods"])
-        )
-        hooks["prepare"](run)
-        self.assertEqual(run.scenarios["remove"].mods, ["$extras", "owtest.plain"])
-        run.extras["other.mod"] = self.root / "extra"
-        hooks["prepare"](run)
-        self.assertEqual(
-            run.scenarios["remove"].mods, ["brrainz.harmony", "$extras", "owtest.plain"]
-        )
-        self.launch.name = "main"
-        self.launch.args = []
-        hooks["before"](run, self.launch)
-        self.assertEqual(self.launch.args, [f"-owtestshots={self.work}/core"])
-        stale = run.results / "core-coverage.tsv"
-        write(stale, "previous run")
-        hooks["after"](run, self.launch)
-        self.assertFalse(stale.exists())
-
-    def test_old_wounds_rejects_invalid_benchmark_and_preview_options(self):
-        hooks = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
-        for args, reason in (
-            (["--grouped"], "with --preview"),
-            (["--mouse", "10", "--preview", "shots"], "--mouse X,Y"),
-            (["--preview", "shots", "--headless"], "needs graphics"),
-            (["--perf", "0"], "1 through 99"),
-            (["--perf", "1", "--window"], "without --window"),
-            (["--perf", "1", "--record-mods"], "no tests, package or recording"),
-        ):
-            with self.subTest(args=args):
-                self.runplan.args = plan.arguments(args, hooks)
-                with self.assertRaisesRegex(release.Failure, reason):
-                    hooks["prepare"](self.runplan)
-
-    def test_srl_reservations_only_accepts_reported_cleanup_errors_before_result(self):
-        hooks = runpy.run_path(
-            str(HERE.parent / "Examples/SameRoomLovin-Continued/hooks.py")
-        )
-        self.launch.name = "reservations"
-        first = "Exception in JobDriver fixed tick for pawn Jane driver=JobDriver_Lovin_Group_Primary (toilIndex=3)"
-        error = (
-            ERROR
-            + first
-            + "\nSystem.NullReferenceException: object\n  at Verse.AI.Toil.Cleanup ()\n"
-        )
-        result = INFO + "[SRLTEST] RESULT PASS\n"
-        count = INFO + "[SRLTEST] expected error records: 1\n"
-
-        def problems(text):
-            return hooks["errors"](self.launch, text, logs.errors(text)[1])
-
-        self.assertEqual(problems(error + count + result), [])
-        self.assertEqual(
-            problems(error + result),
-            ["Harness and log disagree on cleanup errors (1 logged)"],
-        )
-        self.assertEqual(
-            problems(count + result),
-            ["Harness and log disagree on cleanup errors (0 logged)"],
-        )
-        for text in (
-            result + error,
-            error.replace("at Verse", "at Other.Method ()\n  at Verse") + result,
-            error.replace("NullReferenceException", "ArgumentException") + result,
-        ):
-            with self.subTest(text=text):
-                self.assertEqual(problems(text), ["Unexpected error: " + first])
-
-    def test_srl_removal_cannot_replace_a_missing_error_with_a_duplicate(self):
-        hooks = runpy.run_path(
-            str(HERE.parent / "Examples/SameRoomLovin-Continued/hooks.py")
-        )
-        self.launch.name = "removal-load"
-        first, second = hooks["FAKE_ERRORS"][self.launch.name]
-        text = (
-            (ERROR + first + "\n") * 2
-            + INFO
-            + "[SRLTEST] RESULT PASS\n"
-            + ERROR
-            + second
-        )
-        problems = hooks["errors"](self.launch, text, logs.errors(text)[1])
-        self.assertEqual(
-            problems[:2], ["Unexpected error: " + first, "Unexpected error: " + second]
-        )
-        self.assertEqual(len(problems), 3)
-        self.assertTrue(
-            problems[-1].startswith(
-                "Missing expected error: SaveableFromNode exception"
-            )
-        )
-
-    def test_srl_fake_patch_depends_on_loaded_mods_even_with_reload_alias(self):
-        example = HERE.parent / "Examples/SameRoomLovin-Continued"
-        profile = tomllib.loads((example / "runner.toml").read_text())
-        run = self.runplan
-        run.hooks = runpy.run_path(str(example / "hooks.py"))
-        run.tag = "SRLTEST"
         run.profile["log_format"] = "test"
         run.results.mkdir(parents=True)
         run.savedata.mkdir()
         shutil.copy2(HERE / "Runner/fake_game.py", run.place.managed / "RimWorld")
         shutil.copytree(self.repo / "Mod", self.mods / run.folder)
         make_mod(self.mods / "Harness", "demo.harness")
-        pid = "Meltup.PolyamoryBeds.Vanilla"
-        make_mod(self.mods / "Beds", pid)
+        make_mod(self.mods / "Extra", "someone.addon")
+        rule = {
+            "requires": ["Someone.Addon"],
+            "excludes": ["Ludeon.RimWorld.Biotech"],
+            "message": "Fixture patch failed",
+        }
         with patch.dict(
             os.environ,
             FAKE_TAG=run.tag,
@@ -2450,74 +2269,32 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
             FAKE_FIELD="demo",
             FAKE_FORMAT="test",
             FAKE_MODE="",
-            FAKE_ERRORS=json.dumps(run.hooks["FAKE_ERRORS"]),
-            FAKE_ERROR_RULES=json.dumps(run.hooks["FAKE_ERROR_RULES"]),
+            FAKE_ERRORS="{}",
+            FAKE_ERROR_RULES=json.dumps([rule]),
         ):
             for name, dlcs, expected in (
-                ("polyamory", (), True),
-                ("polyamory", ("Ideology",), False),
-                ("allmods", ("Biotech",), True),
-                ("allmods", ("Biotech", "Ideology"), False),
-                ("reload", ("Biotech",), False),
+                ("extra", (), True),
+                ("extra", ("Biotech",), False),
+                ("combined", ("Royalty",), True),
+                ("combined", ("Royalty", "Biotech"), False),
+                ("save", ("Royalty",), False),
             ):
                 with self.subTest(scenario=name, dlcs=dlcs):
                     launch = self.launch
                     launch.name, launch.dlcs = name, dlcs
-                    launch.scenario.harness = profile["scenario"][name].get(
-                        "harness", ""
-                    )
+                    launch.scenario.harness = "save" if name == "combined" else ""
                     launch.mods = ["me.demo", "demo.harness"]
-                    if name != "reload":
-                        launch.mods.append(pid)
+                    if name != "save":
+                        launch.mods.append("someone.addon")
                     runner.configure(run, launch, {})
-                    self.assertEqual(runner.play(run, launch).problems, [])
+                    result = runner.play(run, launch)
                     self.assertEqual(
-                        "Patch operation" in launch.log.read_text(), expected
+                        result.problems,
+                        ["1 error record(s) in the log"] if expected else [],
                     )
-
-    def test_srl_startup_error_cannot_satisfy_a_patch_expectation(self):
-        same = runpy.run_path(
-            str(HERE.parent / "Examples/SameRoomLovin-Continued/hooks.py")
-        )
-        self.launch.name = "polyamory"
-        text = (
-            ERROR
-            + same["POLYAMORY_ERROR"]
-            + "\n"
-            + INFO
-            + "Command line arguments: test\n"
-        )
-        early, records = logs.errors(text)
-        self.assertEqual(early, 1)
-        problems = same["errors"](self.launch, text, records)
-        self.assertEqual(
-            [line.split(":")[0] for line in problems],
-            ["Unexpected error", "Missing expected error"],
-        )
-
-    def test_old_wounds_skip_scan_ignores_generated_code(self):
-        old = runpy.run_path(str(HERE.parent / "Examples/OldWounds/hooks.py"))
-        for directory in ("bin", "obj"):
-            write(
-                self.runplan.assets / "Harness" / directory / "Generated.cs",
-                '"SKIP generated: test"',
-            )
-        old["validate"](self.runplan)
-        write(self.runplan.assets / "Harness/Real.cs", '"SKIP missing: test"')
-        with self.assertRaisesRegex(release.Failure, "missing"):
-            old["validate"](self.runplan)
-
-    def test_rebuff_addon_screenshots_and_menu_language_change(self):
-        example = HERE.parent / "Examples/MoreOrLessRebuff/runner.toml"
-        profile = tomllib.loads(example.read_text())
-        scenarios = profile["scenario"]
-        self.assertIn("-mlrtestshots={out}", profile["defaults"]["args"])
-        for suffix in ("", "-off", "-on", "-language"):
-            self.assertEqual(
-                scenarios["addon-last" + suffix]["args"], ["-mlrtestaddon=last"]
-            )
-        german = plan.Scenario(**(profile["defaults"] | scenarios["german"]))
-        self.assertEqual((german.quick, german.language), (False, "English"))
+                    self.assertEqual(
+                        rule["message"] in launch.log.read_text(), expected
+                    )
 
     def launch_game(self, mode, *, measure=False, expected=1):
         run = self.runplan

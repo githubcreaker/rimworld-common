@@ -135,8 +135,7 @@ class Run:
         self.harmony = Path(
             os.environ.get("HARMONY_DIR") or self.place.workshop / "2009463077"
         ).resolve()
-        self.inputs = proj.profile_path.parent
-        self.assets = proj.root / "Tests/InGame"
+        self.inputs = self.assets = proj.profile_path.parent
         self.profile = p = table(
             proj.profile,
             proj.profile_path,

@@ -1912,12 +1912,21 @@ class Adding(Steamless):
     def test_commands_with_spaces(self):
         """The commands it gives work as given, with spaces in the path."""
         here = self.dir / "my tools/run.py"
-        with mock.patch.object(release, "COMMON", here.parent):
+        with (
+            contextlib.chdir(self.root),
+            mock.patch.object(release, "COMMON", here.parent),
+        ):
             own = workshop.own_command("unsubscribe", "1")
             for_repository = workshop.tool_command(self.proj, "remove", "1")
+            write(self.root / "Tests/run.py", "# launcher")
+            for_mod = workshop.own_command("subscribe", "1")
         prefix = ["python3", "-I", str(here), "workshop"]
         self.assertEqual(shlex.split(own), [*prefix, "unsubscribe", "1"])
         self.assertEqual(shlex.split(for_repository), [*prefix, "remove", "1"])
+        self.assertEqual(
+            shlex.split(for_mod),
+            ["python3", "-I", "Tests/run.py", "workshop", "subscribe", "1"],
+        )
 
     def test_a_stop_once_the_files_are_written(self):
         """Ctrl-C right after the last file is written: the files and the subscription stay changed, together."""
@@ -2821,7 +2830,7 @@ class CommandLine(unittest.TestCase):
             "game",
             "differ",
         ):
-            self.assertIn(f"python3 -I <common>/Tests/run.py workshop {command}", doc)
+            self.assertIn(f"python3 -I Tests/run.py workshop {command}", doc)
         self.assertIn("workshop.py", (HERE / "RELEASE.md").read_text())
 
 

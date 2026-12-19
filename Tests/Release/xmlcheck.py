@@ -6,7 +6,7 @@ paths from release.toml. The standalone script needs only Python 3.9 or later.
 
 From the repository's root:
 
-    python3 -I ../rimworld-common/Tests/run.py xml [PATH ...]
+    python3 -I Tests/run.py xml [PATH ...]
     python3 xmlcheck.py [--mod DIR] [--version-file FILE ...] [PATH ...]
 
 With no PATH it checks every file git lists, committed or not, except those git ignores (every file under the current

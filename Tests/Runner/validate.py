@@ -2,6 +2,7 @@
 
 import argparse
 import re
+import sys
 import tomllib
 from dataclasses import replace
 from pathlib import Path
@@ -11,23 +12,27 @@ import workshop
 from plan import Run, require
 
 
+def shared_runner(tests):
+    """Check the release command before validating or rehearsing a shared game profile."""
+    tool = release.COMMON / "run.py"
+    command = release.runner_command(
+        tests, tests.groups[0], [], "package", "inventory", "work"
+    )
+    require(
+        tests.runner == ("{python}", "-I", "{common}/run.py", "game")
+        and tool.is_file()
+        and command[:4] == [sys.executable, "-I", str(tool), "game"],
+        'Expected tests.runner = ["{python}", "-I", "{common}/run.py", "game"] '
+        f"with the dispatcher at {tool}",
+    )
+
+
 def main(argv):
     argparse.ArgumentParser(description=__doc__).parse_args(argv)
     proj = workshop.project(Path.cwd())
     config, tests = proj.config, proj.tests
+    shared_runner(tests)
     run = Run(proj, ["--plan"])
-    if "{common}/run.py" in tests.runner:
-        # Check the expanded dispatcher and subcommand. The last argument
-        # in this command is normally "game", not a path in the mod.
-        command = release.runner_command(
-            tests, tests.groups[0], [], "package", "inventory", "work"
-        )
-        index = tests.runner.index("{common}/run.py")
-        tool = release.COMMON / "run.py"
-        require(
-            tool.is_file() and command[index : index + 2] == [str(tool), "game"],
-            "The shared tests.runner must invoke {common}/run.py game",
-        )
     for path in [
         *(f"{config.folder}/{file}" for file in config.files),
         *config.copies.values(),

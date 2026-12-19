@@ -1,13 +1,13 @@
 # Game runner
 
-Run the [shared command](../../README.md) from a mod root. Preview a plan
+Run the [pinned launcher](../../README.md#start-from-a-mod-checkout) from a mod root. Preview a plan
 before launching, especially when testing a save or a removal. For example,
 in Old Wounds the load scenario depends on the save made by `main`.
 
 ```bash
-python3 -I ../rimworld-common/Tests/run.py game --plan --config core load
-python3 -I ../rimworld-common/Tests/run.py game --check-mods
-python3 -I ../rimworld-common/Tests/run.py game --config core load
+python3 -I Tests/run.py game --plan --config core load
+python3 -I Tests/run.py game --check-mods
+python3 -I Tests/run.py game --config core load
 ```
 
 The third command starts RimWorld. Quit the game first. The runner uses
@@ -135,8 +135,10 @@ beside the profile, even when planning. Define only the functions needed.
 | `errors(launch, text, records)` | Receives log text and pairs of character offset and message lines. The first `records.early` entries precede the game's command line. Returns the list of problems in place of the default error check. |
 | `finish(run)` | Produces reports after the launch loop. |
 
-See [Old Wounds](../../Examples/OldWounds/hooks.py) for coverage, screenshots,
-`--preview` and `--perf N`. [Same Room Lovin'](../../Examples/SameRoomLovin-Continued/hooks.py)
+See the [Old Wounds hooks](https://github.com/githubcreaker/rimworld-old-wounds/blob/main/Tests/InGame/hooks.py)
+for coverage, screenshots, `--preview` and `--perf N`. Run benchmarks only on
+explicit request. They never gate a release.
+[Same Room Lovin'](https://github.com/githubcreaker/rimworld-same-room-lovin/blob/main/Tests/InGame/hooks.py)
 rejects startup errors locally and during qualification. Only later errors
 can satisfy its scenario expectations. The default policy warns locally
 about startup errors and blocks qualification.
@@ -178,8 +180,7 @@ Harmony mod folder, and `LOG_DIR` to the game's logs directory if they differ
 from the macOS defaults. Use `--work DIR` or `<prefix>_TEST_DIR` for scratch
 space. The default is `$TMPDIR/<work>` or `/tmp/<work>`. When the profile
 omits `work`, the folder name is the lowercased package name followed
-by `-ingame-tests`. The examples
-use the same directory names as the original mod scripts.
+by `-ingame-tests`.
 `<prefix>_TEST_TIMEOUT` overrides `timeout` (default 300 seconds) and
 `<prefix>_TEST_START_TIMEOUT` limits startup (default 120 seconds).
 The top-level `exit_grace` setting gives the game up to 15 seconds by

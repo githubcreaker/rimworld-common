@@ -1,6 +1,6 @@
 [run]
 branch = True
-source = Tests, Examples
+source = Tests
 # The CLI tests also run copies of these modules outside the checkout.
 source_pkgs = run, release, xmlcheck, pinned, bootstrap, pins
 patch = subprocess, _exit

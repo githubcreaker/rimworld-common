@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 import release
+import validate
 import workshop
 from plan import DLCS, Run, require
 from release import Failure, say
@@ -35,24 +35,7 @@ def main(args):
     with tempfile.TemporaryDirectory(prefix="rimworld-smoke-") as folder:
         root = Path(folder).resolve()
         repo = release.snapshot(proj.root, root / "mod").dir
-        # Exercise migration on a disposable snapshot, including the runner called in the inner clone made by `qualify`.
-        if proj.profile_path.parent != run.assets:
-            shutil.copytree(
-                run.inputs,
-                repo / "Tests/InGame",
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns("__pycache__"),
-            )
-        runner = 'runner = ["{python}", "-I", "{common}/run.py", "game"]'
-        text = re.sub(
-            r"^runner\s*=\s*\[[^\]]*\]", runner, proj.text, flags=re.MULTILINE
-        )
-        require(
-            release.load_config(text).tests.runner
-            == ("{python}", "-I", "{common}/run.py", "game"),
-            "Couldn't set the test runner in the snapshot",
-        )
-        (repo / release.SETTINGS).write_text(text)
+        validate.shared_runner(workshop.project(repo).tests)
         # A smoke test exercises the current tools, including uncommitted changes.
         # The disposable snapshot is always ineligible for publication.
         (repo / release.LOCK).unlink(missing_ok=True)

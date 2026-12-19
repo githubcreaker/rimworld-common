@@ -1,12 +1,12 @@
 # Checking a mod's XML
 
-Run the [shared command](../../README.md) from the mod root with Python 3.11
+Run the [pinned launcher](../../README.md#start-from-a-mod-checkout) from the mod root with Python 3.11
 or later. No game installation is needed. The command reads the mod folder
 and the optional C# version file from `Tests/Release/release.toml`.
 
 ```bash
-python3 -I ../rimworld-common/Tests/run.py xml
-python3 -I ../rimworld-common/Tests/run.py xml "Old Wounds/About"
+python3 -I Tests/run.py xml
+python3 -I Tests/run.py xml "Old Wounds/About"
 ```
 
 A path filters the diagnostics. The checker still reads related files so
@@ -18,8 +18,12 @@ The [release check](RELEASE.md#check) also runs these checks.
 Use the [workflow template](../CI/xml.yml) in the mod's
 `.github/workflows/xml.yml`. It checks out the exact common commit named
 by `Tests/Release/common.sha256`, verifies the checksums, tests the shared
-checker and runs it in the mod checkout. To check a repository without
-release settings, the underlying checker also runs independently.
+checker and runs it in the mod checkout. It also validates the game profile
+and runs the mod's own tests in `Tests/Runner/`. Preserve any extra steps
+in an existing workflow.
+
+For a repository without release settings, use the standalone checker in
+an adjacent common checkout.
 
 ```bash
 python3 -I ../rimworld-common/Tests/Release/xmlcheck.py

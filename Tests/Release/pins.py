@@ -66,21 +66,40 @@ def describe(common, revision, same_tools, target):
     return "Tools changed"
 
 
-def launcher_change(root, pin):
+def published_launcher(common, revision, contents):
+    """A pin-only update may leave an older official launcher in the mod."""
+    path = "Tests/Release/bootstrap.py"
+    history = git_text(
+        common,
+        "log",
+        "--first-parent",
+        "--no-renames",
+        "--diff-filter=AM",
+        "--format=%H",
+        revision,
+        "--",
+        path,
+    )
+    return any(
+        git(common, "show", f"{commit}:{path}") == contents
+        for commit in history.splitlines()
+    )
+
+
+def launcher_change(root, common, revision, new):
     """Install a missing launcher or refresh an unmodified copy of a published one."""
     path = root / "Tests/run.py"
     if path.resolve() != path or (path.exists() and not path.is_file()):
         raise Failure(f"Expected a regular file at {path}")
-    new = Path(bootstrap.__file__).read_text(encoding="utf-8")
     old = workshop.read_text(path)
     if old == new:
         return None
     if git(root, "status", "--porcelain", "--", "Tests/run.py"):
         raise Failure(f"Local changes to {path}")
-    if old is not None:
-        digest = release.sha256(old.encode())
-        if not pin or f"{digest}  Release/bootstrap.py" not in pin.splitlines():
-            raise Failure(f"Refusing to overwrite a custom launcher at {path}")
+    if old is not None and (
+        not revision or not published_launcher(common, revision, old.encode())
+    ):
+        raise Failure(f"Refusing to overwrite a custom launcher at {path}")
     return path, old, new
 
 
@@ -109,6 +128,7 @@ def main(argv, repo=None):
     common = release.COMMON.parent
     target = git_text(common, "rev-parse", "--verify", "HEAD^{commit}")
     expected = committed_pin(common, target)
+    launcher_source = git(common, "show", f"{target}:Tests/Release/bootstrap.py")
     if update and release.fingerprint() != expected:
         raise Failure("The common checkout differs from its committed tools")
     if not update and git(common, "status", "--porcelain", "--", "Tests"):
@@ -129,6 +149,7 @@ def main(argv, repo=None):
         short = "-"
         try:
             pin = read_pin(root)
+            revision = None
             state = "Missing pin"
             if pin is not None:
                 revision = bootstrap.pin_revision(pin.encode())
@@ -143,9 +164,18 @@ def main(argv, repo=None):
                 if git(root, "status", "--porcelain", "--", LOCK):
                     raise Failure(f"Local changes to {LOCK}, leaving it untouched")
                 changes.append((root / LOCK, pin, expected))
-            if args.bootstrap and (change := launcher_change(root, pin)):
-                launchers.append(change)
-                state += ", refresh launcher"
+            if args.bootstrap:
+                if change := launcher_change(
+                    root, common, revision, launcher_source.decode()
+                ):
+                    launchers.append(change)
+                    state += ", refresh launcher"
+            else:
+                launcher = root / "Tests/run.py"
+                if not launcher.is_file():
+                    state += ", missing launcher"
+                elif launcher.is_symlink() or launcher.read_bytes() != launcher_source:
+                    state += ", launcher differs"
         except (Failure, OSError, ValueError) as exc:
             state = f"ERROR: {exc}"
             errors = True
