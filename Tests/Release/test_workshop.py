@@ -2108,6 +2108,81 @@ class Files(unittest.TestCase):
         )
 
 
+class SteamStartup(unittest.TestCase):
+    """Exercise the real context manager, including the setup WiredSteam bypasses."""
+
+    def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ))
+        self.enterContext(
+            mock.patch.object(workshop, "game_running", return_value=False)
+        )
+        self.lib = self.enterContext(mock.patch.object(ctypes, "CDLL")).return_value
+        self.lib.SteamAPI_IsSteamRunning.return_value = True
+        self.lib.SteamAPI_InitFlat.return_value = 0
+        self.steam = workshop.Steam("fake.dylib")
+
+    def test_offline_client_never_initializes_or_changes_subscriptions(self):
+        self.lib.SteamAPI_IsSteamRunning.return_value = False
+        with self.assertRaisesRegex(Failure, "Steam isn't running"), self.steam:
+            self.fail("entered with Steam offline")
+        self.lib.SteamAPI_InitFlat.assert_not_called()
+        self.lib.SteamAPI_ISteamUGC_SubscribeItem.assert_not_called()
+        self.lib.SteamAPI_ISteamUGC_UnsubscribeItem.assert_not_called()
+        self.lib.SteamAPI_Shutdown.assert_not_called()
+
+    def test_startup_failure_reports_the_library_message_or_code(self):
+        def refuse(buffer):
+            buffer.value = message
+            return 3
+
+        self.lib.SteamAPI_InitFlat.side_effect = refuse
+        for message, reason in ((b"invalid app", "invalid app"), (b"", "code 3")):
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(Failure, reason),
+                self.steam,
+            ):
+                self.fail("entered after failed initialization")
+        self.lib.SteamAPI_InitSafe.assert_not_called()
+        self.lib.SteamAPI_Shutdown.assert_not_called()
+        self.assertIsNone(self.steam.lib)
+
+    def test_older_library_uses_safe_initialization_only_when_flat_is_absent(self):
+        del self.lib.SteamAPI_InitFlat
+        self.lib.SteamAPI_InitSafe.side_effect = [False, True]
+        with self.assertRaisesRegex(Failure, "didn't start"), self.steam:
+            self.fail("entered after failed initialization")
+        self.lib.SteamAPI_Shutdown.assert_not_called()
+        with self.steam as steam:
+            self.assertIs(steam.api, self.lib)
+            for key in ("SteamAppId", "SteamGameId"):
+                self.assertEqual(os.environ[key], str(workshop.APP_ID))
+        self.lib.SteamAPI_Shutdown.assert_called_once_with()
+        self.assertIsNone(self.steam.lib)
+
+    def test_interface_selection_skips_missing_and_null_accessors(self):
+        del self.lib.SteamAPI_SteamUGC_v030
+        self.lib.SteamAPI_SteamUGC_v029.return_value = None
+        self.lib.SteamAPI_SteamUGC_v028.return_value = 123
+        self.lib.SteamAPI_SteamUtils_v015.return_value = 456
+        with self.steam as steam:
+            self.assertEqual((steam.ugc, steam.utils), (123, 456))
+            self.lib.SteamAPI_SteamUGC_v029.assert_called_once_with()
+            self.lib.SteamAPI_SteamUGC_v027.assert_not_called()
+            self.assertIs(
+                self.lib.SteamAPI_ISteamUGC_SubscribeItem.restype, ctypes.c_uint64
+            )
+        self.lib.SteamAPI_Shutdown.assert_called_once_with()
+
+    def test_missing_interface_shuts_down_a_partly_initialized_client(self):
+        for version in range(9, 16):
+            delattr(self.lib, f"SteamAPI_SteamUtils_v{version:03d}")
+        with self.assertRaisesRegex(Failure, "no Utils interface"), self.steam:
+            self.fail("entered without SteamUtils")
+        self.lib.SteamAPI_Shutdown.assert_called_once_with()
+        self.assertIsNone(self.steam.lib)
+
+
 class SteamCalls(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

@@ -558,6 +558,50 @@ configs = ["core"]
         extra.unlink()
         self.assertEqual(self.cli("check").returncode, 0)
 
+    def cache_race(self, winner):
+        # Publish a competing checkout at exactly the point our rename would run.
+        target = self.cache / self.revision
+        rename = Path.rename
+
+        def collide(staged, destination):
+            self.assertEqual(destination, target)
+            self.assertTrue((staged / "Tests/run.py").is_file())
+            if winner is None:
+                raise PermissionError("cannot publish checkout")
+            rename(winner, destination)
+            raise FileExistsError("published concurrently")
+
+        with (
+            patch.object(pinned, "cache_root", return_value=self.cache),
+            patch.object(release, "COMMON", self.common / "Tests"),
+            patch.object(Path, "rename", collide),
+        ):
+            return pinned.checkout(self.revision, self.pin)
+
+    def test_cache_uses_the_winning_checkout_only_after_validation(self):
+        winner = self.root.parent / "winner"
+        release.clone(self.common, self.revision, winner)
+        identity = winner.stat().st_ino
+        result = self.cache_race(winner)
+        self.assertEqual(result, self.cache / self.revision)
+        self.assertEqual(result.stat().st_ino, identity)
+        self.assertEqual(list(self.cache.iterdir()), [result])
+
+    def test_cache_rejects_a_modified_winner_without_replacing_it(self):
+        winner = self.root.parent / "winner"
+        release.clone(self.common, self.revision, winner)
+        write(winner / "Tests/run.py", "modified")
+        with self.assertRaisesRegex(release.Failure, "uncommitted changes"):
+            self.cache_race(winner)
+        self.assertEqual(
+            (self.cache / self.revision / "Tests/run.py").read_text(), "modified"
+        )
+
+    def test_cache_propagates_rename_failure_without_a_winner(self):
+        with self.assertRaisesRegex(PermissionError, "cannot publish checkout"):
+            self.cache_race(None)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
     def test_cached_code_is_verified_before_it_can_execute(self):
         self.prepare(self.pin)
         git(self.common, "commit", "--allow-empty", "-m", "Another revision")
@@ -616,6 +660,7 @@ class Runner(unittest.TestCase):
                 DE_TEST_DIR=str(self.work),
             )
         )
+        os.environ.pop("DE_TESTED_MODS", None)
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.profile = self.repo / "Tests/InGame/runner.toml"
         write(self.repo / release.SETTINGS, SETTINGS)
@@ -923,7 +968,7 @@ class Runner(unittest.TestCase):
             SETTINGS.replace(
                 '"dotnet","build"',
                 '"dotnet","build","-p:GameDir={rimworld}","--property:EngineVersion=10",'
-                '"-p:DeployToRimWorld=true","-p:OutputPath={managed}/bad"',
+                '"-p:DeployToRimWorld=true","-p:OutputPath={managed}/bad","-p:Private=mod"',
             ),
         )
         project = self.repo / "Tests/InGame/Harness/Demo.csproj"
@@ -938,6 +983,7 @@ class Runner(unittest.TestCase):
         args = build.call_args.args[0]
         self.assertIn(f"-p:GameDir={self.install}", args)
         self.assertIn("-p:EngineVersion=10", args)
+        self.assertNotIn("-p:Private=mod", args)
         self.assertIn("-p:DeployToRimWorld=false", args)
         self.assertNotIn("-p:DeployToRimWorld=true", args)
         self.assertFalse(any("OutputPath=" in arg for arg in args))
@@ -1034,6 +1080,152 @@ class Runner(unittest.TestCase):
         self.assertFalse(logs.game_mods(listing + "  - pending"))
         self.assertEqual(logs.game_mods(listing + "\n"), logs.active(self.launch))
 
+    def test_only_opted_in_workshop_duplicates_are_ignored(self):
+        workshop_dir = self.runplan.place.workshop
+        error = (
+            ERROR + "Tried loading mod with the same packageId multiple times: demo\n"
+        )
+        first = f"{workshop_dir}/111\n"
+        second = f"{workshop_dir}/222\n"
+        self.assertEqual(self.inspect(error + first + second + self.text).early, 1)
+        self.runplan.profile["ignore_workshop_duplicates"] = True
+        self.assertEqual(self.inspect(error + first + second + self.text).early, 0)
+        for paths in (
+            first,
+            first + f"{self.mods}/Demo\n",
+            f"{workshop_dir}-old/111\n" + second,
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.inspect(error + paths + self.text).early, 1)
+        self.assertEqual(
+            self.inspect(ERROR + "other\n" + first + second + self.text).early, 1
+        )
+
+    def test_alternate_result_skip_retains_the_reason_and_checks_the_scenario(self):
+        self.runplan.profile["log_format"] = "test"
+        listing = " with mods:\n  - ludeon.rimworld\n  - me.demo\n  - demo.harness\n"
+        prefix = listing + self.text.split("RESULT")[0] + "RESULT SKIP scenario="
+        for suffix, expected in (
+            (" : fixture unavailable", "fixture unavailable"),
+            ("", "skipped by harness"),
+        ):
+            result = self.inspect(prefix + "save" + suffix + "\n")
+            self.assertEqual(
+                (result.skip, result.problems, result.checks), (expected, [], 0)
+            )
+        wrong = self.inspect(prefix + "another : unavailable\n")
+        self.assertFalse(wrong.skip)
+        self.assertIn("wrong RESULT", wrong.problems[0])
+
+    def test_independent_harness_builds_after_a_successful_mod_build_only(self):
+        project = self.runplan.assets / "Harness/Harness.csproj"
+        write(project, "<Project/>")
+        write(
+            self.repo / release.SETTINGS,
+            SETTINGS.replace(
+                '"dotnet","build"', '"dotnet","build","-warnaserror","-p:Private=mod"'
+            ),
+        )
+        run = self.prepare("--config", "core")
+        with patch.object(subprocess, "call", side_effect=[1, 0, 0]) as build:
+            with self.assertRaisesRegex(release.Failure, "Mod build failed"):
+                session.build(run)
+            build.assert_called_once_with(
+                ["dotnet", "build", "-p:Private=mod"], cwd=self.repo
+            )
+            session.build(run)
+        self.assertEqual(build.call_count, 3)
+        self.assertEqual(build.call_args_list[0], build.call_args_list[1])
+        harness = build.call_args_list[2].args[0]
+        self.assertEqual(harness[:3], ["dotnet", "build", str(project)])
+        self.assertIn("-p:DeployToRimWorld=false", harness)
+        self.assertIn(f"-p:RimWorldManagedDir={run.place.managed}/", harness)
+        self.assertNotIn("-p:Private=mod", harness)
+
+    def test_staged_harness_gets_only_built_assemblies_assets_and_overlays(self):
+        harness = self.runplan.assets / "Harness"
+        write(
+            harness / "One.csproj",
+            "<Project><PropertyGroup><AssemblyName>Custom</AssemblyName></PropertyGroup></Project>",
+        )
+        write(harness / "Two.csproj", "<Project/>")
+        for name in ("Custom", "Two", "Other"):
+            write(harness / f"bin/{name}.dll", name)
+        write(harness / "Defs/Original.xml", "defs")
+        write(harness / "Languages/English/keys.xml", "old")
+        write(self.runplan.assets / "Translated/keys.xml", "new")
+        write(
+            self.profile,
+            PROFILE
+            + '\n[overlays]\n"DETest_Harness/Languages/English" = "Translated"\n',
+        )
+        run = self.prepare("--config", "core")
+        with session.staged(run):
+            staged = self.mods / "DETest_Harness"
+            self.assertEqual(
+                release.folder_files(staged),
+                {
+                    "About/About.xml": (harness / "About/About.xml").read_bytes(),
+                    "Assemblies/Custom.dll": b"Custom",
+                    "Assemblies/Two.dll": b"Two",
+                    "Defs/Original.xml": b"defs",
+                    "Languages/English/keys.xml": b"new",
+                },
+            )
+        self.assertEqual((harness / "Languages/English/keys.xml").read_text(), "old")
+        self.assertEqual(list(self.mods.iterdir()), [])
+
+    def test_overlay_cannot_target_an_installed_mod(self):
+        for target in ("Installed", "DETest_Harness/../Installed"):
+            write(self.profile, PROFILE + f'\n[overlays]\n"{target}" = "Harness"\n')
+            with (
+                self.subTest(target=target),
+                self.assertRaisesRegex(release.Failure, "Invalid overlay"),
+            ):
+                self.prepare()
+        self.assertFalse(self.work.exists())
+
+    def test_override_dll_only_replaces_the_staged_copy(self):
+        replacement = self.root / "replacement.dll"
+        with self.assertRaisesRegex(release.Failure, "No DLL"):
+            self.prepare("--dll", str(replacement))
+        replacement.write_bytes(b"replacement")
+        run = self.prepare("--dll", str(replacement))
+        dll = "1.7/Assemblies/Demo.dll"
+        original = self.mods / "Installed"
+        make_mod(original, "me.demo")
+        write(original / dll, "installed")
+        with session.staged(run):
+            self.assertFalse(original.exists())
+            self.assertEqual(
+                (self.mods / run.folder / dll).read_bytes(), b"replacement"
+            )
+        self.assertEqual((original / dll).read_bytes(), b"installed")
+        self.assertEqual((self.repo / "Mod" / dll).read_bytes(), b"mod")
+
+    def test_missing_harness_assembly_restores_partly_staged_install(self):
+        installed = self.mods / "Installed"
+        make_mod(installed, "me.demo")
+        write(installed / "notes", "keep")
+        write(self.logs / "Player-prev.log", "previous")
+        project = self.runplan.assets / "Harness/Missing.csproj"
+        write(project, "<Project/>")
+        with (
+            self.assertRaisesRegex(release.Failure, "bin/Missing.dll"),
+            session.staged(self.runplan),
+        ):
+            self.fail("ran with a missing assembly")
+        self.assertEqual(list(self.mods.iterdir()), [installed])
+        self.assertEqual((installed / "notes").read_text(), "keep")
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+        self.assertEqual((self.logs / "Player-prev.log").read_text(), "previous")
+        self.assertFalse(recovery.location(self.runplan).exists())
+        write(project.parent / "bin/Missing.dll", "fixed")
+        with session.staged(self.runplan):
+            self.assertTrue(
+                (self.mods / "DETest_Harness/Assemblies/Missing.dll").is_file()
+            )
+
     def test_extra_mod_inside_install_is_restored(self):
         self.work.mkdir()
         original = self.mods / "Installed"
@@ -1106,6 +1298,34 @@ class Runner(unittest.TestCase):
             self.fail("unrecognized lock file")
         self.assertEqual(guards[0].read_text(), "unrelated")
 
+    def test_legacy_guard_never_removes_a_replacement_lock(self):
+        guard = self.install / ".owtest-lock"
+        with session.legacy_guard(guard):
+            replacement = self.install / "replacement"
+            replacement.write_bytes(guard.read_bytes())
+            identity = replacement.stat().st_ino
+            replacement.replace(guard)
+        self.assertTrue(guard.is_file(), "cleanup removed the replacement lock")
+        self.assertEqual(guard.stat().st_ino, identity)
+
+    def test_pending_legacy_run_blocks_staging_and_releases_the_guards(self):
+        pending = self.mods / ".srl-ingame-tests.pending"
+        pending.mkdir()
+        with (
+            patch.object(session.sys, "platform", "darwin"),
+            patch.object(workshop, "game_running", return_value=False),
+        ):
+            with (
+                self.assertRaisesRegex(release.Failure, "original runner"),
+                session.locked(self.runplan),
+            ):
+                self.fail("ignored a pending recovery")
+            self.assertTrue(pending.is_dir())
+            self.assertFalse(list(self.root.rglob(".*test-lock")))
+            pending.rmdir()
+            with session.locked(self.runplan):
+                self.assertTrue((self.install / ".owtest-lock").is_file())
+
     def test_interrupted_stage_restores_links_and_logs(self):
         self.work.mkdir()
         original = self.mods / "Existing"
@@ -1157,6 +1377,222 @@ class Runner(unittest.TestCase):
         runner.write_list(path, [(row, "as tested")], {"some.mod"})
         rows = workshop.read_rows(path, workshop.LIST_HEADER)
         self.assertEqual(workshop.record(None, rows, {"some.mod"})[0], [])
+
+    def test_check_mods_includes_all_groups_and_scenario_dependencies_without_launching(
+        self,
+    ):
+        write(
+            self.repo / release.SETTINGS,
+            SETTINGS
+            + """
+mods = [{workshop_id = "222", package_id = "first.mod", name = "First"}]
+[[tests.groups]]
+name = "second"
+configs = ["core"]
+mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
+""",
+        )
+        write(self.profile, PROFILE.replace('"$mod",', '"$mod", "someone.addon",'))
+        run = self.prepare("--check-mods")
+        expected = [
+            ("first.mod", "222"),
+            ("second.mod", "333"),
+            ("someone.addon", "111"),
+        ]
+        entries = [(pid, run.place.workshop / item) for pid, item in expected]
+        self.assertEqual(runner.entries(run), entries)
+        for pid, folder in entries:
+            make_mod(folder, pid)
+        write(run.place.managed / "Assembly-CSharp.dll", "game")
+        rows = [workshop.game_line(run.place)[0]]
+        rows.extend(workshop.mod_line(run.place, pid, path)[0] for pid, path in entries)
+        original = workshop.tested_text(rows)
+        write(run.proj.tested_path, original)
+        with (
+            patch.object(session, "locked") as lock,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(runner.execute(run), 0, output.getvalue())
+            write(run.place.workshop / "333/changed", "update")
+            self.assertEqual(runner.execute(run), 1)
+            self.assertIn(
+                "differ from the versions last tested: second.mod", output.getvalue()
+            )
+            lock.assert_not_called()
+        self.assertFalse(self.work.exists())
+        self.assertEqual(run.proj.tested_path.read_text(), original)
+
+    def test_check_mods_falls_back_to_recorded_workshop_items_only(self):
+        write(self.profile, PROFILE.replace('[workshop]\n"someone.addon" = "111"', ""))
+        run = self.prepare("--check-mods")
+        rows = [
+            (workshop.GAME_ID, workshop.GAME_SOURCE, "1.7", "", "", "game"),
+            ("demo.local", "folder /local", "", "", "", "folder"),
+            ("demo.remote", "workshop 456", "", "", "", "remote"),
+        ]
+        write(run.proj.tested_path, workshop.tested_text(rows))
+        self.assertEqual(
+            runner.entries(run), [("demo.remote", run.place.workshop / "456")]
+        )
+        self.assertEqual(runner.entries(self.prepare("--check-mods", "save")), [])
+        write(run.proj.tested_path, workshop.tested_text(rows).replace("456", "../456"))
+        with self.assertRaisesRegex(release.Failure, "Invalid Workshop ID"):
+            runner.execute(run)
+        self.assertFalse(self.work.exists())
+
+    def execute_fixture(self, run, play):
+        with (
+            patch.object(workshop, "game_running", return_value=False),
+            patch.object(session.sys, "platform", "darwin"),
+            patch.object(subprocess, "call", return_value=0),
+            patch.object(runner, "play", side_effect=play),
+        ):
+            return runner.execute(run)
+
+    def test_game_update_blocks_a_package_and_preserves_the_tested_game_version(self):
+        dll = self.runplan.place.managed / "Assembly-CSharp.dll"
+        tested = self.runplan.proj.tested_path
+        inventory = self.root / "inventory"
+        write(inventory, release.folder_inventory(self.repo / "Mod"))
+        old = workshop.tested_text(
+            [(workshop.GAME_ID, workshop.GAME_SOURCE, "1.6", "", "", "old")]
+        )
+        write(tested, old)
+
+        def update(run, launch):
+            dll.write_bytes(b"updated game")
+            return logs.Result(True, 1, 0, logs.active(launch), [], [])
+
+        for packaged in (False, True):
+            with self.subTest(packaged=packaged):
+                write(dll, "before")
+                args = (
+                    ["--package", str(self.repo / "Mod"), "--inventory", str(inventory)]
+                    if packaged
+                    else ["--record-mods"]
+                )
+                run = self.prepare("--config", "core", *args)
+                self.assertEqual(self.execute_fixture(run, update), int(packaged))
+                self.assertEqual(run.changed, {workshop.GAME_ID})
+                self.assertIn(
+                    "changed during the run", (run.results / "mods.tsv").read_text()
+                )
+                self.assertEqual(tested.read_text(), old)
+
+    def test_record_mods_updates_only_loaded_versions_at_the_selected_path(self):
+        original = self.runplan.proj.tested_path
+        write(original, "leave this file alone")
+        selected = self.root / "record.tsv"
+        write(self.runplan.place.managed / "Assembly-CSharp.dll", "game")
+        extra = self.runplan.place.workshop / "222"
+        make_mod(extra, "extra.mod")
+        untouched = ("another.mod", "workshop 333", "", "", "", "untouched")
+        write(
+            selected,
+            workshop.tested_text(
+                [untouched, ("extra.mod", "workshop 222", "", "", "", "old")]
+            ),
+        )
+        with patch.dict(os.environ, DE_TESTED_MODS=str(selected)):
+            run = self.prepare(
+                "--config", "core", "--record-mods", "--with-mod", str(extra)
+            )
+        self.assertEqual(run.proj.tested_path, selected)
+        self.assertEqual(
+            self.execute_fixture(
+                run,
+                lambda _, launch: logs.Result(True, 1, 0, logs.active(launch), [], []),
+            ),
+            0,
+        )
+        expected = [
+            workshop.game_line(run.place)[0],
+            untouched,
+            workshop.mod_line(run.place, "extra.mod", extra)[0],
+        ]
+        self.assertEqual(selected.read_text(), workshop.tested_text(expected))
+        self.assertEqual(original.read_text(), "leave this file alone")
+
+    def test_record_mods_keeps_previous_record_when_second_launch_fails_or_skips(self):
+        path = self.runplan.proj.tested_path
+        original = workshop.tested_text(
+            [("old.mod", "workshop 456", "", "", "", "old")]
+        )
+        write(path, original)
+        write(self.runplan.place.managed / "Assembly-CSharp.dll", "game")
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                run = self.prepare("--config", "core", "--record-mods")
+                second = logs.Result(
+                    True,
+                    0,
+                    0,
+                    logs.active(run.launches[1]),
+                    [],
+                    [] if skip else ["failed"],
+                    "unavailable" if skip else "",
+                )
+                self.assertEqual(
+                    self.execute_fixture(run, [self.inspect(self.text), second]), 1
+                )
+                self.assertEqual(path.read_text(), original)
+
+    def test_missing_scenario_item_skips_only_its_launch_and_restores_the_local_copy(
+        self,
+    ):
+        write(
+            self.profile,
+            PROFILE.replace(
+                'mods = ["$extras", "demo.harness"]',
+                'mods = ["$extras", "someone.addon", "demo.harness"]',
+            ),
+        )
+        local = self.mods / "Local"
+        make_mod(local, "someone.addon")
+        write(local / "notes", "local version")
+        inventory = self.root / "inventory"
+        write(inventory, release.folder_inventory(self.repo / "Mod"))
+
+        def play(run, launch):
+            self.assertEqual(launch.name, "save")
+            self.assertFalse(local.exists())
+            return logs.Result(True, 1, 0, logs.active(launch), [], [])
+
+        for packaged in (False, True):
+            with self.subTest(packaged=packaged):
+                args = (
+                    ["--package", str(self.repo / "Mod"), "--inventory", str(inventory)]
+                    if packaged
+                    else []
+                )
+                run = self.prepare("--config", "core", *args)
+                self.assertEqual(self.execute_fixture(run, play), int(packaged))
+                rows = workshop.read_rows(
+                    run.results / "outcomes.tsv", release.OUTCOMES_HEADER
+                )
+                self.assertEqual([row[2] for row in rows], ["PASSED", "SKIPPED"])
+                self.assertEqual(rows[1][-1], "needs someone.addon")
+                self.assertEqual((local / "notes").read_text(), "local version")
+
+    def test_missing_base_mod_stops_before_staging(self):
+        write(
+            self.repo / release.SETTINGS,
+            SETTINGS.replace(
+                "[tests.configs]",
+                'base_mods = [{workshop_id="222", package_id="base.mod", name="Required"}]\n[tests.configs]',
+            ),
+        )
+        write(self.profile, PROFILE.replace('"$mod",', '"$mod", "base.mod",'))
+        run = self.prepare("--config", "core")
+        with (
+            patch.object(session, "locked") as lock,
+            self.assertRaisesRegex(
+                release.Failure, "Missing required base mod Required"
+            ),
+        ):
+            runner.execute(run)
+        lock.assert_not_called()
+        self.assertFalse(self.work.exists())
 
     def test_changed_scenario_dependency_blocks_only_packaged_runs(self):
         write(self.profile, PROFILE.replace('"$mod",', '"$mod", "someone.addon",'))
@@ -1282,6 +1718,81 @@ class Runner(unittest.TestCase):
             self.assertEqual(runner.run_launches(run, table), 1)
             self.assertEqual(play.call_count, 1)
             self.assertIn("package copy changed", table.getvalue())
+
+    def settings_seen(self, run):
+        """Only core writes settings, so stale snapshots show up in the next configuration."""
+        run.results.mkdir(parents=True, exist_ok=True)
+        observed = []
+
+        def play(run, launch):
+            observed.append(
+                (
+                    launch.config,
+                    launch.name,
+                    run.settings.read_text() if run.settings.exists() else None,
+                )
+            )
+            if launch.config == "core":
+                run.settings.write_text(launch.name)
+            return logs.Result(True, 1, 0, logs.active(launch), [], [])
+
+        with patch.object(runner, "play", side_effect=play):
+            self.assertEqual(runner.run_launches(run, io.StringIO()), 0)
+        return observed
+
+    def test_launches_inherit_the_named_parent_and_reset_between_configurations(self):
+        write(
+            self.repo / release.SETTINGS,
+            SETTINGS.replace(
+                'scenarios = ["save", "load"]',
+                'scenarios = ["save", "load", "sibling"]',
+            ),
+        )
+        write(self.profile, PROFILE + '\n[scenario.sibling]\nparent = "save"\n')
+        (self.runplan.place.app / "Data/Biotech").mkdir()
+        self.assertEqual(
+            self.settings_seen(self.prepare()),
+            [
+                ("core", "save", None),
+                ("core", "load", "save"),
+                ("core", "sibling", "save"),
+                ("all", "save", None),
+                ("all", "load", None),
+                ("all", "sibling", None),
+            ],
+        )
+
+    def test_launch_settings_precedence_is_explicit_then_fixture_then_parent(self):
+        write(self.profile, PROFILE + 'settings = "load.xml"\n')
+        write(self.profile.parent / "load.xml", "<fixture/>")
+        explicit = self.root / self.runplan.settings.name
+        explicit.write_text("<chosen/>")
+        for args, expected in (
+            ([], [None, "<fixture/>"]),
+            (["--mod-config", str(explicit)], ["<chosen/>", "<chosen/>"]),
+        ):
+            with self.subTest(args=args):
+                run = self.prepare("--config", "core", *args)
+                self.assertEqual(
+                    [text for _, _, text in self.settings_seen(run)], expected
+                )
+        self.assertEqual(explicit.read_text(), "<chosen/>")
+        self.assertEqual((self.profile.parent / "load.xml").read_text(), "<fixture/>")
+
+    def test_scenario_fixture_needs_a_class_and_an_existing_file(self):
+        write(self.profile, PROFILE + 'settings = "missing.xml"\n')
+        with self.assertRaisesRegex(release.Failure, "Missing file or folder"):
+            self.prepare()
+        profile = PROFILE.replace('settings = "DemoSettings"', "")
+        write(self.profile, profile + 'settings = "load.xml"\n')
+        write(self.profile.parent / "load.xml", "<fixture/>")
+        with self.assertRaisesRegex(release.Failure, "Invalid settings in load"):
+            self.prepare()
+        write(self.profile, profile)
+        run = self.prepare("--config", "core")
+        run.savedata.mkdir(parents=True)
+        runner.configure(run, run.launches[1], {"save": b"parent"})
+        self.assertEqual(list((run.savedata / "Config").glob("Mod_*.xml")), [])
 
     def test_explicit_settings_override_inherited_settings(self):
         own = self.root / self.runplan.settings.name

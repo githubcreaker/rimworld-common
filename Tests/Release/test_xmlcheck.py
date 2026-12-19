@@ -217,6 +217,30 @@ class About(Base):
             ],
         )
 
+    def test_alternative_dependency_ids_follow_the_package_id_rules(self):
+        end = "</displayName>"
+        for items, expected in (
+            ("<li>alt.mod</li>", []),
+            (
+                "<li>bad id</li>",
+                [
+                    "'bad id' in <alternativePackageIds> isn't a package ID the game takes"
+                ],
+            ),
+            (
+                "<li>alt.mod</li><li>ALT.Mod</li>",
+                ["ALT.Mod is given twice in <alternativePackageIds>"],
+            ),
+        ):
+            with self.subTest(items=items):
+                problems = self.about(
+                    end, end + f"<alternativePackageIds>{items}</alternativePackageIds>"
+                )
+                self.assertEqual(
+                    problems,
+                    [f"Mod/About/About.xml:13: {problem}" for problem in expected],
+                )
+
     def test_dependencies(self):
         dependency = "<li><packageId>other.mod</packageId><displayName>Other</displayName><downloadUrl>https://example.com</downloadUrl></li>"
         problems = self.about(
@@ -454,6 +478,19 @@ class Translations(Base):
             {"A", "B", "C", "D", "E"},
         )
 
+    def test_bad_expressions_identify_the_key_and_line_in_the_language_file(self):
+        path = "Mod/Languages/English/Keyed/Example.xml"
+        for text, reason in (
+            ("{: text}", "gives a function no name"),
+            ("{PAWN_bad symbol}", "isn't an argument, a choice or a function"),
+            ("{PAWN_gender ? he}", "has a ? with no : after it"),
+        ):
+            with self.subTest(text=text):
+                self.mod(**{path: KEYED.replace("{NAME}", text)})
+                self.assertEqual(
+                    self.problems(), [f"{path}:2: Example.Hello: {text} {reason}"]
+                )
+
     def test_grammar_as_the_game_reads_it(self):
         # The game keeps the spaces in an argument's name and sub-symbol, and before a function's name, so these
         # resolve nothing; it trims a sub-symbol's spaces only before a ?.
@@ -684,6 +721,21 @@ class LoadedAsTheGameLoadsThem(Base):
                 "Mod/Defs/A.xml:7: the SongDef Some is defined twice, first in Mod/Defs/A.xml:4",
             ],
         )  # fmt: skip
+
+    def test_load_folders_cannot_traverse_out_of_the_mod(self):
+        for path in ("../Other", "1.7/../../Other"):
+            with self.subTest(path=path):
+                self.mod(
+                    **{
+                        "Mod/LoadFolders.xml": f"<loadFolders><v1.7><li>/</li><li>{path}</li></v1.7></loadFolders>"
+                    }
+                )
+                self.assertEqual(
+                    self.problems(),
+                    [
+                        f"Mod/LoadFolders.xml:1: the folder '{path}' leads out of the mod"
+                    ],
+                )
 
     def test_load_folders_as_the_game_reads_them(self):
         folders = (

@@ -1415,6 +1415,31 @@ class Outcomes(unittest.TestCase):
         runs, _, problems = self.problems()
         self.assertEqual((len(runs), problems), (6, []))
 
+    def test_malformed_mod_list_blocks_otherwise_passing_results(self):
+        self.write(self.baseline())
+        header = "\t".join((*release.MOD_FIELDS, "status"))
+        for content, reason in (
+            ("wrong header\n", "invalid header"),
+            (header + "\nsomeone.extra\tworkshop 111\n", "invalid row"),
+        ):
+            with self.subTest(reason=reason):
+                (self.results / "mods.tsv").write_text(content)
+                runs, _, problems = self.problems()
+                self.assertEqual(len(runs), 6)
+                self.assertEqual(len(problems), 1)
+                self.assertIn(reason, problems[0])
+                self.assertIn("mods.tsv", problems[0])
+
+    def test_truncated_extra_outcome_cannot_hide_among_complete_results(self):
+        self.write(self.baseline())
+        with (self.results / "outcomes.tsv").open("a") as table:
+            table.write("core\tmain\tPASSED\n")
+        runs, _, problems = self.problems()
+        self.assertEqual(len(runs), 6)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("hasn't 8 fields", problems[0])
+        self.assertIn("outcomes.tsv", problems[0])
+
     def test_staged_input_changes_block_qualification_but_new_versions_do_not(self):
         self.write(self.baseline())
         path = self.results / "mods.tsv"
@@ -1718,6 +1743,65 @@ configs = ["core"]
             report = json.loads((out / "release-report.json").read_text())
         return done, report["tests"]
 
+    def check_packaging_failure(self, reason):
+        """Qualify a real source commit, failing only the packaging step."""
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp).resolve() / "repo"
+            repo.mkdir()
+            out = repo.parent / "out"
+            repository(
+                repo,
+                {
+                    release.SETTINGS: (MINIMAL + DECLARATIONS + self.TESTS).encode(),
+                    "Example/About/About.xml": ABOUT.format(version="1.0.0").encode(),
+                    "CHANGELOG.md": b"# Changelog\n\n## 1.0.0\n\n- First.\n",
+                },
+            )
+            with (
+                patch.object(release, "repository_root", return_value=repo),
+                patch.object(release, "game_environment", return_value={}),
+                patch.object(
+                    release,
+                    "run_group",
+                    side_effect=AssertionError(
+                        "launched a test group after a packaging failure"
+                    ),
+                ),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                status = release.main(["qualify", "--out", str(out)])
+            self.assertEqual(status, 1, output.getvalue())
+            report = json.loads((out / release.REPORT).read_text())
+            self.assertFalse(report["eligible"])
+            self.assertEqual(report["problems"], [reason])
+            self.assertIn("the download failed its checks", output.getvalue())
+            self.assertNotIn("tests", report)
+
+    def test_different_second_zip_stops_before_testing(self):
+        make_zip = release.make_zip
+
+        def second_differs(files, top):
+            data = make_zip(files, top)
+            return data if build.call_count == 1 else data + b"changed"
+
+        with patch.object(release, "make_zip", side_effect=second_differs) as build:
+            self.check_packaging_failure(
+                "two builds of the ZIP from the same files differ"
+            )
+        self.assertEqual(build.call_count, 2)
+
+    def test_mismatched_extraction_stops_before_testing(self):
+        extract = release.extract
+
+        def add_extra_file(data, dest):
+            extract(data, dest)
+            (dest / "Example/extra.dll").write_bytes(b"unexpected")
+
+        with patch.object(release, "extract", side_effect=add_extra_file):
+            self.check_packaging_failure(
+                "the files extracted from the ZIP aren't those inventoried"
+            )
+
     def test_a_runner_that_can_t_run_the_tests_stops_the_groups(self):
         done, groups = self.qualify(2)
         self.assertEqual(done.returncode, 1, done.stdout)
@@ -1868,6 +1952,17 @@ class Publishing(unittest.TestCase):
                 self.assertEqual(done.returncode, 2)
                 self.assertIn(message, done.stdout + done.stderr)
         self.assertFalse((self.repo / "out").exists())
+
+    def test_qualification_never_reuses_an_earlier_output_directory(self):
+        previous = self.out.parent / "previous"
+        previous.mkdir()
+        archived = previous / release.REPORT
+        archived.write_text("previous result")
+        done = self.run_tool("qualify", "--out", str(previous))
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("isn't empty", done.stdout)
+        self.assertEqual(list(previous.iterdir()), [archived])
+        self.assertEqual(archived.read_text(), "previous result")
 
     def test_a_run_without_the_game_is_never_eligible(self):
         out = Path(self.temp.name) / "no-game"
