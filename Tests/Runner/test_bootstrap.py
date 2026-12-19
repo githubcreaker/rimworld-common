@@ -13,6 +13,7 @@ TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "Release"))
 import bootstrap
 import release
+import workshop
 from test_release import ABOUT, DECLARATIONS, MINIMAL, common_checkout, git, repository
 
 
@@ -73,6 +74,32 @@ class Checkout(unittest.TestCase):
         git(self.common, "add", "--", filename)
         git(self.common, "commit", "-qm", "Update tools")
         return release.fingerprint(self.common / "Tests").encode()
+
+
+class Dispatcher(Checkout):
+    def test_shared_commands_use_the_selected_data_only_mod(self):
+        def run(*args, expected=0):
+            return self.cli(
+                "--repo", self.mod, *args, root=self.common, expected=expected
+            )
+
+        self.assertIn("0 problem(s)", run("xml"))
+        folder = self.mod / "Example"
+        self.assertEqual(
+            run("workshop", "sum", "Example").strip(), workshop.folder_sum(folder)
+        )
+        (folder / "About/About.xml").write_text("<broken>")
+        self.assertIn("About.xml", run("xml", expected=1))
+
+    def test_usage_errors_identify_missing_settings_and_extra_arguments(self):
+        self.assertIn(
+            f"no {release.SETTINGS}",
+            self.cli("workshop", "status", root=self.common, expected=2),
+        )
+        self.assertIn(
+            "fingerprint takes no arguments",
+            self.cli("fingerprint", "extra", root=self.common, expected=2),
+        )
 
 
 class Bootstrap(Checkout):
@@ -310,6 +337,52 @@ class Pins(Checkout):
         self.assertIn("regular file", self.pins("update", "--all", expected=2))
         self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
 
+    def test_bulk_update_rejects_linked_launcher_before_changing_any_mod(self):
+        second = self.make_mod("Second")
+        launcher = second / "Tests/run.py"
+        target = self.root / "original.py"
+        launcher.rename(target)
+        original = target.read_bytes()
+        launcher.symlink_to(target)
+        git(second, "commit", "-am", "Link the launcher")
+        self.advance("Tests/Release/bootstrap.py")
+
+        output = self.pins("update", "--all", "--bootstrap", expected=2)
+        self.assertIn(f"Expected a regular file at {launcher}", output)
+        for root in (self.mod, second):
+            self.assertEqual(git(root, "status", "--porcelain"), "")
+            self.assertEqual((root / release.LOCK).read_bytes(), self.pin)
+        self.assertEqual(launcher.readlink(), target)
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_committed_tool_symlink_is_not_a_pinnable_file(self):
+        name = "Tests/Release/link.py"
+        (self.common / name).symlink_to("release.py")
+        git(self.common, "add", name)
+        git(self.common, "commit", "-m", "Link a tool")
+        output = self.pins("update", "--all", expected=2)
+        self.assertIn("Invalid shared tool", output)
+        self.assertIn("Release/link.py", output)
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+
+    def test_clean_checkout_with_different_file_bytes_cannot_be_pinned(self):
+        # A Git checkout filter can change the fingerprint without a dirty diff.
+        name = "Tests/endings.py"
+        (self.common / ".gitattributes").write_text(f"{name} text eol=crlf\n")
+        tool = self.common / name
+        tool.write_bytes(b"# original\n")
+        git(self.common, "add", ".gitattributes", name)
+        git(self.common, "commit", "-m", "Convert line endings on checkout")
+        tool.unlink()
+        git(self.common, "checkout", "HEAD", "--", name)
+        self.assertEqual(tool.read_bytes(), b"# original\r\n")
+        self.assertEqual(git(self.common, "status", "--porcelain"), "")
+        self.assertIn(
+            "checkout differs from its committed tools",
+            self.pins("update", "--all", expected=2),
+        )
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+
     def test_uncommitted_tools_cannot_be_pinned(self):
         self.advance()
         (self.common / "Tests/extra.py").touch()
@@ -338,6 +411,15 @@ class Pins(Checkout):
             "apply to pins update", self.pins("status", "--bootstrap", expected=2)
         )
         self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+
+    def test_bulk_update_stays_within_adjacent_checkouts(self):
+        self.advance()
+        (self.root / "nested").mkdir()
+        nested = self.mod.rename(self.root / "nested" / self.mod.name)
+        self.assertIn(
+            "No adjacent mod checkouts", self.pins("update", "--all", expected=2)
+        )
+        self.assertEqual((nested / release.LOCK).read_bytes(), self.pin)
 
     def test_bulk_refresh_preserves_a_local_launcher_edit(self):
         self.advance("Tests/Release/bootstrap.py")

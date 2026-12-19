@@ -16,10 +16,13 @@ common =
     Tests
     */rimworld-common/Tests
     */current-release/rimworld-common-*/common/Tests
+# These fixtures can replace the game runner. Only Release is verified.
+release =
+    Tests/Release
+    */current-release-modules/rimworld-common-*/common/Tests/Release
 
 [report]
-# Only the release fixture above always pins the current tool sources.
-# Exclude other detached clones after combining the known copies.
+# Exclude historical pins and stand-ins after combining verified copies.
 omit =
     */rimworld-common-*/common/Tests/*
 # Include unimported scripts in folders without __init__.py.

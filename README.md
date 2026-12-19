@@ -229,8 +229,11 @@ full report. There is no minimum score, and the job is informational.
 
 The report covers Python in `Tests/`, excluding unit tests and the stand-in
 game. It counts subprocesses and maps the CLI tests' temporary tool copies
-back to their sources. The release tests pin a temporary mod to a local
-copy of the current tools. Coverage includes those launches and excludes
-other detached clones that can run older revisions. Each mod owns its
-hooks and their tests. Mod-local tests, integration runs and real game
-sessions do not contribute to the shared coverage numbers.
+back to their sources. The release tests use detached copies of the
+current tools. For fixtures that can replace the game runner, the tests
+verify the pin and compare the tools in `Tests/Release/` with this checkout.
+Coverage counts only the matching release modules from those copies.
+Older revisions and replacement runners stay out of the report.
+
+Each mod owns its hooks and their tests. Mod-local tests, integration runs
+and real game sessions do not contribute to the shared coverage numbers.

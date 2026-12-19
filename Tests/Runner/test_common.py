@@ -128,6 +128,7 @@ class External(unittest.TestCase):
         self.root.mkdir()
         self.out = self.root.parent / "output"
         self.cache = self.root.parent / "shared cache"
+        self.clones = self.root.parent / "clones"
         self.common = self.root.parent / "rimworld-common"
         self.revision = common_checkout(self.common)
         self.tool = self.common / "Tests/run.py"
@@ -137,6 +138,7 @@ class External(unittest.TestCase):
         self.assertTrue(self.pin.startswith(f"# commit {self.revision}\n".encode()))
 
     def cli(self, *args):
+        self.clones.mkdir(exist_ok=True)
         return subprocess.run(
             [
                 sys.executable,
@@ -152,13 +154,29 @@ class External(unittest.TestCase):
                 os.environ,
                 RIMWORLD_DIR=str(self.root / "no-game"),
                 RIMWORLD_COMMON_CACHE=str(self.cache),
+                TMPDIR=str(self.clones),
             ),
             capture_output=True,
             text=True,
             check=False,
         )
 
-    def prepare(self, pin, extra_settings=""):
+    def prepare(self, pin, extra_settings="", *, current_release=False):
+        if current_release:
+            # Opt in only for tests using one pin. The game runner can be a
+            # stand-in, so .coveragerc maps only the verified Release subtree.
+            tools = self.common / "Tests"
+            self.assertEqual(pin, release.fingerprint(tools).encode())
+
+            def release_hashes(folder):
+                return {
+                    name: digest
+                    for name, digest in release.common_hashes(folder).items()
+                    if name.startswith("Release/")
+                }
+
+            self.assertEqual(release_hashes(tools), release_hashes(HERE))
+            self.clones = self.root.parent / "current-release-modules"
         settings = (
             MINIMAL.replace(
                 '["About/About.xml"]', '["About/About.xml", "About/Preview.png"]'
@@ -258,7 +276,7 @@ class External(unittest.TestCase):
                 self.assertNotIn("Traceback", done.stderr)
 
     def test_snapshot_verification_diagnoses_the_ineligible_source(self):
-        self.prepare(self.pin)
+        self.prepare(self.pin, current_release=True)
         done = self.cli("qualify", "--worktree", "--out", str(self.out))
         self.assertEqual(done.returncode, 1, done.stdout)
         done = self.cli("verify", "--report", str(self.out / release.REPORT))
@@ -283,6 +301,7 @@ name = "compat"
 configs = ["core"]
 mods = [{workshop_id="111", package_id="extra.mod", name="Extra"}]
 """,
+            current_release=True,
         )
         write(
             self.root / "Tests/probe.py",
@@ -491,6 +510,7 @@ core = []
 name = "demo"
 configs = ["core"]
 """,
+            current_release=True,
         )
         git(self.common, "commit", "--allow-empty", "-m", "Next revision")
         done = self.cli("qualify", "--out", str(self.out))
@@ -2092,6 +2112,43 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
                     self.assertEqual(play.call_count, len(results))
                     self.assertIn("core\tsave\tPASSED", table.getvalue())
                     self.assertIn("core\tload\tSKIPPED", table.getvalue())
+
+    def test_launch_diagnostics_include_screenshots_early_errors_and_failed_parent(
+        self,
+    ):
+        run = self.runplan
+        run.results.mkdir(parents=True)
+        save, load = run.launches
+        load.scenario.need_pass = False
+        screenshot = save.out / "save.png"
+
+        def play(run, launch):
+            if launch is save:
+                screenshot.write_bytes(b"image")
+                return logs.Result(True, 3, 2, logs.active(launch), [], ["save failed"])
+            return logs.Result(True, 1, 0, logs.active(launch), [], ["load failed"])
+
+        table = io.StringIO()
+        with (
+            patch.object(runner, "play", side_effect=play),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(runner.run_launches(run, table), 1)
+        console = output.getvalue()
+        self.assertIn(
+            "Engine logged 2 early error(s). These block release qualification.",
+            console,
+        )
+        self.assertEqual(console.count(f"Screenshot: {screenshot}"), 1)
+        _, heading, summary = console.partition("\nSummary\n")
+        self.assertTrue(heading, console)
+        reason = "load failed; it builds on save, which failed"
+        self.assertIn("FAILED core: save", summary)
+        self.assertIn("FAILED core: load", summary)
+        self.assertIn(reason, summary)
+        rows = [line.split("\t") for line in table.getvalue().splitlines()]
+        self.assertEqual(rows[0][:5], ["core", "save", "FAILED", "3", "2"])
+        self.assertEqual(rows[1][-1], reason)
 
     def test_skipped_parent_also_skips_its_child(self):
         run = self.runplan

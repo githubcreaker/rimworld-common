@@ -155,6 +155,31 @@ class Files(Base):
 
 
 class About(Base):
+    def test_invalid_metadata_fields_point_to_the_offending_element(self):
+        for original, replacement, diagnostic in (
+            (
+                "<author>Someone</author>",
+                "<author><li>Someone</li></author>",
+                "4: <author> holds elements, not text",
+            ),
+            (
+                "</name>",
+                "</name><steamAppId>29410O</steamAppId>",
+                "3: <steamAppId> isn't a number",
+            ),
+            ("<li>1.7</li>", "", "7: <supportedVersions> lists no version"),
+            (
+                "<modDependencies>",
+                "<modDependencies><mod/>",
+                "10: <modDependencies> holds <mod>, not <li>",
+            ),
+        ):
+            with self.subTest(replacement=replacement):
+                self.assertIn(
+                    f"Mod/About/About.xml:{diagnostic}",
+                    self.about(original, replacement),
+                )
+
     def test_dependency_workshop_url_requires_steam_or_https(self):
         self.assertEqual(
             self.about(
@@ -467,6 +492,16 @@ class Versions(Base):
 
 
 class Translations(Base):
+    def test_unclosed_nested_argument_is_reported_once_at_its_key(self):
+        path = "Mod/Languages/English/Keyed/Example.xml"
+        for value in ("{PAWN_gender ? {NAME", "{lookup: {NAME"):
+            with self.subTest(value=value):
+                self.mod(**{path: KEYED.replace("{NAME}", value)})
+                self.assertEqual(
+                    self.problems(),
+                    [f"{path}:2: Example.Hello: a {{ that isn't closed"],
+                )
+
     def test_keys_twice_empty_or_holding_elements(self):
         self.mod(
             **{
@@ -639,6 +674,17 @@ class Translations(Base):
 
 
 class DefsAndPatches(Base):
+    def test_empty_def_name_and_inherited_name_are_distinct(self):
+        self.mod(
+            **{
+                "Mod/Defs/Names.xml": (
+                    "<Defs>\n<ThingDef><defName> </defName></ThingDef>\n"
+                    "<SongDef ParentName='BaseSong'/>\n</Defs>"
+                )
+            }
+        )
+        self.assertEqual(self.problems(), ["Mod/Defs/Names.xml:2: an empty <defName>"])
+
     def test_defs(self):
         defs = "<Defs>\n<ThingDef><defName>A</defName></ThingDef>\n<ThingDef><defName>A</defName></ThingDef>\n<ThingDef Name='Base' Abstract='True'/>\n<ThingDef/>\n<HediffDef><defName>A</defName></HediffDef>\n</Defs>"
         self.mod(
@@ -683,6 +729,16 @@ class DefsAndPatches(Base):
 
 
 class LoadedAsTheGameLoadsThem(Base):
+    def test_load_folder_entries_must_be_list_items(self):
+        self.mod(
+            **{
+                "Mod/LoadFolders.xml": "<loadFolders><v1.7><li>/</li>\n<folder>1.7</folder></v1.7></loadFolders>"
+            }
+        )
+        self.assertIn(
+            "Mod/LoadFolders.xml:2: <v1.7> holds <folder>, not <li>", self.problems()
+        )
+
     """The files of Defs and translations count together as the game loads them for each supported version."""
 
     TWICE = "<Defs>\n<ThingDef><defName>Twice</defName></ThingDef>\n</Defs>"
@@ -937,6 +993,12 @@ class CommandLine(Base):
         finally:
             os.chdir(here)
         return status, out.getvalue(), err.getvalue()
+
+    def test_selected_directory_without_checkable_files_is_an_error(self):
+        self.mod(**{"Docs/README.md": "No XML here"})
+        status, _, error = self.run_main("Docs")
+        self.assertEqual(status, 2)
+        self.assertIn("Docs holds no file the check reads", error)
 
     def test_problems_exit_1_one_a_line(self):
         self.mod(**{"Docs/a.xml": "<a>"})

@@ -193,6 +193,40 @@ class Settings(unittest.TestCase):
             release.load_config(text)
         return str(caught.exception)
 
+    def test_required_settings_and_nonempty_test_groups(self):
+        no_groups = CONFIG.partition("[[tests.groups]]")[0]
+        for text, problem in (
+            ("[release]", "mod is missing"),
+            ("mod = 1", "mod must be a table"),
+            (MINIMAL.partition("files =")[0], "mod.files is missing"),
+            (
+                MINIMAL + '\n[release]\nlint = "check"',
+                "release.lint must be a list of commands",
+            ),
+            (no_groups, "[[tests.groups]] must list at least one group"),
+            (
+                no_groups.replace("[tests]", "[tests]\ngroups = []"),
+                "[[tests.groups]] must list at least one group",
+            ),
+        ):
+            with self.subTest(text=text):
+                self.assertIn(problem, self.failure(text))
+
+    def test_download_paths_and_copy_sources(self):
+        for name, reason in (
+            ("../outside", "empty, . or .. part"),
+            ("/absolute", "not a plain relative path"),
+            (r"About/bad\tname", "a control character"),
+        ):
+            with self.subTest(name=name):
+                problem = self.failure(MINIMAL.replace("About/About.xml", name))
+                self.assertIn("mod.files", problem)
+                self.assertIn(reason, problem)
+        for source in ('""', "42"):
+            with self.subTest(source=source):
+                problem = self.failure(CONFIG.replace('= "LICENSE"', f"= {source}"))
+                self.assertIn("mod.copies.'LICENSE.txt' must name a file", problem)
+
     def test_the_example(self):
         c = config()
         self.assertEqual(
@@ -784,6 +818,31 @@ class Files(unittest.TestCase):
     def test_the_approved_files_pass(self):
         self.assertEqual(self.problems(mod()), [])
 
+    def test_a_control_character_in_a_committed_filename(self):
+        files = mod()
+        files["About/bad\tname"] = ("100644", b"extra")
+        self.assertIn(
+            "Example/About/bad\tname: a control character in the path",
+            self.problems(files),
+        )
+
+    def test_translation_sources_exclude_links_outside_the_checkout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp).resolve()
+            root = parent / "repo"
+            code = root / "Source"
+            code.mkdir(parents=True)
+            (parent / "outside.cs").write_text("unrelated")
+            (code / "escaped.cs").symlink_to(parent / "outside.cs")
+            local = code / "local.cs"
+            local.write_text("own source")
+            problems = []
+            self.assertEqual(
+                release.code_sources(config(), root, problems),
+                {str(local): "own source"},
+            )
+            self.assertEqual(problems, [])
+
     def test_an_extra_assembly(self):
         files = mod()
         files["1.7/Assemblies/0Harmony.dll"] = ("100644", b"MZ")
@@ -1099,7 +1158,38 @@ class CheckSource(unittest.TestCase):
                     ("1.0.0", ["Example/LICENSE.txt isn't the same as LICENSE"]),
                 )
 
-    def test_qualification_stops_on_build_failure_even_if_the_dll_matches(self):
+    def test_source_checks_require_the_declared_metadata(self):
+        files = mod(version="1.0.0")
+        for name in ("About/About.xml", "About/Manifest.xml"):
+            with self.subTest(name=name):
+                incomplete = files.copy()
+                del incomplete[name]
+                _, problems = release.metadata_problems(
+                    config(), incomplete, evaluated_properties("1.0.0")
+                )
+                self.assertIn(f"Example has no {name}", "\n".join(problems))
+
+    def test_checkout_pin_must_also_match_the_source_commit(self):
+        commit = repository(self.dir, {release.LOCK: b"old"})
+        (self.dir / release.LOCK).write_bytes(b"current")
+        source = release.Source(self.dir, commit, False)
+        with patch.object(release, "fingerprint", return_value="current"):
+            self.assertIn(
+                "differs from the shared tools", "\n".join(release.pin_problems(source))
+            )
+
+    def test_committed_metadata_missing_from_checkout_is_a_source_problem(self):
+        commit = repository(self.dir, self.files)
+        (self.dir / "Example/About/About.xml").unlink()
+        _, problems = release.check_source(
+            self.settings,
+            release.Source(self.dir, commit, False),
+            self.dir,
+            need_tag=False,
+        )
+        self.assertIn("XML: Example has no About/About.xml", problems)
+
+    def qualify_build(self, *, fail=False, omit=None, version="1.0.0"):
         repo, out = self.dir / "repo", self.dir / "candidate"
         repo.mkdir()
         dll = "1.7/Assemblies/Example.dll"
@@ -1116,36 +1206,89 @@ dll = "1.7/Assemblies/Example.dll"
 command = ["{python}", "build.py"]
 """
         )
-        repository(
-            repo,
-            {
-                **self.files,
-                release.SETTINGS: settings.encode(),
-                "Example/About/Preview.png": b"png",
-                "Example/" + dll: b"MZ dll",
-                "Example.csproj": b"<Project><PropertyGroup><Version>1.0.0</Version></PropertyGroup></Project>",
-                "build.py": (
-                    "from pathlib import Path\n"
-                    f"Path('Example/{dll}').write_bytes(b'MZ dll')\n"
-                    "print('build failed after writing DLL')\n"
-                    "raise SystemExit(17)\n"
-                ).encode(),
-            },
+        build = (
+            "from pathlib import Path\n"
+            f"Path('Example/{dll}').write_bytes(b'MZ dll')\n"
+            "print('wrote DLL')\n"
         )
+        if fail:
+            build += "print('build failed after writing DLL')\nraise SystemExit(17)\n"
+        files = {
+            **self.files,
+            release.SETTINGS: settings.encode(),
+            "Example/About/Preview.png": b"png",
+            "Example/" + dll: b"MZ dll",
+            "Example.csproj": f"<Project><PropertyGroup><Version>{version}</Version></PropertyGroup></Project>".encode(),
+            "build.py": build.encode(),
+        }
+        if omit:
+            del files[omit]
+        repository(repo, files)
         with (
             patch.object(release, "repository_root", return_value=repo),
             patch.object(
                 release, "evaluated_version", return_value=evaluated_properties("1.0.0")
-            ),
+            ) as evaluate,
             patch.object(release, "game_environment", return_value={}),
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             status = release.main(["qualify", "--out", str(out)])
+        if omit == "Example.csproj":
+            evaluate.assert_not_called()
+        else:
+            evaluate.assert_called_once()
         self.assertEqual(status, 1, output.getvalue())
-        self.assertIn("the build failed, so nothing was packaged", output.getvalue())
-        self.assertIn("build failed after writing DLL", (out / "build.txt").read_text())
         report = json.loads((out / release.REPORT).read_text())
         self.assertFalse(report["eligible"])
+        return out, output.getvalue(), report
+
+    def check_missing_source(self, name, reason):
+        with (
+            patch.object(release, "build_problems") as build,
+            patch.object(release, "make_zip") as package,
+        ):
+            out, output, report = self.qualify_build(omit=name)
+        build.assert_not_called()
+        package.assert_not_called()
+        self.assertIn("the checks failed, so nothing was built or packaged", output)
+        self.assertIn(reason, "\n".join(report["problems"]))
+        self.assertNotIn("package", report)
+        self.assertFalse(list(out.glob("*.zip")))
+
+    def test_missing_project_stops_qualification_before_build(self):
+        self.check_missing_source("Example.csproj", "there is no Example.csproj")
+
+    def test_xml_checks_project_version_even_when_evaluated_version_matches(self):
+        out, _, report = self.qualify_build(version="2.0.0")
+        self.assertIn("Example.csproj <Version>: 2.0.0", "\n".join(report["problems"]))
+        self.assertFalse((out / "build.txt").exists())
+        self.assertNotIn("package", report)
+
+    def test_missing_changelog_stops_qualification_before_build(self):
+        self.check_missing_source("CHANGELOG.md", "there is no CHANGELOG.md")
+
+    def test_missing_mod_metadata_stops_qualification_before_build(self):
+        self.check_missing_source(
+            "Example/About/About.xml", "Example has no About/About.xml"
+        )
+
+    def test_successful_build_packages_the_matching_dll_but_still_needs_a_pin(self):
+        out, _, report = self.qualify_build()
+        self.assertEqual(report["problems"], [])
+        self.assertEqual(
+            report["not_eligible_because"],
+            [f"the commit has no {release.LOCK} pin for rimworld-common"],
+        )
+        self.assertIn("wrote DLL", (out / "build.txt").read_text())
+        with zipfile.ZipFile(out / report["package"]["zip"]) as archive:
+            self.assertEqual(
+                archive.read("Example/1.7/Assemblies/Example.dll"), b"MZ dll"
+            )
+
+    def test_qualification_stops_on_build_failure_even_if_the_dll_matches(self):
+        out, output, report = self.qualify_build(fail=True)
+        self.assertIn("the build failed, so nothing was packaged", output)
+        self.assertIn("build failed after writing DLL", (out / "build.txt").read_text())
         self.assertEqual(len(report["problems"]), 1)
         self.assertIn("the build failed, with 17", report["problems"][0])
         self.assertNotIn("package", report)
@@ -1838,6 +1981,14 @@ configs = ["core"]
             self.assertIn("the download failed its checks", output.getvalue())
             self.assertNotIn("tests", report)
 
+    def test_rejected_zip_is_never_extracted(self):
+        with (
+            patch.object(release, "zip_problems", return_value=["invalid ZIP"]),
+            patch.object(release, "extract") as extract,
+        ):
+            self.check_packaging_failure("invalid ZIP")
+        extract.assert_not_called()
+
     def test_different_second_zip_stops_before_testing(self):
         make_zip = release.make_zip
 
@@ -1861,6 +2012,71 @@ configs = ["core"]
         with patch.object(release, "extract", side_effect=add_extra_file):
             self.check_packaging_failure(
                 "the files extracted from the ZIP aren't those inventoried"
+            )
+
+    def test_runner_output_is_shown_and_archived_for_each_failure(self):
+        runner = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "group = Path(sys.argv[sys.argv.index('--work') + 1]).name\n"
+            "print(f'PASS: {group} loaded', flush=True)\n"
+            "print(f'FAIL: {group} save', file=sys.stderr)\n"
+            "sys.exit(1)\n"
+        )
+        tests = self.TESTS.replace(
+            '["bash", "Tests/run.sh"]', '["{python}", "Tests/probe.py"]'
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = SharedRelease(
+                temp, MINIMAL + tests, {"Tests/probe.py": runner.encode()}
+            )
+            done = fixture.run("qualify", "--out", fixture.out)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            for name in ("first", "second"):
+                lines = f"PASS: {name} loaded\nFAIL: {name} save\n"
+                self.assertIn(lines, done.stdout)
+                self.assertEqual(
+                    (fixture.out / "tests" / name / "run.txt").read_text(), lines
+                )
+
+    def test_missing_executable_is_reported_for_each_group(self):
+        tests = self.TESTS.replace('["bash", "Tests/run.sh"]', '["./absent-runner"]')
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = SharedRelease(temp, MINIMAL + tests, {})
+            done = fixture.run("qualify", "--out", fixture.out)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            report = json.loads((fixture.out / release.REPORT).read_text())
+            self.assertFalse(report["eligible"])
+            for name in ("first", "second"):
+                entry = report["tests"][name]
+                self.assertIsNone(entry["exit"])
+                self.assertIn(
+                    f"{name}: the test runner, ./absent-runner, wasn't found",
+                    entry["problems"],
+                )
+
+    def test_unknown_group_and_no_game_cannot_qualify_a_tested_mod(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = SharedRelease(temp, MINIMAL + self.TESTS, {})
+            rejected = fixture.root / "unknown-group"
+            done = fixture.run("qualify", "--out", rejected, "--only", "absent")
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("no group named absent", done.stdout + done.stderr)
+            self.assertIn("its groups: first, second", done.stdout + done.stderr)
+            self.assertFalse((rejected / release.REPORT).exists())
+            done = fixture.run("qualify", "--out", fixture.out, "--no-game")
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            report = json.loads((fixture.out / release.REPORT).read_text())
+            self.assertFalse(report["eligible"])
+            self.assertEqual(report["problems"], [])
+            self.assertEqual(report["tests"], {})
+            self.assertFalse((fixture.out / "tests").exists())
+            self.assertEqual(
+                report["not_eligible_because"],
+                [
+                    "--no-game left out the in-game tests",
+                    "these test groups didn't run: first, second",
+                ],
             )
 
     def test_a_runner_that_can_t_run_the_tests_stops_the_groups(self):

@@ -1010,7 +1010,7 @@ def metadata_problems(config, files, evaluated):
         problems.append(
             f"About/About.xml: the modVersion, {version!r}, isn't three numbers, as 1.2.3"
         )
-    elif config.build:
+    elif config.build and evaluated is not None:
         found = evaluated.get("Version") if isinstance(evaluated, dict) else evaluated
         if found != version:
             problems.append(
@@ -1019,15 +1019,16 @@ def metadata_problems(config, files, evaluated):
     return version, problems
 
 
-def xml_problems(config, source_dir):
+def xml_problems(config, source_dir, version_files):
     """The XML check, xmlcheck.py: every XML file, and the mod's by where they are, as the game reads them."""
-    version_files = [config.build.project] if config.build else []
-    return [
-        f"XML: {path}:{line}: {message}"
-        for path, line, message in xmlcheck.check(
+    try:
+        found = xmlcheck.check(
             source_dir, mod=config.folder, version_files=version_files
         )
-    ]
+    except ValueError as error:
+        # A required input can be committed but absent from the checkout.
+        return [f"XML: {error}"]
+    return [f"XML: {path}:{line}: {message}" for path, line, message in found]
 
 
 def evaluated_version(project, source_dir):
@@ -1331,15 +1332,21 @@ def pin_problems(source):
 
 def check_source(config, source, root, need_tag):
     """Every check that needs no build and no game. Returns the version and the problems."""
-    problems = xml_problems(config, source.dir)
     files = mod_files(source.dir, source.commit, config.folder)
-    problems += checkout_problems(config, source, files)
+    problems = checkout_problems(config, source, files)
+    # Only pass existing inputs to `xmlcheck` and MSBuild. The metadata
+    # check reports a missing About.xml from the committed file list.
+    version_files = []
     evaluated = None
     if config.build:
         path = inside(source.dir, config.build.project)
         if not (path and path.is_file()):
             problems.append(f"there is no {config.build.project}, the build's project")
-        evaluated = evaluated_version(config.build.project, source.dir)
+        else:
+            version_files.append(config.build.project)
+            evaluated = evaluated_version(config.build.project, source.dir)
+    if "About/About.xml" in files:
+        problems += xml_problems(config, source.dir, version_files)
     version, found = metadata_problems(config, files, evaluated)
     problems += found
     if version and VERSION.fullmatch(version):

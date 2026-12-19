@@ -586,6 +586,34 @@ class Listing(Steamless):
 
 
 class Recording(Steamless):
+    def test_missing_or_ambiguous_evidence_preserves_previously_tested_versions(self):
+        results = self.dir / "results"
+        previous = workshop.MOD_HEADER + "\nSome.Mod\tworkshop 111\t1\t\t42\told\n"
+        tested = write(self.proj.tested_path, previous)
+        evidence = {
+            "outcomes.tsv": release.OUTCOMES_HEADER
+            + "\ncore\tmain\tPASSED\t3\t0\tsome.mod\t\t\n",
+            "mods.tsv": workshop.LIST_HEADER
+            + "\nSome.Mod\tworkshop 111\t2\t\t43\tnew\tchanged since tested: ...\n"
+            + "some.mod\tworkshop 444\t1\t\t12\tother\tnew: not in tested-mods.tsv\n",
+        }
+        for name, content in evidence.items():
+            with self.subTest(only=name):
+                path = write(results / name, content)
+                with self.assertRaisesRegex(
+                    Failure, "needs both outcomes.tsv and mods.tsv"
+                ):
+                    workshop.record_results(self.proj, results)
+                self.assertEqual(tested.read_text(), previous)
+                path.unlink()
+        for name, content in evidence.items():
+            write(results / name, content)
+        status, output = self.output(workshop.record_results, self.proj, results)
+        self.assertEqual(status, 0, output)
+        self.assertIn("another item listed has the package ID", output)
+        self.assertIn("Some.Mod (workshop 111), some.mod (workshop 444)", output)
+        self.assertEqual(tested.read_text(), previous)
+
     def rows(self, *rows):
         return [list(r) for r in rows]
 
@@ -1459,6 +1487,65 @@ class Adding(Steamless):
         with self.assertRaisesRegex(Failure, r"needs Installed.Lib by name \(installed.lib\), which more than one installed Workshop item has: 555 and 556\."):  # fmt: skip
             self.plan(steam, "300", group_mods=())
 
+    def test_circular_item_links_and_package_conflicts_restore_subscriptions(self):
+        url = "steam://url/CommunityFilePage/"
+        self.mod("444", "Top.Mod", needs("Lib.Mod", url + "555"))
+        self.mod("555", "Lib.Mod", needs("Wrong.Mod", url + "444"))
+        self.mod("666", "SOME.mod")
+        self.mod("777", "First.Mod", needs("Second.Mod", url + "888"))
+        self.mod("888", "Second.Mod", needs("First.Mod", url + "777"))
+        for item, message in (
+            ("444", "needs wrong.mod, but Workshop item 444"),
+            ("666", "which the group loads already from another item"),
+            ("777", "the mods depend on each other in a circle"),
+        ):
+            with self.subTest(item=item):
+                lib = self.library()
+                status, output = self.command(
+                    WiredSteam(lib), "add", item, "--group", "first"
+                )
+                self.assertEqual(status, 2, output)
+                self.assertIn(message, output)
+                self.assertEqual(lib.held(), ["111", "222"])
+                self.assertEqual(
+                    (self.root / self.proj.settings_path).read_text(), SETTINGS
+                )
+
+    def test_installed_alternative_precedes_a_stale_workshop_link(self):
+        write(self.workshop / "555/About/About.xml", about("Alternative.Lib"))
+        steam = FakeSteam(
+            {
+                "444": self.mod(
+                    "444",
+                    "Top.Mod",
+                    needs(
+                        "Missing.Lib",
+                        "steam://url/CommunityFilePage/999",
+                        alternatives=["alternative.lib"],
+                    ),
+                ),
+                "555": self.workshop / "555",
+            }
+        )
+        planned = self.plan(steam, "444")
+        self.assertEqual([mod.workshop_id for mod in planned], ["555", "444"])
+        self.assertEqual(steam.subscribed, ["444", "555"])
+
+    def test_another_group_can_use_a_different_item_with_the_same_package_id(self):
+        self.mod("444", "Some.Mod")
+        lib = self.library()
+        status, output = self.command(
+            WiredSteam(lib), "add", "444", "--group", "baseline"
+        )
+        self.assertEqual(status, 0, output)
+        self.assertIn(
+            "WARNING: Workshop item 111 in another group is Some.Mod too", output
+        )
+        self.assertEqual(lib.held(), ["111", "222", "444"])
+        self.assertIn(
+            'workshop_id = "444"', (self.root / self.proj.settings_path).read_text()
+        )
+
     def test_mods_that_need_each_other(self):
         steam = FakeSteam({
             "500": self.mod("500", "Cyc.A", needs("Cyc.B", "steam://url/CommunityFilePage/501")),
@@ -1792,6 +1879,86 @@ class Adding(Steamless):
         subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
         return tested
 
+    def test_unsupported_toml_layouts_leave_files_and_subscriptions_alone(self):
+        self.mod("444", "New.Mod")
+        tested = self.repository()
+        before = tested.read_bytes()
+        spaced = SETTINGS.replace("[[tests.groups]]", "[[tests . groups]]")
+        compact = SETTINGS.replace("},\n]", "}, ]")
+        for text, args, reason in (
+            (spaced, ["add", "444", "--group", "first"], "couldn't find group first"),
+            (
+                spaced,
+                ["add", "444", "--group", "new", "--config", "core"],
+                "couldn't find [[tests.groups]]",
+            ),
+            (spaced, ["remove", "222"], "couldn't match [[tests.groups]]"),
+            (
+                compact,
+                ["add", "444", "--group", "first"],
+                "couldn't find the end of group first's mods",
+            ),
+            (compact, ["remove", "222"], "couldn't find item 222's line"),
+        ):
+            with self.subTest(args=args, reason=reason):
+                self.proj = self.project(text)
+                lib = self.library()
+                status, output = self.command(WiredSteam(lib), *args)
+                self.assertEqual(status, 2, output)
+                self.assertIn(reason, output)
+                self.assertEqual(
+                    (self.root / self.proj.settings_path).read_text(), text
+                )
+                self.assertEqual(tested.read_bytes(), before)
+                self.assertEqual(lib.held(), ["111", "222"])
+
+    def test_removing_a_sibling_retains_the_group_and_unrelated_records(self):
+        tested = self.repository()
+        previous = tested.read_bytes()
+        lib = self.library()
+        status, output = self.command(
+            WiredSteam(lib), "remove", "222", "--group", "pair"
+        )
+        self.assertEqual(status, 0, output)
+        self.assertIn("Took Workshop item 222 out of group pair", output)
+        self.assertEqual(lib.held(), ["111"])
+        self.assertEqual(tested.read_bytes(), previous)
+        self.assertEqual(
+            (self.root / self.proj.settings_path).read_text(),
+            "".join(
+                line
+                for line in SETTINGS.splitlines(keepends=True)
+                if 'workshop_id = "222"' not in line
+            ),
+        )
+
+    def test_removal_accepts_an_alternative_provided_by_a_remaining_sibling(self):
+        sibling = release.Mod("333", "Last.Mod", "Last Mod")
+        text, _ = workshop.add_to_settings(self.proj, "pair", ("core",), [sibling])
+        self.proj = self.project(text)
+        write(self.workshop / "333/About/About.xml", about("Last.Mod"))
+        write(
+            self.workshop / "222/About/About.xml",
+            about(
+                "Other.Mod", dependencies=needs("Some.Mod", alternatives=["last.mod"])
+            ),
+        )
+        tested = self.repository()
+        previous = tested.read_bytes()
+        lib = self.library(("111", "222", "333"))
+        status, output = self.command(
+            WiredSteam(lib), "remove", "111", "--group", "pair"
+        )
+        self.assertEqual(status, 0, output)
+        self.assertIn("Another group still loads it", output)
+        self.assertEqual(tested.read_bytes(), previous)
+        self.assertEqual(lib.calls, [])
+        groups = release.read_config(self.root).tests.groups
+        self.assertEqual(
+            {g.name: [m.workshop_id for m in g.mods] for g in groups},
+            {"first": ["111"], "baseline": [], "pair": ["222", "333"], "last": ["333"]},
+        )
+
     def test_removing_the_last_use(self):
         tested = self.repository()
         steam = mock.MagicMock()
@@ -1995,6 +2162,38 @@ class Adding(Steamless):
         self.assertIn("stays subscribed", output)
         self.assertFalse(tested.exists())
         self.assertNotIn("Last.Mod", (self.root / self.proj.settings_path).read_text())
+
+    def test_direct_subscriptions_only_change_items_that_need_it(self):
+        self.mod("444", "New.Mod")
+        lib = self.library(("111",))
+        status, output = self.command(WiredSteam(lib), "subscribe", "111", "444")
+        self.assertEqual(status, 0, output)
+        self.assertIn("Already subscribed to Workshop item 111", output)
+        self.assertIn("Subscribed to Workshop item 444", output)
+        self.assertEqual(lib.held(), ["111", "444"])
+        status, output = self.command(WiredSteam(lib), "unsubscribe", "444", "555")
+        self.assertEqual(status, 0, output)
+        self.assertIn("Unsubscribed from Workshop item 444", output)
+        self.assertIn("Not subscribed to Workshop item 555", output)
+        self.assertEqual(lib.held(), ["111"])
+        self.assertEqual(
+            [(op, item) for op, item, _, _ in lib.calls],
+            [("subscribe", 444), ("unsubscribe", 444)],
+        )
+
+    def test_subscribe_failure_rolls_back_only_new_subscriptions(self):
+        self.mod("444", "New.Mod")
+        lib = self.library(("111",))
+        lib.script[("subscribe", 555)] = [9]
+        status, output = self.command(WiredSteam(lib), "subscribe", "111", "444", "555")
+        self.assertEqual(status, 2, output)
+        self.assertIn("subscribing to Workshop item 555", output)
+        self.assertEqual(lib.held(), ["111"])
+        self.assertEqual(
+            [(op, item) for op, item, _, _ in lib.calls],
+            [("subscribe", 444), ("subscribe", 555), ("unsubscribe", 444)],
+        )
+        self.assertTrue(lib.shut_down)
 
     def test_unsubscribe_rolls_back_earlier_items_on_refusal(self):
         lib = self.library(("444", "555"))
