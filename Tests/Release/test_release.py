@@ -517,7 +517,7 @@ class Metadata(unittest.TestCase):
                 " ignores it there, though it reads as a condition"
             ),
         ]
-        for (old, new), message in zip(cases.items(), expected):
+        for (old, new), message in zip(cases.items(), expected, strict=True):
             with self.subTest(new):
                 _, problems = self.problems(mod(about=ABOUT.replace(old, new, 1)))
                 self.assertEqual(len(problems), 1, problems)

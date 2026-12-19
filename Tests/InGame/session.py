@@ -109,7 +109,7 @@ def harness_properties(run, referenced):
         config = run.proj.config
         expanded = release.build_command(config, run.place.rimworld, run.harmony)
         requested = {name.lower() for name in run.profile.get("shared_properties", [])}
-        for raw, arg in zip(config.build.command, expanded):
+        for raw, arg in zip(config.build.command, expanded, strict=True):
             match = re.fullmatch(
                 r"(?:--?|/)(?:p|property):([\w.]+)=(.*)", arg, re.IGNORECASE
             )

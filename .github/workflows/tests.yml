@@ -6,13 +6,82 @@ permissions:
   contents: read
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.x"]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          check-latest: true
       - name: Run the shared test suite
         run: python3 -m unittest discover -s Tests
       - name: Generate the revision fingerprint
         run: python3 -I Tests/run.py fingerprint
+  checks:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUFF_VERSION: 0.17.8
+      TY_VERSION: 1.5.0
+      RUMDL_VERSION: 0.4.2
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.14.0
+          enable-cache: false
+      - name: Lint Python with Ruff
+        run: uvx "ruff@$RUFF_VERSION" check .
+      - name: Check Python formatting with Ruff
+        run: uvx "ruff@$RUFF_VERSION" format --check .
+      - name: Check Python types with ty
+        run: uvx "ty@$TY_VERSION" check .
+      - name: Lint Markdown with rumdl
+        run: uvx "rumdl@$RUMDL_VERSION" check .
+      - name: Lint shell scripts with ShellCheck
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck
+      - name: Lint GitHub Actions workflows and mod templates
+        run: |-
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$archive" | sha256sum --check -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          shopt -s nullglob
+          "$RUNNER_TEMP/actionlint" .github/workflows/*.{yml,yaml} Tests/CI/*.{yml,yaml}
+      - name: Validate XML, MSBuild targets and TOML
+        shell: python
+        run: |-
+          import subprocess
+          import tomllib
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          files = subprocess.check_output(
+              ["git", "ls-files", "-z", "*.xml", "*.targets", "*.toml"]
+          )
+          for name in files.decode().split("\0"):
+              if not name:
+                  continue
+              path = Path(name)
+              print(f"Checking {path}", flush=True)
+              with path.open("rb") as source:
+                  if path.suffix == ".toml":
+                      tomllib.load(source)
+                  else:
+                      ET.parse(source)
