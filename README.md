@@ -6,7 +6,7 @@ matrix, the C# harness and fixtures, and the expectations for each scenario.
 Fix the shared code here once. A mod can adopt a reviewed revision on its own
 release schedule.
 
-Clone [rimworld-common](https://github.com/githubcreaker/rimworld-common)
+Clone [`rimworld-common`](https://github.com/githubcreaker/rimworld-common)
 beside the mod checkouts. Each mod can pin a different common commit in
 `Tests/Release/common.sha256`. The shared `release` command reads the pin
 from the selected mod source and verifies the exact commit and checksums.
@@ -86,7 +86,7 @@ subscriptions. Their checks cover that mod's input files only. Use
    | --- | --- |
    | [More or Less Rebuff](Examples/MoreOrLessRebuff/) | `runner.toml` |
    | [Old Wounds](Examples/OldWounds/) | `runner.toml`, `hooks.py`, `report.sh` |
-   | [Same Room Lovin’](Examples/SameRoomLovin-Continued/) | `runner.toml`, `hooks.py`, `diagnostics.xml` |
+   | [Same Room Lovin'](Examples/SameRoomLovin-Continued/) | `runner.toml`, `hooks.py`, `diagnostics.xml` |
 
 3. Switch release callers and the `runner` line in `[tests]` together.
    Update scripts, CI and instructions to use
@@ -149,6 +149,28 @@ for timeouts, wrong mods, exit failures and crash recovery. Run
 coverage. The last command needs the installed game assemblies and Workshop
 items. It checks the runner's staging, log parsing and restoration with generated
 logs. Only a real game run exercises the C# assertions inside RimWorld.
+
+### Check the prose
+
+Install Vale (`brew install vale` on macOS). GitHub Actions uses Vale 3.32.0.
+The rules live in [`.vale/styles`](.vale/styles) and use Vale's built-in
+dictionary. No packages or language grammars need to be downloaded.
+
+Run `python3 -I .vale/lint.py` from the repository root. With no file names,
+it checks tracked files and new files that Git includes, except the Vale test
+fixtures. To check specific files, append their paths to the command.
+
+- `--only required` checks Markdown for spelling, repeated words, capitalization
+  of project terms and American English. It also checks every UTF-8 text file
+  for straight quotes and apostrophes, including code and string literals.
+- `--only python` checks comments and docstrings with the Markdown rules.
+  These findings are informational. The wrapper uses Python's parser and
+  tokenizer to identify the prose and reports locations in the original files.
+
+Use backticks around code names in prose. Add new project terms to the
+[vocabulary](.vale/styles/config/vocabularies/RimWorldCommon/accept.txt).
+Run `python3 -I -m unittest discover -s .vale/tests` to test the rules and
+wrapper. GitHub Actions runs these tests and both checks separately.
 
 ### Branch coverage
 

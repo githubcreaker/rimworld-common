@@ -105,7 +105,9 @@ commit's pin, the inventory against that commit, the ZIP and checksum,
 and the extracted files. Keep the `tests/<group>/results` directories
 beside the report. Verification checks every configured group, its exit
 status and its recorded launches and skips against the archived outcomes.
-It rejects inconsistent eligibility fields and never launches the game.
+It rejects inconsistent eligibility fields and compressed ZIP entries.
+Keep the uncompressed archive that qualification wrote. Verification never
+launches the game.
 
 Add `--staging DIR` to check the actual upload folder. It must match the
 inventory plus the committed Workshop ID for an update. A first upload

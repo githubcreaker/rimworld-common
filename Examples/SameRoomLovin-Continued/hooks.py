@@ -62,7 +62,7 @@ FAKE_ERRORS = {
     for name in ("removal-load", "removal-prep-load")
 }
 
-# allmods shares the reload harness. The patch depends on the actual mod set.
+# `allmods` shares the reload harness. The patch depends on the actual mod set.
 FAKE_ERROR_RULES = [
     {
         "requires": ["Meltup.PolyamoryBeds.Vanilla"],

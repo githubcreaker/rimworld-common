@@ -35,7 +35,7 @@ def main(args):
     with tempfile.TemporaryDirectory(prefix="rimworld-smoke-") as folder:
         root = Path(folder).resolve()
         repo = release.snapshot(proj.root, root / "mod").dir
-        # Exercise migration on a disposable snapshot, including the runner called in qualify's inner clone.
+        # Exercise migration on a disposable snapshot, including the runner called in the inner clone made by `qualify`.
         if proj.profile_path.parent != run.assets:
             shutil.copytree(
                 run.inputs,

@@ -79,7 +79,7 @@ name = "character-editor"
 configs = ["all"]
 mods = [{ workshop_id = "1874644848", package_id = "void.CharacterEditor", name = "Character Editor" }]
 """
-# The declarations ABOUT makes, for a mod with MINIMAL's settings.
+# The declarations `ABOUT` makes for a mod with the settings in `MINIMAL`.
 DECLARATIONS = """
 [mod.declarations]
 supportedVersions = ["1.7"]
@@ -987,7 +987,7 @@ class Build(unittest.TestCase):
 
 
 class MSBuildVersion(unittest.TestCase):
-    """The version MSBuild evaluates, from a stand-in for dotnet, a shell script, on the PATH."""
+    """The version MSBuild evaluates, from a stand-in for `dotnet`, a shell script, on the PATH."""
 
     def version(self, script):
         with tempfile.TemporaryDirectory() as temp:
@@ -1153,7 +1153,7 @@ command = ["{python}", "build.py"]
         self.assertIn("Source/Demo.cs: invalid UTF-8 at byte 0", problems)
 
     def test_a_file_the_checkout_holds_otherwise(self):
-        # As a Git filter, an eol attribute or core.autocrlf would leave it.
+        # As a Git filter, an `eol` attribute or core.autocrlf would leave it.
         commit = repository(self.dir, self.files)
         (self.dir / "Example/About/About.xml").write_bytes(self.files["Example/About/About.xml"].replace(b"\n", b"\r\n"))  # fmt: skip
         _, problems = release.check_source(self.settings, release.Source(self.dir, commit, False), self.dir, need_tag=False)  # fmt: skip
@@ -1710,7 +1710,7 @@ class Outcomes(unittest.TestCase):
 
 
 class TestGroups(unittest.TestCase):
-    """qualify's test groups, run by a runner that only says what it was given and exits as FAKE_EXIT says."""
+    """Test groups for `qualify`, run by a runner that only says what it was given and exits as FAKE_EXIT says."""
 
     RUNNER = """#!/usr/bin/env bash
 while [ $# -gt 0 ]; do
@@ -2154,6 +2154,47 @@ class Publishing(unittest.TestCase):
         data[data.index(b"PK\x01\x02") + 8] |= 1
         self.replace_zip(out, data)
         self.rejected(out, "Example/About/About.xml is encrypted")
+
+    def test_verify_reports_damaged_zip_headers_without_crashing(self):
+        out = self.candidate()
+        data = (out / "Example-1.0.0.zip").read_bytes()
+        directory = data.index(b"PK\x01\x02")
+        unsupported = bytearray(data)
+        unsupported[directory + 6] = 255  # Version needed to extract.
+        self.replace_zip(out, unsupported)
+        self.rejected(out, "the ZIP can't be read")
+
+        # The central directory name is decoded at open, the local one at read.
+        for header, flags, name, reason in (
+            (directory, 8, 46, "the ZIP can't be read"),
+            (0, 6, 30, "can't read the ZIP's entry Example/About/About.xml"),
+        ):
+            with self.subTest(header=header):
+                damaged = bytearray(data)
+                damaged[header + flags + 1] |= 8  # UTF-8 name, flag bit 11.
+                damaged[header + name] = 0xFF
+                self.replace_zip(out, damaged)
+                self.rejected(out, reason)
+
+    def test_verify_rejects_compression_before_decoding_even_with_matching_hashes(self):
+        out = self.candidate()
+        buffer = io.BytesIO()
+        with (
+            zipfile.ZipFile(out / "Example-1.0.0.zip") as source,
+            zipfile.ZipFile(buffer, "w") as repacked,
+        ):
+            for entry in source.infolist():
+                repacked.writestr(
+                    entry, source.read(entry), compress_type=zipfile.ZIP_DEFLATED
+                )
+        data = bytearray(buffer.getvalue())
+        for damaged in (False, True):
+            with self.subTest(damaged=damaged):
+                if damaged:
+                    # Invalid DEFLATE block type just after the first local header and name.
+                    data[30 + len(b"Example/About/About.xml")] = 7
+                self.replace_zip(out, data)
+                self.rejected(out, "Example/About/About.xml is compressed")
 
     def test_verify_reports_unreadable_checksums(self):
         out = self.candidate()

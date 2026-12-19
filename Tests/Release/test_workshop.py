@@ -1,5 +1,5 @@
 """Tests for workshop.py, with neither Steam nor the game: a fake Steam library and folders made for each test stand in
-for them. From the repository root: python3 -m unittest discover -s Tests/Release"""
+for them. From the repository root: `python3 -m unittest discover -s Tests/Release`"""
 
 import contextlib
 import ctypes
@@ -124,7 +124,7 @@ def about(package_id, version="1.0", dependencies="", by_version="", supported=(
 
 
 def needs(package_id, url="", alternatives=(), name=None, download=True):
-    """A dependency, with a Workshop link where url gives one, else a download link, which the game wants one of."""
+    """A dependency, with a Workshop link where `url` gives one, else a download link, which the game wants one of."""
     alt = "".join(f"<li>{a}</li>" for a in alternatives)
     alt = f"<alternativePackageIds>{alt}</alternativePackageIds>" if alt else ""
     if url:
@@ -997,7 +997,7 @@ class Dependencies(unittest.TestCase):
                     self.assertIn(problem, found or "")
         self.assertIsNone(release.package_id_problem("a." + "b" * 58))
         self.assertIsNone(release.package_id_problem("Ludeon.RimWorld.Royalty", dependency=True))  # fmt: skip
-        # A dependency as the game reads it: its packageId as written, and text of XML whitespace alone empty, so
+        # A dependency as the game reads it: its `packageId` as written, and text of XML whitespace alone empty, so
         # that a name or a URL of spaces, tabs and line breaks is none, but one of other spaces is kept.
         root = self.root(about("A.Mod", dependencies=needs(" Lib.Mod ") + needs("Two.Mod", name=" ") + needs("Three.Mod", name="\t\r\n ") + needs("Four.Mod", url=" ", download=False) + needs("Five.Mod", name="\u00a0") + needs("Six.Mod", alternatives=[" ", "Six.Alt"]) + needs("Ludeon.RimWorld.Ideology", download=False)))  # fmt: skip
         self.assertEqual([(d.package_ids, d.name) for d in workshop.dependencies(root, (1, 7))], [(("five.mod",), "Five.Mod"), (("six.mod", "six.alt"), "Six.Mod by name"), (("ludeon.rimworld.ideology",), "Ludeon.RimWorld.Ideology by name")])  # fmt: skip
@@ -1141,7 +1141,7 @@ class FakeLibrary:
     """Steam's library as the Steam class calls it: subscriptions answer on the next callback run, and a download takes
     two runs. An item's folder is the one folders gives, else the one in folder. Steam does what a call asks but never
     answers when the call's callback is in lost, and never finishes downloading an item in stalled. With slow, Steam
-    takes a request at once but answers and applies it only that many callback runs later; with stop_at, Ctrl-C
+    takes a request at once but answers and applies it only that many callback runs later; with `stop_at`, Ctrl-C
     interrupts that callback run, counted from the first."""
 
     def __init__(self, folder, folders=None):
@@ -1260,7 +1260,7 @@ class FakeLibrary:
 
 
 class SteppedClock:
-    """A monotonic clock that moves only as the code tested sleeps, so that waits can be measured. With stop_at, the
+    """A monotonic clock that moves only as the code tested sleeps, so that waits can be measured. With `stop_at`, the
     sleep that reaches that time is interrupted, as by Ctrl-C."""
 
     def __init__(self):
@@ -1325,7 +1325,7 @@ class Adding(Steamless):
             return self.output(workshop.main, list(args))
 
     def library(self, subscribed=("111", "222")):
-        """A fake library with the items made here in their folders, the Steamless ones subscribed to."""
+        """A fake library with the items made here in their folders, the `Steamless` ones subscribed to."""
         lib = FakeLibrary(
             self.dir / "items", {i: self.workshop / i for i in ("111", "222", "333")}
         )
@@ -1488,7 +1488,7 @@ class Adding(Steamless):
             self.plan(steam, "445")
 
     def test_the_group_s_mods_as_installed(self):
-        """A mod the group or base_mods loads whose author changed its package ID, or that isn't installed, stops it
+        """A mod the group or `base_mods` loads whose author changed its package ID, or that isn't installed, stops it
         before it subscribes to anything: else a dependency could look met by a mod that is another now."""
         steam = FakeSteam({"444": self.mod("444", "Top.Mod", needs("Some.Mod"))})
         for path, text, message in (
@@ -2055,7 +2055,7 @@ class Adding(Steamless):
 
 
 class Files(unittest.TestCase):
-    """replace_files writes all the files or none, and never over an edit made meanwhile."""
+    """`replace_files` writes all the files or none, and never over an edit made meanwhile."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -2067,7 +2067,7 @@ class Files(unittest.TestCase):
         self.changes = [(self.a, "a\n", "A\n"), (self.b, "b\n", "B\n")]
 
     def replacing(self, on_call):
-        """os.replace, with on_call(n, args) before its nth call."""
+        """os.replace, with `on_call(n, args)` before its nth call."""
         real, calls = os.replace, []
 
         def replace(*args):
@@ -2197,7 +2197,7 @@ class Files(unittest.TestCase):
         with self.replacing(edit_b), self.assertRaisesRegex(Failure, "b.tsv changed while workshop.py worked"):  # fmt: skip
             workshop.replace_files(self.changes)
         self.assertEqual(self.texts(), ("a\n", "edited\n"))
-        # a edited after it is written, then b fails: a's edit stays, and is named.
+        # If someone edits `a` after the write and `b` fails, keep and report the edit to `a`.
         write(self.b, "b\n")
 
         def edit_a(n, args):

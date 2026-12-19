@@ -43,7 +43,7 @@ def destination(run):
 
 
 def same_destination(run, recorded):
-    """Accept alternate casing on the same volume. Older records lack install_id."""
+    """Accept alternate casing on the same volume. Older records lack `install_id`."""
     current = destination(run)
     for key in ("install", "mods", "logs"):
         name = key + "_id"

@@ -1,0 +1,90 @@
+# The docs, comments and docstrings use American English. Vale's built-in dictionary accepts British spellings too
+# (colour, organise, centre, cancelled), so Vale.Spelling passes them; this rule flags the common ones and names the
+# American form. Each key is a regular expression matched as a whole word, ignoring case, and $1, $2 in its value
+# repeat the key's groups. Words that are also American, such as analyses, dialogue, cancellation and controlled,
+# aren't listed. The tests in .vale/tests check every pattern here.
+extends: substitution
+message: "Use the American spelling '%s' instead of '%s'."
+level: error
+ignorecase: true
+capitalize: true
+swap:
+  # colour, favourite, behavioural, neighbourhood, dishonour, unfavourable
+  '(dis|un)?(colo|flavo|favo|behavio|hono|humo|labo|neighbo|harbo|rumo|armo|savo|endeavo|odo|vigo|rigo|savio|splendo|tumo|vapo|parlo|clamo|valo|cando|demeano|ardo|fervo)ur(s|ed|ing|ful|less|able|ably|ite|ites|al|ally|hood|hoods|er|ers|y)?': $1$2r$3
+
+  # centre, metres, kilometre, theatre, fibre; centred, centring
+  '(kilo|centi|milli)?(cent|met|lit|fib|theat|calib|somb|spect|lust|meag|sab)re(s?)': $1$2er$3
+  '(cent|lust|sab)red': $1ered
+  'centring': centering
+  manoeuvre: maneuver
+  manoeuvres: maneuvers
+  manoeuvred: maneuvered
+  manoeuvring: maneuvering
+  manoeuvrable: maneuverable
+
+  # organise, initialisation, recognisable, serialiser, uninitialised, deserialise
+  '(de|re|un)?(organ|recogn|real|initial|serial|normal|custom|optim|priorit|final|summar|minim|maxim|apolog|special|util|categor|synchron|author|visual|emphas|critic|memor|sanit|random|standard|local|character|capital|legal|stabil|general|token|vector|material|rational|harmon|familiar|central|modern|neutral|penal|fertil|steril|immun|hospital|colon|global|personal|parameter|anonym|equal|symbol|trivial|ideal|mobil|moral|monet|subsid|jeopard|patron|public|scrutin|sympath|theor|agon|antagon|fantas|terror|sensit|item|digit|energ)is(e|ed|es|ing|er|ers|ation|ations|able)': $1$2iz$3
+  # analyse, paralysed, analyser (analyses is also the plural of analysis)
+  '(ana|para|cata|dia)lys(e|ed|ing|er|ers)': $1lyz$2
+
+  # cancelled, travelling, labelled, modelling, counsellor (cancellation keeps both l's)
+  '(cance|trave|labe|mode|leve|signa|fue|tota|marsha|channe|counse|dia|equa|riva|pane|penci|shove|unrave|tunne|quarre|due|jewe|grove|reve)ll(ed|ing|er|ers|or|ors)': $1l$2
+  marvellous: marvelous
+  jewellery: jewelry
+  woollen: woolen
+  'fulfil(s?)': fulfill$1
+  'fulfilment(s?)': fulfillment$1
+  'enrol(s?)': enroll$1
+  'enrolment(s?)': enrollment$1
+  'instalment(s?)': installment$1
+  'skilful(ly)?': skillful$1
+  'wilful(ly)?': willful$1
+  'distil(s?)': distill$1
+  'instil(s?)': instill$1
+
+  # defence, licence, practise
+  '(defen|offen|preten|licen)ce(s?)': $1se$2
+  licenced: licensed
+  'practis(e|ed|es|ing)': practic$1
+
+  # catalogue, ageing, judgement, grey, sceptical
+  'catalogue(s?)': catalog$1
+  catalogued: cataloged
+  cataloguing: cataloging
+  ageing: aging
+  'judgement(s?)': judgment$1
+  'acknowledgement(s?)': acknowledgment$1
+  'artefact(s?)': artifact$1
+  'grey(s|ed|ing|er|est|ish)?': gray$1
+  'sceptic(s|al|ally|ism)?': skeptic$1
+  'programme(s?)': program$1
+  'cheque(s?)': check$1
+  'tyre(s?)': tire$1
+  'plough(s|ed|ing)?': plow$1
+  'mould(s|ed|ing|y)?': mold$1
+  storey: story
+  storeys: stories
+  aluminium: aluminum
+  sulphur: sulfur
+  'aeroplane(s?)': airplane$1
+  'enquir(e|ed|es|ing|y|ies)': inquir$1
+  orientated: oriented
+  speciality: specialty
+  specialities: specialties
+  'focuss(ed|es|ing)': focus$1
+  'benefitt(ed|ing)': benefit$1
+  maths: math
+  'per cent': percent
+  'encyclopaedia(s?)': encyclopedia$1
+  'paediatric(s|ian|ians)?': pediatric$1
+  'anaesthe(sia|tic|tics|tist|tists)': anesthe$1
+  'anaemi(a|c)': anemi$1
+  'haemo(globin|philia|rrhage)': hemo$1
+  oestrogen: estrogen
+  'foetus(es)?': fetus$1
+
+  # whilst, amongst, learnt, towards, afterwards
+  whilst: while
+  amongst: among
+  learnt: learned
+  '(to|after|back|on)wards': $1ward

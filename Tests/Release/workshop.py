@@ -240,7 +240,7 @@ def folder_sum(folder):
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 digest.update(chunk)
         line = digest.hexdigest().encode() + b"  "
-        # shasum marks a name with a backslash or a line break, and escapes both.
+        # `shasum` marks a name with a backslash or a line break, and escapes both.
         if b"\\" in encoded or b"\n" in encoded:
             line = b"\\" + line + encoded.replace(b"\\", b"\\\\").replace(b"\n", b"\\n")
         else:
@@ -259,7 +259,7 @@ def about(folder):
 
 
 def text_of(root, tag):
-    """An element's whole text, empty where there is none, as xmllint's string() gives it."""
+    """An element's whole text, empty where there is none, as returned by `string()` in `xmllint`."""
     element = root.find(tag) if root is not None else None
     return "" if element is None else "".join(element.itertext())
 
@@ -279,7 +279,7 @@ def game_version(places):
 
 def game_line(places):
     """The list's line for the game: its version, when Steam installed it, its build ID and the SHA-256 of its
-    Assembly-CSharp.dll."""
+    `Assembly-CSharp.dll`."""
     build = updated = ""
     if places.game_acf is not None:
         try:
@@ -860,7 +860,7 @@ RESULT_NAMES = {
 }
 
 
-# The answer to a subscription or an unsubscription: a 32-bit result, then the item's 64-bit ID, packed to 4 bytes, as
+# Subscribe and unsubscribe requests return a 32-bit result and the item's 64-bit ID, packed to 4 bytes, as
 # Steam's library lays it out on macOS and Linux.
 CALL_RESULT = struct.Struct("<iQ")
 
@@ -922,7 +922,7 @@ def shielded():
 
 
 def game_running():
-    """Whether RimWorld is running, by pgrep, which exits with 1 only when it finds none: any other answer stops."""
+    """Whether RimWorld is running, by `pgrep`, which exits with 1 only when it finds none: any other answer stops."""
     try:
         code = subprocess.run(
             ["pgrep", "-x", "RimWorld"], check=False, capture_output=True
@@ -1739,7 +1739,7 @@ def replace_files(changes):
 
 
 def put_back(done):
-    """Puts back the files replace_files replaced, (path, the text before, the text it wrote), last first, each once
+    """Puts back the files `replace_files` replaced, (path, the text before, the text it wrote), last first, each once
     it is checked again, right before, as it was written; returns those it couldn't, as one edited since."""
     left = []
     for path, old, new in reversed(done):
@@ -1783,7 +1783,7 @@ def valid_package_id(text):
 
 
 def release_of(text):
-    """A version as the game reads one in supportedVersions, as (1, 6) for "1.6": two whole numbers at least, of
+    """A version as the game reads one in `supportedVersions`, as (1, 6) for "1.6": two whole numbers at least, of
     which only the first two count; None for anything else."""
     parts = text.strip().split(".")
     if len(parts) < 2:
@@ -1836,7 +1836,7 @@ def dependencies(root, game):
                 break
     found = []
     for li in [] if element is None else element.findall("li"):
-        # As the game reads them: as written, so that it drops a packageId with spaces around it, but empty where
+        # As the game reads them: as written, so that it drops a `packageId` with spaces around it, but empty where
         # there's only whitespace, so that it drops a name or a URL of spaces too.
         package_id = as_loaded(li.findtext("packageId") or "")
         name = as_loaded(li.findtext("displayName") or "")
@@ -1936,7 +1936,7 @@ class Planner:
         self.fallbacks = {}
         self.requested = []
         self.checked = (
-            False  # whether base_mods and the group's mods were checked as installed
+            False  # whether `base_mods` and the group's mods were checked as installed
         )
         self.resolving = []  # (item, package ID lower-cased) of each mod whose dependencies are being worked out
         self.names = {}
@@ -1958,7 +1958,7 @@ class Planner:
         return {m.package_id.lower() for m in (*self.group_mods, *self.planned)}
 
     def listed(self):
-        """Each mod the settings name, with where: base_mods, then each group's."""
+        """Each mod the settings name, with where: `base_mods`, then each group's."""
         tests = self.proj.tests
         yield from (("tests.base_mods", m) for m in tests.base_mods)
         yield from ((f"group {g.name}", m) for g in tests.groups for m in g.mods)

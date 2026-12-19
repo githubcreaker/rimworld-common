@@ -1,6 +1,6 @@
 """Tests of xmlcheck.py, each on a mod written for it in a folder of its own. Copy this file with xmlcheck.py.
 
-python3 -m unittest discover -s <the folder holding both>
+`python3 -m unittest discover -s <the folder holding both>`
 """
 
 import contextlib

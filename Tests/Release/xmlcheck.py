@@ -10,7 +10,7 @@ From the repository's root:
     python3 xmlcheck.py [--mod DIR] [--version-file FILE ...] [PATH ...]
 
 With no PATH it checks every file git lists, committed or not, except those git ignores (every file under the current
-folder outside a git repository); with PATHs, the files and folders given. Every XML file must be well-formed, as must
+folder outside a git repository); with paths, the files and folders given. Every XML file must be well-formed, as must
 project files (.csproj, .props, .targets) and XSL. Each folder holding About/About.xml is a mod, and its files are
 checked by where they are, as the game reads them: About.xml, Manifest.xml, LoadFolders.xml, Keyed and DefInjected
 translations, Defs and Patches.
@@ -94,7 +94,7 @@ DEPENDENCY_ELEMENTS = {
     "steamWorkshopUrl",
     "alternativePackageIds",
 }
-# Manifest.xml is read by mod managers, such as Fluffy's Mod Manager, not by the game.
+# Manifest.xml is read by mod managers, such as Mod Manager by Fluffy, not by the game.
 MANIFEST_TEXT = {
     "identifier",
     "version",
@@ -117,7 +117,7 @@ VERSION_TAG = re.compile(r"v[0-9]+\.[0-9]+")
 CONTENT = ("Defs", "Patches", "Languages")
 # The attributes that make the game load a folder LoadFolders.xml lists only with other mods active, or not.
 CONDITIONS = ("IfModActive", "IfModActiveAll", "IfModNotActive")
-# Defs the game names itself when they have no defName, from another field: (that field, the name it makes).
+# Defs the game names itself when they have no `defName`, from another field: (that field, the name it makes).
 NAMED_BY = {
     "SongDef": ("clipPath", lambda value: re.split(r"[/\\]", value)[-1]),
     "ScatterableDef": ("texturePath", lambda value: "Scatterable_" + value),
@@ -271,7 +271,7 @@ def version_number(text):
 def folders_for(version, folders, entries):
     """The folders the game loads a mod's files from when it runs a version, as major.minor (None for none known),
     first the one whose files win: (folder, whether only other mods' being active or not makes it load). folders are
-    the mod's top folders; entries LoadFolders.xml's lists, as load_folder_entries gives them, empty without it.
+    the mod's top folders; entries LoadFolders.xml's lists, as `load_folder_entries` gives them, empty without it.
 
     With LoadFolders.xml the game takes the list of the newest version it gives up to the one it runs, even an
     empty one, then <default>; the last folder listed wins. Without one, or with neither, it loads the version's
@@ -661,7 +661,7 @@ class Checker:
     # ----- LoadFolders.xml, Defs, Patches
 
     def load_folders(self, path, root, prefix, files):
-        """Returns its lists, as load_folder_entries gives them."""
+        """Returns its lists, as `load_folder_entries` gives them."""
         if root.tag != "loadFolders":
             self.add(path, root.line, f"the root is <{root.tag}>, not <loadFolders>")
             return {}
@@ -692,7 +692,7 @@ class Checker:
         return load_folder_entries(root)
 
     def defs(self, path, root):
-        """Returns the Defs the file gives the game, as (type, defName, line), for the checks across files."""
+        """Returns the Defs the file gives the game, as `(type, defName, line)`, for the checks across files."""
         found = []
         if root.tag != "Defs":
             self.add(path, root.line, f"the root is <{root.tag}>, not <Defs>")
@@ -839,7 +839,7 @@ def read_order(relative):
 
 
 def duplicate_defs(found, version, folders, defs):
-    """Each defName given twice for one type of Def among the files the game loads from these folders."""
+    """Each `defName` given twice for one type of Def among the files the game loads from these folders."""
     seen = {}
     for path, entries in found.loaded(version, folders, defs).values():
         for tag, name, line in entries:
@@ -885,7 +885,7 @@ def translations(found, version, folders, keyed):
 
 
 def named_by(node):
-    """The name the game gives a Def with no defName, from another of its fields; "" when it takes it from a parent,
+    """The name the game gives a Def with no `defName`, from another of its fields; "" when it takes it from a parent,
     unknown here, and None when it gives none."""
     if node.tag not in NAMED_BY:
         return None
@@ -1157,7 +1157,7 @@ def mod_folders(files):
 
 
 def skipped_by_game(name, prefixes):
-    """Whether the game skips a file in a mod's Defs or Patches: one whose name starts with a dot, as macOS's ._
+    """Whether the game skips a file in a mod's Defs or Patches: one whose name starts with a dot, as macOS `._`
     files do."""
     parts = name.split("/")
     return (

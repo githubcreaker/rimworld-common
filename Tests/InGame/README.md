@@ -88,7 +88,7 @@ remove = { parent = "main", mods = ["$extras", "someone.mymodtests"] }
   generated `ModsConfig.xml` alone.
 - `ignore_workshop_duplicates = true` allows the specific startup error
   for two copies in the Workshop directory. This exception is off by default.
-- The runner checks mod order by default. Same Room Lovin’ uses
+- The runner checks mod order by default. Same Room Lovin' uses
   `check_mod_order = false` because the game can apply `loadAfter` to
   `-mod=`. The runner still compares all IDs including duplicates and
   records the actual order. Development builds allow compiler warnings.
@@ -116,7 +116,7 @@ Use `[MMTEST] SKIP <check name>: <reason>` for individual skipped checks.
 An explicit `FAIL` or a nonzero `failed=` or `errors=` total invalidates
 a passing summary in the default format.
 The alternate `log_format = "test"` reads the game's active mod list and
-counts individual `TEST` lines, as in Same Room Lovin’. It accepts
+counts individual `TEST` lines, as in Same Room Lovin'. It accepts
 `RESULT SKIP scenario=<name> : <reason>` for a skipped launch. Skipped
 launches block release qualification. Each launch needs one
 result. Multiple results would make the verdict ambiguous. A pass needs
@@ -136,7 +136,7 @@ beside the profile, even when planning. Define only the functions needed.
 | `finish(run)` | Produces reports after the launch loop. |
 
 See [Old Wounds](../../Examples/OldWounds/hooks.py) for coverage, screenshots,
-`--preview` and `--perf N`. [Same Room Lovin’](../../Examples/SameRoomLovin-Continued/hooks.py)
+`--preview` and `--perf N`. [Same Room Lovin'](../../Examples/SameRoomLovin-Continued/hooks.py)
 rejects startup errors locally and during qualification. Only later errors
 can satisfy its scenario expectations. The default policy warns locally
 about startup errors and blocks qualification.
@@ -203,8 +203,8 @@ temporarily moves matching installed mods aside, stages copies, uses separate
 save data, and restores the originals and both player logs on exit or a
 handled interruption. Keep other runners and the normal game closed.
 
-For compatibility with older scripts, the runner also locks Same Room
-Lovin’s persistent `.srl-ingame-tests.lock` file in Mods, logs and work.
+For compatibility with older scripts, the runner also locks the persistent
+`.srl-ingame-tests.lock` file used by Same Room Lovin' in Mods, logs and work.
 RimWorld skips regular files in Mods. The runner blocks the other two
 shell scripts with temporary `.mlrtest-lock` and `.owtest-lock` files in
 the install, logs and work directories. Kernel locks expire on exit.

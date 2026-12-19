@@ -202,7 +202,7 @@ def build(run):
 
 
 def flock(stack, folder, *, srl=False):
-    # Same Room Lovin' uses macOS lockf on a persistent file. Never unlink it:
+    # Same Room Lovin' uses macOS `lockf` on a persistent file. Never unlink it:
     # another process may already have opened the same inode.
     if srl:
         path = folder / ".srl-ingame-tests.lock"
@@ -218,7 +218,7 @@ def flock(stack, folder, *, srl=False):
 
 @contextmanager
 def legacy_guard(path):
-    """Block the shell runners' mkdir under our exclusive directory lock."""
+    """Block the shell runners' `mkdir` under our exclusive directory lock."""
     marker = b"rimworld-common legacy guard\n"
     if not exists(path):
         # Publish a complete file atomically. A killed common process leaves
@@ -308,7 +308,7 @@ def locked(run):
 @contextmanager
 def staged(run):
     parked = recovery.location(run) / "parked-mods"
-    # Park by the mod's own packageId, never by a reference to it in someone else's dependencies.
+    # Park by the mod's own `packageId`, never by a reference to it in someone else's dependencies.
     ids = {
         run.proj.config.package_id.lower(),
         *(pid.lower() for pid, _ in run.remote.values()),

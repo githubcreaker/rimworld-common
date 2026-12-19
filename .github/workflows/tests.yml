@@ -37,6 +37,8 @@ jobs:
       RUMDL_VERSION: 0.4.2
       ACTIONLINT_VERSION: 1.7.12
       ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+      VALE_VERSION: 3.32.0
+      VALE_SHA256: 2ef171fe912ba94b3d0c41460920140484704c78d5fcb21207b7279938124252
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,6 +55,24 @@ jobs:
         run: uvx "ty@$TY_VERSION" check .
       - name: Lint Markdown with rumdl
         run: uvx "rumdl@$RUMDL_VERSION" check .
+      - name: Install Vale
+        run: |-
+          dir="$RUNNER_TEMP/vale-bin"
+          mkdir -p "$dir"
+          archive="$RUNNER_TEMP/vale.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/vale-cli/vale/releases/download/v${VALE_VERSION}/vale_${VALE_VERSION}_Linux_64-bit.tar.gz"
+          printf '%s  %s\n' "$VALE_SHA256" "$archive" | sha256sum --check -
+          tar -xzf "$archive" -C "$dir" vale
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Test the Vale rules and wrapper
+        run: |-
+          vale --version
+          python3 -I -m unittest discover -s .vale/tests
+      - name: Check Markdown and straight quotes
+        run: python3 -I .vale/lint.py --only required
+      - name: Review Python comments and docstrings (informational)
+        run: python3 -I .vale/lint.py --only python
       - name: Lint shell scripts with ShellCheck
         run: git ls-files -z '*.sh' | xargs -0 shellcheck
       - name: Lint GitHub Actions workflows and mod templates

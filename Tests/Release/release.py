@@ -48,12 +48,12 @@ from typing import NoReturn
 
 try:
     import tomllib
-except ImportError:  # Python 3.10 or earlier, as macOS's own /usr/bin/python3
+except ImportError:  # Python 3.10 or earlier, such as the system Python on macOS
     sys.exit(
         f"release.py needs Python 3.11 or later; this is {platform.python_version()}"
     )
 
-# xmlcheck is beside this file; python3 -I would leave this folder off the path.
+# `xmlcheck` is beside this file; python3 -I would leave this folder off the path.
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import xmlcheck
@@ -124,9 +124,9 @@ def tag_name_problem(name):
 
 
 def package_id_problem(text, dependency=False):
-    """Why the game doesn't take text as a mod's packageId, or None, as ModMetaData.TryParsePackageId and
+    """Why the game doesn't take text as a mod's `packageId`, or None, as ModMetaData.TryParsePackageId and
     ModMetaData.ValidateDependencies judge it: 2 to 60 letters, digits and dots, read as written, with a dot but not
-    first or last, and never two in a row. A mod's own, unlike a dependency's, can't hold the word Ludeon, which the
+    first or last, and never two in a row. A mod's own, unlike a dependency's, can't hold the word `Ludeon`, which the
     game keeps for its own content. Tests/InGame/run.sh checks a mod's the same way."""
     if not all(c.isascii() and (c.isalnum() or c == ".") for c in text) or not 2 <= len(text) <= 60:  # fmt: skip
         return "it must be 2 to 60 letters, digits and dots, with nothing around them"
@@ -213,7 +213,7 @@ def tagged_commit(repo, tag):
 
 
 def repository_root():
-    """The mod is selected by the caller, independently of this tool’s checkout."""
+    """The mod is selected by the caller, independently of this tool's checkout."""
     done = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
         check=False,
@@ -794,7 +794,7 @@ def mod_files(repo, commit, folder):
 
 
 def package_files(files):
-    """The files the download holds, from mod_files: all but the Workshop ID."""
+    """The files the download holds, from `mod_files`: all but the Workshop ID."""
     return {
         path: content for path, (_, content) in files.items() if path != WORKSHOP_ID
     }
@@ -900,7 +900,7 @@ def attribute_problems(root):
 
 
 def items(element, where):
-    """A list's items, and the values inside them, as (element, role, where) for attribute_problems."""
+    """A list's items, and the values inside them, as (element, role, where) for `attribute_problems`."""
     found = []
     for item in element:
         name = (item.findtext("packageId") or item.text or "").strip()
@@ -927,7 +927,7 @@ def effective(root, tag, version):
 
 
 def loaded_folders(files, version):
-    """The mod's folders the game always loads for a version, by xmlcheck's rules: those its LoadFolders.xml lists,
+    """The mod's folders the game always loads for a version, according to `xmlcheck`. Use the folders in `LoadFolders.xml`,
     or else the version's folder or the nearest one, Common and the mod's own folder ("")."""
     entries = {}
     name = next(
@@ -1301,7 +1301,7 @@ def lint_problems(config, source_dir):
 
 def checkout_problems(config, source, files):
     """The mod's files must be in the checkout as git stores them: the checks read the checkout, and the download
-    is made of what git stores. A Git filter, as Git LFS's, an eol, text or ident attribute, or core.autocrlf would
+    is made of what git stores. A Git filter such as Git LFS, the `eol`, `text` or `ident` attribute, or `core.autocrlf` could
     make them differ."""
     problems = []
     for path, (mode, content) in sorted(files.items()):
@@ -1422,7 +1422,7 @@ def managed_dir(rimworld):
 
 
 def build_command(config, rimworld, harmony):
-    """release.toml's build command, with {rimworld}, {managed} (the game's DLLs), {harmony} and {python} filled in."""
+    """release.toml's build command, with `{rimworld}`, `{managed}` (the game's DLLs), `{harmony}` and `{python}` filled in."""
     assert config.build is not None
     return expand(
         config.build.command,
@@ -1528,10 +1528,10 @@ def path_problem(path):
 
 
 def zip_problems(data, inventory, top):
-    """Every entry a plain file under the one top folder, none twice or clashing, and the files those inventoried."""
+    """Check for plain, uncompressed files under one top folder and compare them with the inventory."""
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
-    except zipfile.BadZipFile as e:
+    except (zipfile.BadZipFile, NotImplementedError, ValueError) as e:
         return [f"the ZIP can't be read: {e}"]
     problems = []
     with archive:
@@ -1569,6 +1569,11 @@ def zip_problems(data, inventory, top):
             if info.flag_bits & 1:
                 problems.append(f"the ZIP's entry {name} is encrypted")
                 continue
+            if info.compress_type != zipfile.ZIP_STORED:
+                problems.append(
+                    f"the ZIP's entry {name} is compressed. Release files must be stored uncompressed"
+                )
+                continue
             key = unicodedata.normalize("NFC", name).casefold()
             if key in seen:
                 problems.append(
@@ -1579,7 +1584,7 @@ def zip_problems(data, inventory, top):
             # Reading the full entry checks its CRC after we've ruled out encryption.
             try:
                 content = archive.read(info)
-            except (zipfile.BadZipFile, EOFError, NotImplementedError) as e:
+            except (zipfile.BadZipFile, EOFError, NotImplementedError, ValueError) as e:
                 problems.append(f"can't read the ZIP's entry {name}: {e}")
                 continue
             found[name[len(top) + 1 :]] = (len(content), sha256(content))
@@ -1603,7 +1608,7 @@ def inventory_problems(found, inventory, where):
 
 
 def extract(data, dest):
-    """Writes the ZIP's files, checked by zip_problems first, into a folder that must not exist yet."""
+    """Extract the files checked by `zip_problems` into a folder that must not exist yet."""
     dest = Path(dest)
     dest.mkdir(parents=True)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -1627,7 +1632,7 @@ def folder_files(folder):
 
 
 def folder_inventory(folder):
-    """The inventory of a folder's files, as inventory_text gives it; fails on a link or anything but a file."""
+    """The inventory of a folder's files, as `inventory_text` gives it; fails on a link or anything but a file."""
     return inventory_text(folder_files(folder))
 
 
@@ -1742,7 +1747,7 @@ def contradictions(
         )
     elif scenario not in tests.without_mod and package_id.lower() not in loaded:
         found.append(f"without the mod, {package_id}, among the mods loaded")
-    # The game's expansions, by their package IDs, as ludeon.rimworld.biotech.
+    # The game's expansions, by their package IDs, as `ludeon.rimworld.biotech`.
     expansions = {m for m in loaded if m.startswith("ludeon.rimworld.")}
     wanted = {f"ludeon.rimworld.{e.lower()}" for e in tests.configs.get(config, ())}
     if expansions != wanted:
