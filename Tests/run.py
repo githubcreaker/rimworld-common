@@ -73,7 +73,7 @@ def main(argv=None):
             import smoke
 
             return smoke.main(args.args)
-        config = release.read_config(Path.cwd(), release.SETTINGS)
+        config = release.read_config(Path.cwd())
         if args.command == "xml":
             options = ["--mod", config.folder]
             if config.build:

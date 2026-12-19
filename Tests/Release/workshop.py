@@ -501,7 +501,7 @@ class Project:
 
 def project(root=None):
     root = release.repository_root() if root is None else Path(root)
-    relative = release.config_path(root)
+    relative = release.SETTINGS
     path = root / relative
     try:
         text = path.read_bytes().decode("utf-8")

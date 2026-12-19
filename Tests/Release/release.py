@@ -53,14 +53,14 @@ except ImportError:  # Python 3.10 or earlier, such as the system Python on macO
         f"release.py needs Python 3.11 or later; this is {platform.python_version()}"
     )
 
-# `xmlcheck` is beside this file; python3 -I would leave this folder off the path.
+# The pinned launcher also runs this module directly with python3 -I.
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import bootstrap
 import xmlcheck
+from bootstrap import LOCK, pin_text
 
-CONFIG = "release.toml"
 SETTINGS = "Tests/Release/release.toml"
-LOCK = "Tests/Release/common.sha256"
 COMMON = HERE.parent
 RIMWORLD_VERSION = "1.7"
 HARMONY_DLL = f"{RIMWORLD_VERSION}/Assemblies/0Harmony.dll"
@@ -75,8 +75,6 @@ NAMED_FILES = (
     WORKSHOP_ID,
     "LoadFolders.xml",
 )
-# The tool's own files, whose copies in the commit checked must be those that run.
-TOOL_FILES = ("release.py", "xmlcheck.py")
 REPORT = "release-report.json"
 INVENTORY = "inventory.txt"
 MOD_FIELDS = ("package_id", "source", "version", "updated", "steam_version", "sha256")
@@ -335,7 +333,7 @@ class Config:
         )
 
 
-def load_config(text, where=CONFIG):
+def load_config(text, where=Path(SETTINGS).name):
     """The settings in release.toml's text; fails on one missing, of the wrong type, or that this tool doesn't know."""
     try:
         data = tomllib.loads(text)
@@ -643,24 +641,8 @@ def load_config(text, where=CONFIG):
     )
 
 
-def config_path(root):
-    """Where release.toml is, from the repository's root."""
-    if embedded(root):
-        return (HERE / CONFIG).relative_to(root).as_posix()
-    return SETTINGS
-
-
-def embedded(root):
-    """Also support a mod that still vendors the two scripts beside its settings."""
-    return HERE.is_relative_to(root) and (HERE / CONFIG).is_file()
-
-
 def common_hashes(common=COMMON):
     """Executable files in the shared toolchain. Mod-specific inputs belong to the mod commit."""
-    # Keep the standalone mod launcher and release checks on the same format.
-    # Embedded copies of release.py have no shared pin or launcher.
-    import bootstrap
-
     return bootstrap.common_hashes(common)
 
 
@@ -672,12 +654,6 @@ def common_revision(common=COMMON):
         return git_text(root, "rev-parse", "--verify", "HEAD^{commit}")
     except Failure:
         return None
-
-
-def pin_text(revision, hashes):
-    import bootstrap
-
-    return bootstrap.pin_text(revision, hashes)
 
 
 def fingerprint(common=COMMON):
@@ -699,13 +675,13 @@ def fingerprint(common=COMMON):
     return pin_text(revision, hashes)
 
 
-def read_config(source_dir, relative):
-    path = Path(source_dir) / relative
+def read_config(source_dir):
+    path = Path(source_dir) / SETTINGS
     if not path.exists():
         raise Failure(
-            f"there is no {relative}; RELEASE.md, beside release.py, says what it holds"
+            f"there is no {SETTINGS}; RELEASE.md, beside release.py, says what it holds"
         )
-    return load_config(path.read_text(encoding="utf-8"), relative)
+    return load_config(path.read_text(encoding="utf-8"), SETTINGS)
 
 
 # ----- The source
@@ -1330,52 +1306,27 @@ def checkout_problems(config, source, files):
     return problems
 
 
-def tool_problems(source, root):
-    """Compare the shared revision and its hashes, or the original embedded scripts."""
-    if not embedded(root):
-        pin = source.dir / LOCK
-        if not pin.exists() and not pin.is_symlink():
-            say(
-                f"Note: no {LOCK} in this revision. An unpinned run cannot qualify for publishing."
-            )
-            return []
-        try:
-            expected = fingerprint().encode()
-        except Failure as e:
-            return [str(e)]
-        if (
-            pin.is_symlink()
-            or pin.read_bytes() != expected
-            or git(source.dir, "show", f"{source.commit}:{LOCK}") != expected
-        ):
-            return [
-                f"{LOCK} differs from the shared tools. Use the matching checkout or review and update the pin."
-            ]
+def pin_problems(source):
+    """Check the mod's pin against the running tools and the selected commit."""
+    pin = source.dir / LOCK
+    if not pin.exists() and not pin.is_symlink():
+        say(
+            f"Note: no {LOCK} in this revision. An unpinned run cannot qualify for publishing."
+        )
         return []
-    problems = []
-    for name in TOOL_FILES:
-        relative = (HERE / name).relative_to(root).as_posix()
-        committed = Path(source.dir) / relative
-        if not committed.is_file():
-            problems.append(
-                f"the commit checked has no {relative}, which checks it here"
-            )
-        elif committed.read_bytes() != (HERE / name).read_bytes():
-            problems.append(
-                f"{relative} isn't the one the commit checked has, so the checks would be those of another tool:"
-                " commit it, or check the working tree with --worktree"
-            )
-    return problems
-
-
-def tool_hashes(root):
-    """The SHA-256 of each of the tool's files that ran, by path from the repository's root, for the report."""
-    if not embedded(root):
-        return common_hashes()
-    return {
-        (HERE / name).relative_to(root).as_posix(): sha256((HERE / name).read_bytes())
-        for name in TOOL_FILES
-    }
+    try:
+        expected = fingerprint().encode()
+    except Failure as e:
+        return [str(e)]
+    if (
+        pin.is_symlink()
+        or pin.read_bytes() != expected
+        or git(source.dir, "show", f"{source.commit}:{LOCK}") != expected
+    ):
+        return [
+            f"{LOCK} differs from the shared tools. Use the matching checkout or review and update the pin."
+        ]
+    return []
 
 
 def check_source(config, source, root, need_tag):
@@ -1985,11 +1936,11 @@ def command_check(args):
     root = repository_root()
     with tempfile.TemporaryDirectory(prefix="release-check-") as temp:
         source = prepare_source(args, Path(temp) / "source", root)
-        config = read_config(source.dir, config_path(root))
+        config = read_config(source.dir)
         say(
             f"Checking {config.package}, {'a snapshot of the working tree' if source.snapshot else source.commit}"
         )
-        problems = tool_problems(source, root)
+        problems = pin_problems(source)
         version, found = check_source(config, source, root, need_tag=False)
         problems += found
     report_problems(problems)
@@ -2027,7 +1978,7 @@ def command_qualify(args):
     harmony = Path(os.environ.get("HARMONY_DIR", workshop / "2009463077")).resolve()
 
     source = prepare_source(args, out / "source", root)
-    config = read_config(source.dir, config_path(root))
+    config = read_config(source.dir)
     tests = config.tests
     all_groups = tests.groups if tests else ()
     unknown = set(args.only or ()) - {g.name for g in all_groups}
@@ -2047,12 +1998,11 @@ def command_qualify(args):
         "commit": source.commit,
         "snapshot": source.snapshot,
         "config": config.where,
-        "tool_sha256": tool_hashes(root),
+        "common_commit": common_revision(),
+        "tool_sha256": common_hashes(),
         "environment": game_environment(rimworld, harmony, root),
         "manual_checks": manual_checks,
     }
-    if not embedded(root):
-        report["common_commit"] = common_revision()
     problems = []
     ran = []
 
@@ -2062,14 +2012,13 @@ def command_qualify(args):
             say(f"\nStopped: {stopped}")
         missing = [g.name for g in all_groups if g.name not in ran]
         reasons = list(problems)
-        if not embedded(root):
-            if not (source.dir / LOCK).is_file():
-                reasons.append(f"the commit has no {LOCK} pin for rimworld-common")
-            if (
-                common_revision() != report["common_commit"]
-                or common_hashes() != report["tool_sha256"]
-            ):
-                reasons.append("the shared tools changed during qualification")
+        if not (source.dir / LOCK).is_file():
+            reasons.append(f"the commit has no {LOCK} pin for rimworld-common")
+        if (
+            common_revision() != report["common_commit"]
+            or common_hashes() != report["tool_sha256"]
+        ):
+            reasons.append("the shared tools changed during qualification")
         if source.snapshot:
             reasons.append(
                 "a snapshot of the working tree, not a commit, was qualified"
@@ -2099,7 +2048,7 @@ def command_qualify(args):
         return 0
 
     say("\n=== Checks")
-    found = tool_problems(source, root)
+    found = pin_problems(source)
     version, more = check_source(config, source, root, need_tag=False)
     found += more
     problems += found
@@ -2343,10 +2292,9 @@ def command_verify(args):
     ):
         raise Failure(f"{path} has invalid manual checks: expected a list of strings")
     problems += tag_problems(root, tag, commit, False, True)
-    relative = config_path(root)
     try:
         config = load_config(
-            git(root, "show", f"{commit}:{relative}").decode(), relative
+            git(root, "show", f"{commit}:{SETTINGS}").decode(), SETTINGS
         )
     except Failure as e:
         raise Failure(
@@ -2355,7 +2303,7 @@ def command_verify(args):
     manual_checks = config.checklist()
     if reported_checks != manual_checks:
         problems.append(
-            f"the report's manual checks differ from those required by {relative} at {commit}"
+            f"the report's manual checks differ from those required by {SETTINGS} at {commit}"
         )
     # Check the version before using it in a download path. Read the same
     # committed files for both the version and the inventory comparison.
@@ -2404,7 +2352,7 @@ def command_verify(args):
         problems.append(
             "the report doesn't record the tool that qualified the candidate"
         )
-    elif not embedded(root):
+    else:
         try:
             pin = git(root, "show", f"{commit}:{LOCK}")
         except Failure:
@@ -2416,19 +2364,6 @@ def command_verify(args):
             or pin != pin_text(revision, hashes).encode()
         ):
             problems.append(f"the tools in the report don't match {LOCK} at {commit}")
-    else:
-        expected = {(HERE / name).relative_to(root).as_posix() for name in TOOL_FILES}
-        if set(hashes) != expected:
-            problems.append(
-                "the report doesn't record exactly the tools that qualified the candidate"
-            )
-        for relative in expected:
-            if hashes.get(relative) != sha256(
-                git(root, "show", f"{commit}:{relative}")
-            ):
-                problems.append(
-                    f"{relative}, as it qualified the candidate, isn't the one at {commit}"
-                )
     inventory = read_file(out / INVENTORY, "the inventory").decode(
         "utf-8", errors="replace"
     )

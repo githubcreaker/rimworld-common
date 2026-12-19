@@ -379,9 +379,15 @@ sys.exit(int(mode == "failed"))
     def test_missing_pin_cannot_publish(self):
         self.prepare(None)
         done = self.cli("qualify", "--out", str(self.out))
-        self.assertEqual(done.returncode, 1, done.stdout)
-        self.assertFalse(
-            json.loads((self.out / release.REPORT).read_text())["eligible"]
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        report = json.loads((self.out / release.REPORT).read_text())
+        self.assertEqual(report["config"], release.SETTINGS)
+        self.assertEqual(report["common_commit"], self.revision)
+        self.assertEqual(report["tool_sha256"], release.common_hashes())
+        self.assertFalse(report["eligible"])
+        self.assertEqual(
+            report["not_eligible_because"],
+            [f"the commit has no {release.LOCK} pin for rimworld-common"],
         )
 
     def test_worktree_pin_selection_matches_the_files_in_a_snapshot(self):
