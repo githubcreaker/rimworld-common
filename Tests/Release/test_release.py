@@ -175,6 +175,18 @@ def repository(folder, files):
     return git(folder, "rev-parse", "HEAD")
 
 
+def common_checkout(common):
+    """Commit the current tool sources in a disposable shared repository."""
+    common.mkdir(parents=True)
+    return repository(
+        common,
+        {
+            f"Tests/{name}": (release.COMMON / name).read_bytes()
+            for name in release.common_hashes()
+        },
+    )
+
+
 class Settings(unittest.TestCase):
     def failure(self, text):
         with self.assertRaises(release.Failure) as caught:
@@ -1709,6 +1721,50 @@ class Outcomes(unittest.TestCase):
         )
 
 
+class SharedRelease:
+    """A mod that launches its pinned tools from a sibling checkout, entirely offline."""
+
+    def __init__(self, temp, settings, files):
+        self.root = Path(temp).resolve() / "bootstrap fixtures"
+        common = self.root / "rimworld-common"
+        self.revision = common_checkout(common)
+        self.repo = self.root / "Example mod"
+        self.repo.mkdir()
+        self.cache = self.root / "cache"
+        self.out = self.root / "out"
+        # Keep clones of these exact sources separate from historical pins.
+        self.clones = self.root / "current-release"
+        self.clones.mkdir()
+        self.commit = repository(
+            self.repo,
+            {
+                "Tests/run.py": (common / "Tests/Release/bootstrap.py").read_bytes(),
+                release.LOCK: release.fingerprint(common / "Tests").encode(),
+                release.SETTINGS: (settings + DECLARATIONS).encode(),
+                "Example/About/About.xml": ABOUT.format(version="1.0.0").encode(),
+                "CHANGELOG.md": b"# Changelog\n\n## 1.0.0\n\n- First.\n",
+                **files,
+            },
+        )
+
+    def run(self, *args, **env):
+        return subprocess.run(
+            [sys.executable, "-I", "Tests/run.py", "release", *args],
+            cwd=self.repo,
+            env=dict(
+                os.environ,
+                GIT_ALLOW_PROTOCOL="file",
+                RIMWORLD_COMMON_CACHE=str(self.cache),
+                RIMWORLD_DIR=str(self.root / "no-game"),
+                TMPDIR=str(self.clones),
+                **env,
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+
 class TestGroups(unittest.TestCase):
     """Test groups for `qualify`, run by a runner that only says what it was given and exits as FAKE_EXIT says."""
 
@@ -1737,33 +1793,16 @@ configs = ["core"]
 
     def qualify(self, status):
         with tempfile.TemporaryDirectory() as temp:
-            repo = Path(temp).resolve() / "repo"
-            repo.mkdir()
-            tools = {f"Tools/Release/{n}": (HERE / n).read_bytes() for n in ("release.py", "xmlcheck.py")}  # fmt: skip
-            repository(
-                repo,
-                {
-                    **tools,
-                    "Tools/Release/release.toml": (
-                        MINIMAL + DECLARATIONS + self.TESTS
-                    ).encode(),
-                    "Tests/run.sh": self.RUNNER.encode(),
-                    "Example/About/About.xml": ABOUT.format(version="1.0.0").encode(),
-                    "CHANGELOG.md": b"# Changelog\n\n## 1.0.0\n\n- First.\n",
-                },
+            fixture = SharedRelease(
+                temp, MINIMAL + self.TESTS, {"Tests/run.sh": self.RUNNER.encode()}
             )
-            out = Path(temp) / "out"
-            env = dict(
-                os.environ,
-                RIMWORLD_DIR=str(Path(temp) / "no-game"),
-                FAKE_EXIT=str(status),
-            )
-            done = subprocess.run(
-                [sys.executable, "Tools/Release/release.py", "qualify", "--out", str(out)],
-                cwd=repo, env=env, capture_output=True, text=True, check=False,
-            )  # fmt: skip
-            report = json.loads((out / "release-report.json").read_text())
-        return done, report["tests"]
+            done = fixture.run("qualify", "--out", fixture.out, FAKE_EXIT=str(status))
+            path = fixture.out / release.REPORT
+            self.assertTrue(path.is_file(), done.stdout + done.stderr)
+            report = json.loads(path.read_text())
+            self.assertEqual(report["common_commit"], fixture.revision)
+            self.assertFalse(report["eligible"])
+            return done, report["tests"]
 
     def check_packaging_failure(self, reason):
         """Qualify a real source commit, failing only the packaging step."""
@@ -1843,46 +1882,28 @@ configs = ["core"]
 
 
 class Publishing(unittest.TestCase):
-    """qualify, then verify, run as commands on a repository of a mod without code or tests, as the tool is copied
-    into one."""
+    """Qualify a data-only mod once and verify each candidate through its launcher."""
 
     @classmethod
     def setUpClass(cls):
-        cls.temp = tempfile.TemporaryDirectory()
-        cls.repo = Path(cls.temp.name).resolve() / "repo"
-        cls.repo.mkdir()
-        tools = {
-            f"Tools/Release/{name}": (HERE / name).read_bytes()
-            for name in ("release.py", "xmlcheck.py")
-        }
-        settings = MINIMAL.replace('["About/About.xml"]', '["About/About.xml", "About/Preview.png"]') + DECLARATIONS  # fmt: skip
-        cls.commit = repository(
-            cls.repo,
-            {
-                **tools,
-                "Tools/Release/release.toml": settings.encode(),
-                "Example/About/About.xml": ABOUT.format(version="1.0.0").encode(),
-                "Example/About/Preview.png": b"png",
-                "CHANGELOG.md": b"# Changelog\n\n## 1.0.0\n\n- First.\n",
-            },
+        temp = cls.enterClassContext(tempfile.TemporaryDirectory())
+        settings = MINIMAL.replace(
+            '["About/About.xml"]', '["About/About.xml", "About/Preview.png"]'
         )
-        cls.out = cls.repo.parent / "out"
-        cls.report = cls.out / "release-report.json"
+        cls.fixture = SharedRelease(
+            temp, settings, {"Example/About/Preview.png": b"png"}
+        )
+        cls.repo = cls.fixture.repo
+        cls.commit = cls.fixture.commit
+        cls.out = cls.fixture.out
+        cls.report = cls.out / release.REPORT
         done = cls.run_tool("qualify", "--out", str(cls.out))
-        assert done.returncode == 0, done.stdout
+        assert done.returncode == 0, done.stdout + done.stderr
         cls.extracted = cls.out / "extracted" / "Example"
 
     @classmethod
-    def tearDownClass(cls):
-        cls.temp.cleanup()
-
-    @classmethod
     def run_tool(cls, *args):
-        env = dict(os.environ, RIMWORLD_DIR=str(Path(cls.temp.name) / "no-game"))
-        return subprocess.run(
-            [sys.executable, "Tools/Release/release.py", *args],
-            cwd=cls.repo, env=env, capture_output=True, text=True, check=False,
-        )  # fmt: skip
+        return cls.fixture.run(*args)
 
     def verify(self, *more):
         done = self.run_tool("verify", "--report", str(self.report), *more)
@@ -1902,20 +1923,29 @@ class Publishing(unittest.TestCase):
             ("v1.0.0", None, None),
         )
         self.assertEqual(sorted(p.name for p in self.extracted.rglob("*")), ["About", "About.xml", "Preview.png"])  # fmt: skip
-        tools = {f"Tools/Release/{n}": release.sha256((HERE / n).read_bytes()) for n in ("release.py", "xmlcheck.py")}  # fmt: skip
-        self.assertEqual(report["tool_sha256"], tools)
+        self.assertEqual(report["commit"], self.commit)
+        self.assertEqual(report["config"], release.SETTINGS)
+        self.assertEqual(report["common_commit"], self.fixture.revision)
+        self.assertEqual(report["tool_sha256"], release.common_hashes())
+        for name in ("release.py", "xmlcheck.py"):
+            self.assertEqual(
+                report["tool_sha256"][f"Release/{name}"],
+                release.sha256((HERE / name).read_bytes()),
+            )
+        self.assertEqual(
+            release.pin_text(report["common_commit"], report["tool_sha256"]).encode(),
+            release.git(self.repo, "show", f"{self.commit}:{release.LOCK}"),
+        )
 
-    def test_a_tool_not_the_commit_s(self):
-        tool = self.repo / "Tools/Release/xmlcheck.py"
+    def test_check_rejects_a_tool_changed_in_the_pinned_checkout(self):
+        tool = self.fixture.cache / self.fixture.revision / "Tests/Release/xmlcheck.py"
         original = tool.read_bytes()
         try:
             tool.write_bytes(original + b"\n# changed\n")
             done = self.run_tool("check")
-            self.assertEqual(done.returncode, 1, done.stdout)
-            self.assertIn(
-                "Tools/Release/xmlcheck.py isn't the one the commit checked has",
-                done.stdout,
-            )
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn("Wrong revision or local changes", done.stderr)
+            self.assertNotIn("PASSED:", done.stdout)
         finally:
             tool.write_bytes(original)
         self.assertEqual(self.run_tool("check").returncode, 0)
@@ -1924,20 +1954,49 @@ class Publishing(unittest.TestCase):
         self.tag("-a", "-m", "Example 1.0.0")
         report = json.loads(self.report.read_text())
         changed = self.out / "changed-report.json"
-        report["tool_sha256"]["Tools/Release/release.py"] = "0" * 64
+        report["tool_sha256"]["Release/release.py"] = "0" * 64
         changed.write_text(json.dumps(report))
         done = self.run_tool("verify", "--report", str(changed))
         self.assertEqual(done.returncode, 1)
-        self.assertIn(f"Tools/Release/release.py, as it qualified the candidate, isn't the one at {self.commit}", done.stdout)  # fmt: skip
+        self.assertIn(
+            f"the tools in the report don't match {release.LOCK} at {self.commit}",
+            done.stdout,
+        )
+        self.assertNotIn("PASSED:", done.stdout)
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_verifier_rejects_reports_that_cannot_select_a_pin(self):
+        # The launcher rejects these reports before it can call the verifier.
+        report = json.loads(self.report.read_text())
+        path = self.out / "invalid-source.json"
+        for data, expected, reason in (
+            ([], 2, "isn't a report qualify wrote"),
+            (dict(report, commit=None), 2, "names no commit, tag or version"),
+            (
+                dict(report, snapshot=True),
+                1,
+                "working-tree snapshot cannot be verified",
+            ),
+        ):
+            with (
+                self.subTest(reason=reason),
+                patch.object(release, "repository_root", return_value=self.repo),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                path.write_text(json.dumps(data))
+                status = release.main(["verify", "--report", str(path)])
+                self.assertEqual(status, expected, output.getvalue())
+                self.assertIn(reason, output.getvalue())
+                self.assertNotIn("PASSED:", output.getvalue())
 
     def test_verify_without_its_files(self):
         for name, text, message in (
             ("none.json", None, "can't read the report"),
             ("bad.json", "{", "isn't a report qualify wrote"),
-            ("list.json", "[]", "isn't a report qualify wrote"),
+            ("list.json", "[]", "does not name a full mod commit"),
         ):
             with self.subTest(name):
-                path = Path(self.temp.name) / name
+                path = self.fixture.root / name
                 if text is not None:
                     path.write_text(text)
                 done = self.run_tool("verify", "--report", str(path))
@@ -1960,7 +2019,7 @@ class Publishing(unittest.TestCase):
             moved.rename(inventory)
 
     def test_an_out_folder_qualify_can_t_use(self):
-        a_file = Path(self.temp.name) / "a-file"
+        a_file = self.fixture.root / "a-file"
         a_file.write_text("x")
         cases = [(str(a_file), "isn't a folder")]
         upper = Path(str(self.repo).upper())
@@ -1987,7 +2046,7 @@ class Publishing(unittest.TestCase):
         self.assertEqual(archived.read_text(), "previous result")
 
     def test_a_run_without_the_game_is_never_eligible(self):
-        out = Path(self.temp.name) / "no-game"
+        out = self.fixture.root / "without-game"
         done = self.run_tool("qualify", "--no-game", "--out", str(out))
         self.assertEqual(done.returncode, 1, done.stdout)
         report = json.loads((out / release.REPORT).read_text())
@@ -2012,7 +2071,6 @@ class Publishing(unittest.TestCase):
             {"eligible": 1},
             {"eligible": False},
             {"problems": ["failed test"]},
-            {"snapshot": True},
             {"not_eligible_because": None},
             {"workshop_id": "111"},
             {"package": dict(report["package"], zip="wrong.zip")},
@@ -2029,14 +2087,19 @@ class Publishing(unittest.TestCase):
         report = json.loads(self.report.read_text())
         path = self.out / "invalid-evidence.json"
         for change, status, reason in (
-            ({"commit": None}, 2, "names no commit, tag or version"),
+            ({"snapshot": True}, 2, "Cannot verify a working-tree snapshot"),
+            ({"commit": None}, 2, "does not name a full mod commit"),
             ({"version": 123}, 2, "commit, tag or version"),
             ({"tests": {}}, 1, "unexpected test groups"),
-            ({"tool_sha256": {"release.py": "bad"}}, 1, "doesn't record the tool"),
+            (
+                {"tool_sha256": {"Release/release.py": "bad"}},
+                1,
+                "doesn't record the tool",
+            ),
             (
                 {"tool_sha256": {**report["tool_sha256"], "extra": "0" * 64}},
                 1,
-                "doesn't record exactly the tools",
+                f"the tools in the report don't match {release.LOCK}",
             ),
             ({"package": None}, 2, "invalid package"),
             ({"manual_checks": None}, 2, "invalid manual checks"),
@@ -2265,7 +2328,7 @@ class Publishing(unittest.TestCase):
 
     def test_verify_checks_the_folder_to_upload(self):
         self.tag("-a", "-m", "Example 1.0.0")
-        staging = Path(self.temp.name) / "Mods" / "Example"
+        staging = self.fixture.root / "Mods" / "Example"
         shutil.copytree(self.extracted, staging)
         try:
             self.assertEqual(self.verify("--staging", str(staging))[0], 0)

@@ -229,7 +229,8 @@ full report. There is no minimum score, and the job is informational.
 
 The report covers Python in `Tests/`, excluding unit tests and the stand-in
 game. It counts subprocesses and maps the CLI tests' temporary tool copies
-back to their sources. The launcher's detached clones are excluded because
-they can run older revisions. Each mod owns its hooks and their tests.
-Mod-local tests, integration runs and real game sessions do not contribute
-to the shared coverage numbers.
+back to their sources. The release tests pin a temporary mod to a local
+copy of the current tools. Coverage includes those launches and excludes
+other detached clones that can run older revisions. Each mod owns its
+hooks and their tests. Mod-local tests, integration runs and real game
+sessions do not contribute to the shared coverage numbers.

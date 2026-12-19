@@ -10,19 +10,18 @@ omit =
     */test_*.py
     */__init__.py
     */fake_game.py
-    # The launcher's detached clones can contain older pinned revisions.
-    */rimworld-common-*/common/Tests/*
 
 [paths]
 common =
     Tests
-    */common/Tests
     */rimworld-common/Tests
-vendored =
-    Tests/Release
-    */Tools/Release
+    */current-release/rimworld-common-*/common/Tests
 
 [report]
+# Only the release fixture above always pins the current tool sources.
+# Exclude other detached clones after combining the known copies.
+omit =
+    */rimworld-common-*/common/Tests/*
 # Include unimported scripts in folders without __init__.py.
 include_namespace_packages = True
 precision = 1

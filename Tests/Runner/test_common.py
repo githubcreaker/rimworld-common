@@ -31,7 +31,7 @@ import session
 import smoke
 import validate
 import workshop
-from test_release import ABOUT, DECLARATIONS, MINIMAL, git, repository
+from test_release import ABOUT, DECLARATIONS, MINIMAL, common_checkout, git, repository
 
 SETTINGS = """
 [mod]
@@ -128,15 +128,8 @@ class External(unittest.TestCase):
         self.root.mkdir()
         self.out = self.root.parent / "output"
         self.cache = self.root.parent / "shared cache"
-        self.common = self.root.parent / "common"
-        self.common.mkdir()
-        self.revision = repository(
-            self.common,
-            {
-                f"Tests/{name}": (HERE / name).read_bytes()
-                for name in release.common_hashes()
-            },
-        )
+        self.common = self.root.parent / "rimworld-common"
+        self.revision = common_checkout(self.common)
         self.tool = self.common / "Tests/run.py"
         self.pin = subprocess.check_output(
             [sys.executable, "-I", self.tool, "fingerprint"]

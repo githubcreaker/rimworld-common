@@ -13,7 +13,7 @@ TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "Release"))
 import bootstrap
 import release
-from test_release import ABOUT, DECLARATIONS, MINIMAL, git, repository
+from test_release import ABOUT, DECLARATIONS, MINIMAL, common_checkout, git, repository
 
 
 class Checkout(unittest.TestCase):
@@ -22,11 +22,7 @@ class Checkout(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve() / "bootstrap fixtures"
         self.common = self.root / "rimworld-common"
-        self.common.mkdir(parents=True)
-        self.revision = repository(
-            self.common,
-            {f"Tests/{p}": (TESTS / p).read_bytes() for p in release.common_hashes()},
-        )
+        self.revision = common_checkout(self.common)
         self.tool = self.common / "Tests/run.py"
         self.pin = release.fingerprint(self.common / "Tests").encode()
         self.mod = self.make_mod("First mod")
