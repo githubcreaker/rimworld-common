@@ -1904,18 +1904,9 @@ def run_group(tests, source, group, mods, out, package, inventory, env):
     say(f"\n=== Tests: {group.name}")
     with open(work / "run.txt", "w", encoding="utf-8", buffering=1) as log:
         try:
-            process = subprocess.Popen(
-                args, cwd=source.dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                errors="replace",
-            )  # fmt: skip
+            status = bootstrap.run_tool(args, cwd=source.dir, env=env, log=log)
         except FileNotFoundError:
             return None, work / "results"
-        assert process.stdout is not None  # stdout=PIPE
-        for line in process.stdout:
-            log.write(line)
-            sys.stdout.write(line)
-            sys.stdout.flush()
-        status = process.wait()
     return status, work / "results"
 
 
@@ -2142,6 +2133,9 @@ def command_qualify(args):
                 entry["exit"], results = run_group(
                     tests, source, group, mods, out, package, out / INVENTORY, env
                 )
+                if entry["exit"] in bootstrap.STOP_CODES:
+                    say(f"Stopped during test group {group.name}.")
+                    return entry["exit"]
                 if entry["exit"] is None:
                     found.append(
                         f"{group.name}: the test runner, {tests.runner[0]}, wasn't found"
@@ -2475,6 +2469,8 @@ def main(argv=None, *, launcher=None):
             "qualify": command_qualify,
             "verify": command_verify,
         }[args.command](args)
+    except KeyboardInterrupt:
+        return 130
     except Failure as e:
         say(f"FAILED: {e}")
         return 2

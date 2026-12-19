@@ -150,7 +150,7 @@ def launch(args, argv):
                 command.append(str(tools / "Tests/Release/release.py"))
             else:
                 command.extend([str(tools / "Tests/run.py"), "release"])
-            return subprocess.call([*command, *child_argv(args, argv)])
+            return bootstrap.run_tool([*command, *child_argv(args, argv)])
     except Unavailable as exc:
         raise Failure(f"Cannot use {LOCK} revision {revision}: {exc}") from None
     except (OSError, Failure) as exc:

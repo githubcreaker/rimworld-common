@@ -2,6 +2,7 @@
 
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,34 @@ import bootstrap
 import release
 import workshop
 from test_release import ABOUT, DECLARATIONS, MINIMAL, common_checkout, git, repository
+
+
+class ToolSignals(unittest.TestCase):
+    def test_stop_during_spawn_is_forwarded_once_and_handlers_are_restored(self):
+        before = {sig: signal.getsignal(sig) for sig in bootstrap.STOP_SIGNALS}
+        with (
+            patch.object(bootstrap.subprocess, "Popen") as popen,
+            patch.object(
+                bootstrap.os, "killpg", side_effect=ProcessLookupError
+            ) as send,
+        ):
+            child = popen.return_value.__enter__.return_value
+            child.pid = 123
+
+            def spawn(*args, **kwargs):
+                signal.raise_signal(signal.SIGINT)
+                return popen.return_value
+
+            def finish():
+                signal.raise_signal(signal.SIGINT)
+                return 0
+
+            popen.side_effect = spawn
+            child.wait.side_effect = finish
+            self.assertEqual(bootstrap.run_tool(["tool"]), 130)
+            send.assert_called_once_with(child.pid, signal.SIGINT)
+            child.wait.assert_called_once()
+        self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
 
 
 class Checkout(unittest.TestCase):
@@ -103,6 +132,40 @@ class Dispatcher(Checkout):
 
 
 class Bootstrap(Checkout):
+    def test_fetch_cannot_prompt_or_wait_indefinitely(self):
+        with (
+            patch.dict(os.environ, GIT_TERMINAL_PROMPT="1"),
+            patch.object(bootstrap, "git"),
+            patch.object(
+                bootstrap.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired("git", 120),
+            ) as fetch,
+            self.assertRaisesRegex(RuntimeError, "Timed out fetching"),
+        ):
+            bootstrap.cached_checkout(
+                self.cache,
+                self.revision,
+                lambda: (self.mod, bootstrap.REMOTE),
+                self.fail,
+            )
+        self.assertIn("fetch", fetch.call_args.args[0])
+        self.assertEqual(fetch.call_args.kwargs["timeout"], 120)
+        self.assertEqual(fetch.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_release_fetches_missing_history_from_the_configured_remote(self):
+        previous = git(self.mod, "rev-parse", "HEAD")
+        (self.mod / release.LOCK).write_bytes(self.advance())
+        git(self.mod, "commit", "-qam", "New pin")
+        # Only the redirected GitHub remote has the older commit. The launcher
+        # and its temporary clone start with a shallow copy of the new pin.
+        self.common.rename(self.remote)
+        output = self.cli("release", "check", "--commit", previous)
+        self.assertIn(f"Using pinned rimworld-common {self.revision}", output)
+        self.assertIn("PASSED", output)
+        self.assertEqual(git(self.cached, "rev-parse", "HEAD"), self.revision)
+
     def test_workshop_advice_survives_the_temporary_checkout(self):
         with (self.mod / release.SETTINGS).open("a") as settings:
             settings.write("""
@@ -227,6 +290,17 @@ mods = [{workshop_id = "111", package_id = "some.mod", name = "Some Mod"}]
 
 
 class Pins(Checkout):
+    def test_bulk_update_skips_linked_mod_directories(self):
+        outside = self.root.parent / "other mod"
+        self.make_mod("Linked").rename(outside)
+        (self.root / "Linked").symlink_to(outside, target_is_directory=True)
+        new = self.advance()
+        output = self.pins("update", "--all")
+        self.assertIn("Updated 1 pin(s)", output)
+        self.assertNotIn("Linked", output)
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), new)
+        self.assertEqual((outside / release.LOCK).read_bytes(), self.pin)
+
     def test_refresh_after_pin_only_updates(self):
         launcher = self.mod / "Tests/run.py"
         initial = launcher.read_bytes()

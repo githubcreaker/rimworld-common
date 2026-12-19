@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,61 @@ from pathlib import Path
 
 REMOTE = "https://github.com/githubcreaker/rimworld-common.git"
 LOCK = "Tests/Release/common.sha256"
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+STOP_CODES = {128 + sig for sig in STOP_SIGNALS}
+
+
+def run_tool(command, *, cwd=None, env=None, log=None):
+    """Forward the first stop request and wait for the tool to undo its changes."""
+    child = None
+    requested = None
+    sent = False
+
+    def forward():
+        nonlocal sent
+        if child is not None and requested is not None and not sent:
+            sent = True
+            # `Popen.wait` can hold its own lock when a signal arrives. Avoid
+            # calling `poll` or `send_signal` from inside that signal handler.
+            try:
+                os.killpg(child.pid, requested)
+            except ProcessLookupError:
+                pass  # The child exited before the request reached it.
+
+    def stop(signum, _frame):
+        nonlocal requested
+        if requested is None:
+            requested = signum
+            forward()
+
+    # Separate groups keep a terminal Ctrl-C from reaching the child twice.
+    # Keep these handlers installed through the last log line and the wait.
+    old = {sig: signal.signal(sig, stop) for sig in STOP_SIGNALS}
+    try:
+        with subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
+            start_new_session=True,
+            stdout=subprocess.PIPE if log is not None else None,
+            stderr=subprocess.STDOUT if log is not None else None,
+            text=True,
+            errors="replace",
+        ) as child:
+            forward()  # A request may have arrived during process creation.
+            if log is not None:
+                assert child.stdout is not None
+                for line in child.stdout:
+                    log.write(line)
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+            status = child.wait()
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+    if requested is not None:
+        return 128 + requested
+    return 128 - status if status < 0 else status
 
 
 def cache_root():
@@ -148,7 +204,7 @@ def main(mod, args):
         return 0
 
     def run(root, argv):
-        return subprocess.call(
+        return run_tool(
             [sys.executable, "-I", "-B", root / "Tests/run.py", *argv], cwd=mod
         )
 

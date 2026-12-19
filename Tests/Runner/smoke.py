@@ -4,11 +4,11 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+import bootstrap
 import release
 import validate
 import workshop
@@ -70,7 +70,7 @@ def main(args):
             FAKE_ERROR_RULES=json.dumps(run.hooks.get("FAKE_ERROR_RULES", [])),
         )
         out = root / "candidate"
-        code = subprocess.call(
+        code = bootstrap.run_tool(
             [
                 sys.executable,
                 "-I",
@@ -87,6 +87,8 @@ def main(args):
             cwd=repo,
             env=env,
         )
+        if code in bootstrap.STOP_CODES:
+            return code
         lock = ".srl-ingame-tests.lock"
         require(
             (old / "notes").read_text() == "original"

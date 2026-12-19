@@ -204,6 +204,12 @@ temporarily moves matching installed mods aside, stages copies, uses separate
 save data, and restores the originals and both player logs on exit or a
 handled interruption. Keep other runners and the normal game closed.
 
+Press Ctrl-C once and wait for the command to return. The mod launcher
+forwards the first interrupt, `SIGTERM` or `SIGHUP` and waits for cleanup
+before removing its temporary checkout. During qualification, the current
+group finishes cleanup and the remaining groups do not start. A forced
+kill can still leave a session for the next run to recover.
+
 For compatibility with older scripts, the runner also locks the persistent
 `.srl-ingame-tests.lock` file used by Same Room Lovin' in Mods, logs and work.
 RimWorld skips regular files in Mods. The runner blocks the other two

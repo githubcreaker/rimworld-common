@@ -31,7 +31,15 @@ import session
 import smoke
 import validate
 import workshop
-from test_release import ABOUT, DECLARATIONS, MINIMAL, common_checkout, git, repository
+from test_release import (
+    ABOUT,
+    DECLARATIONS,
+    MINIMAL,
+    SharedRelease,
+    common_checkout,
+    git,
+    repository,
+)
 
 SETTINGS = """
 [mod]
@@ -212,6 +220,25 @@ class External(unittest.TestCase):
         data["tool_sha256"].pop("InGame/logs.py")
         report.write_text(json.dumps(data))
         self.assertEqual(self.cli("verify", "--report", str(report)).returncode, 1)
+
+    def test_verify_rejects_malformed_version_even_when_committed_metadata_agrees(self):
+        self.prepare(self.pin)
+        done = self.cli("qualify", "--out", str(self.out))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        path = self.out / release.REPORT
+        report = json.loads(path.read_text())
+        write(self.root / "Example/About/About.xml", ABOUT.format(version="1.0"))
+        git(self.root, "commit", "-am", "Incomplete mod version")
+        git(self.root, "tag", "-a", "-m", "Test", "v1.0")
+        report.update(
+            commit=git(self.root, "rev-parse", "HEAD"), tag="v1.0", version="1.0"
+        )
+        path.write_text(json.dumps(report))
+        done = self.cli("verify", "--report", str(path))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(
+            "cannot verify report version '1.0' against modVersion 1.0", done.stdout
+        )
 
     def test_verify_rejects_a_consistently_relabeled_download(self):
         self.prepare(self.pin)
@@ -758,11 +785,13 @@ configs = ["core"]
 
 
 class RunnerFixture(unittest.TestCase):
+    repo_path = "repo"
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.repo = self.root / "repo"
+        self.repo = self.root / self.repo_path
         self.work = self.root / "work"
         self.install = self.root / "RimWorld"
         self.mods = self.install / "RimWorld.app/Mods"
@@ -805,6 +834,184 @@ class RunnerFixture(unittest.TestCase):
         return plan.Run(workshop.project(self.repo), list(args))
 
 
+class LauncherInterrupts(RunnerFixture):
+    """Signal a real launcher only after its child has entered the critical section."""
+
+    # The coverage reporter maps launchers in this directory to bootstrap.py.
+    repo_path = "bootstrap fixtures/repo"
+
+    def interrupt(self, repo, sig, *args):
+        ready = self.root / "ready"
+        log = self.root / "launcher.log"
+        with log.open("w") as output:
+            process = subprocess.Popen(
+                [sys.executable, "-IB", "Tests/run.py", *args],
+                cwd=repo,
+                env=dict(
+                    os.environ,
+                    GIT_ALLOW_PROTOCOL="file",
+                    RIMWORLD_COMMON_CACHE=str(self.root / "cache"),
+                    PROBE=str(self.root),
+                ),
+                start_new_session=True,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                deadline = time.monotonic() + 30
+                while (
+                    not ready.exists()
+                    and process.poll() is None
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists(), log.read_text())
+                if sig == signal.SIGINT:
+                    os.killpg(
+                        process.pid, sig
+                    )  # Terminal Ctrl-C reaches the foreground group.
+                else:
+                    process.send_signal(
+                        sig
+                    )  # A supervisor addresses just the launcher.
+                status = process.wait(timeout=15)
+                self.assertTrue((self.root / "restored").exists(), log.read_text())
+                self.assertEqual(status, 128 + sig, log.read_text())
+                self.assertNotIn("Traceback", log.read_text())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                if not (self.root / "restored").exists():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGTERM)
+
+    def install_launcher(self, common):
+        shutil.copy2(HERE / "Release/bootstrap.py", self.repo / "Tests/run.py")
+        write(self.repo / release.LOCK, release.fingerprint(common / "Tests"))
+
+    def interrupt_game(self, sig):
+        common = self.repo.parent / "rimworld-common"
+        common_checkout(common)
+        self.install_launcher(common)
+        write(
+            self.repo / release.SETTINGS,
+            SETTINGS.replace('["dotnet","build"]', '["{python}", "-c", "pass"]'),
+        )
+        write(self.profile, 'hooks = "hooks.py"\n' + PROFILE)
+        write(
+            self.profile.parent / "hooks.py",
+            """
+from types import SimpleNamespace
+import session, workshop
+session.sys = SimpleNamespace(platform="darwin")
+workshop.game_running = lambda: False
+""",
+        )
+        original = self.mods / "Installed"
+        make_mod(original, "me.demo")
+        write(original / "notes", "original")
+        game = self.runplan.place.managed / "RimWorld"
+        write(
+            game,
+            """#!/usr/bin/env python3
+import os, signal, time
+from pathlib import Path
+root = Path(os.environ["PROBE"])
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+(root / "Logs/Player.log").write_text("test log")
+try:
+    (root / "ready").touch()
+    time.sleep(12)
+except KeyboardInterrupt:
+    time.sleep(1)
+    (root / "restored").touch()
+""",
+        )
+        game.chmod(0o755)
+        write(self.runplan.place.app / "Version.txt", "1.7.9999")
+        self.interrupt(self.repo, sig, "game", "--config", "core", "save")
+        self.assertEqual((original / "notes").read_text(), "original")
+        self.assertEqual(
+            {p.name for p in self.mods.iterdir() if p.is_dir()}, {"Installed"}
+        )
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+        self.assertFalse(recovery.location(self.runplan).exists())
+
+    def test_ctrl_c_waits_for_the_game_and_restores_mods_and_log(self):
+        self.interrupt_game(signal.SIGINT)
+
+    def test_termination_to_launcher_alone_stops_the_game_and_restores_files(self):
+        self.interrupt_game(signal.SIGTERM)
+
+    def test_ctrl_c_waits_for_workshop_rollback(self):
+        common = self.repo.parent / "rimworld-common"
+        common_checkout(common)
+        # Stand in for Steam, retaining the command's real interruption handler.
+        with (common / "Tests/Release/workshop.py").open("a") as tool:
+            tool.write("""
+def command_subscribe(args):
+    root = Path(os.environ["PROBE"])
+    try:
+        (root / "ready").touch()
+        time.sleep(12)
+    finally:
+        time.sleep(0.6)
+        if Path(__file__).is_file():
+            (root / "restored").touch()
+""")
+        git(common, "commit", "-am", "Simulate slow Workshop rollback")
+        self.install_launcher(common)
+        self.interrupt(self.repo, signal.SIGINT, "workshop", "subscribe", "444")
+
+    def interrupt_qualification(self, sig):
+        tests = """
+[tests]
+runner = ["{python}", "Tests/probe.py", "{common}"]
+scenarios = ["main"]
+[tests.configs]
+core = []
+[[tests.groups]]
+name = "first"
+configs = ["core"]
+[[tests.groups]]
+name = "second"
+configs = ["core"]
+"""
+        probe = b"""
+import os, signal, sys, time
+from pathlib import Path
+root = Path(os.environ["PROBE"])
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+try:
+    (root / "ready").touch()
+    time.sleep(12)
+except KeyboardInterrupt:
+    time.sleep(0.6)
+    if Path(sys.argv[1], "run.py").is_file():
+        (root / "restored").touch()
+    print("cleanup complete")
+"""
+        fixture = SharedRelease(self.root, MINIMAL + tests, {"Tests/probe.py": probe})
+        with patch.dict(os.environ, TMPDIR=str(fixture.clones)):
+            self.interrupt(
+                fixture.repo, sig, "release", "qualify", "--out", fixture.out
+            )
+        self.assertIn(
+            "Stopped during test group first.", (self.root / "launcher.log").read_text()
+        )
+        self.assertIn(
+            "cleanup complete", (fixture.out / "tests/first/run.txt").read_text()
+        )
+        self.assertFalse((fixture.out / "tests/second").exists())
+
+    def test_ctrl_c_during_qualification_waits_for_the_current_group(self):
+        self.interrupt_qualification(signal.SIGINT)
+
+    def test_termination_during_qualification_waits_for_the_current_group(self):
+        self.interrupt_qualification(signal.SIGTERM)
+
+
 class Smoke(RunnerFixture):
     """Run the smoke command against a disposable snapshot with controlled qualification results."""
 
@@ -828,7 +1035,7 @@ class Smoke(RunnerFixture):
         }
         self.status = 1  # Qualification always refuses to publish a snapshot.
         self.enterContext(contextlib.chdir(self.repo))
-        self.call = self.enterContext(patch.object(smoke, "subprocess")).call
+        self.call = self.enterContext(patch.object(smoke.bootstrap, "run_tool"))
         self.call.side_effect = self.qualify
 
     def qualify(self, command, *, cwd, env):
@@ -879,6 +1086,10 @@ class Smoke(RunnerFixture):
                     self.assertEqual(dispatch(args), 2)
                     self.assertIn("Expected tests.runner", err.getvalue())
         self.call.assert_not_called()
+
+    def test_interrupted_smoke_preserves_the_stop_status(self):
+        self.status = 128 + signal.SIGHUP
+        self.assertEqual(smoke.main(["--all"]), self.status)
 
     def test_smoke_needs_evidence_for_every_requested_group(self):
         self.assertEqual(smoke.main(["--all"]), 0)
