@@ -1065,6 +1065,28 @@ class CheckSource(unittest.TestCase):
     def test_a_good_mod(self):
         self.assertEqual(self.check(self.files), ("1.0.0", []))
 
+    def test_source_checks_copies_against_the_original_in_the_checkout(self):
+        self.settings = config(
+            MINIMAL.replace('["About/About.xml"]', '["About/About.xml", "LICENSE.txt"]')
+            + '\n[mod.copies]\n"LICENSE.txt" = "LICENSE"\n'
+            + DECLARATIONS
+        )
+        self.files["Example/LICENSE.txt"] = self.files["LICENSE"] = b"Original"
+        self.assertEqual(self.check(self.files), ("1.0.0", []))
+        source = release.Source(self.dir, "HEAD", False)
+        original = self.dir / "LICENSE"
+        original.write_bytes(b"Changed")
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    original.unlink()
+                self.assertEqual(
+                    release.check_source(
+                        self.settings, source, self.dir, need_tag=False
+                    ),
+                    ("1.0.0", ["Example/LICENSE.txt isn't the same as LICENSE"]),
+                )
+
     def test_qualification_stops_on_build_failure_even_if_the_dll_matches(self):
         repo, out = self.dir / "repo", self.dir / "candidate"
         repo.mkdir()
@@ -2076,6 +2098,93 @@ class Publishing(unittest.TestCase):
         finally:
             path.write_bytes(original)
 
+    def candidate(self):
+        """Give each test its own copy of the qualified download."""
+        self.tag("-a", "-m", "Example 1.0.0")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        out = Path(temp.name)
+        report = json.loads(self.report.read_text())
+        name = report["package"]["zip"]
+        for file in (release.REPORT, release.INVENTORY, name, name + ".sha256"):
+            shutil.copyfile(self.out / file, out / file)
+        shutil.copytree(self.out / "extracted", out / "extracted")
+        return out
+
+    def replace_zip(self, out, data):
+        # Keep the outer checksums valid so only the entries can fail verification.
+        path = out / release.REPORT
+        report = json.loads(path.read_text())
+        name = report["package"]["zip"]
+        report["package"]["zip_sha256"] = release.sha256(data)
+        path.write_text(json.dumps(report))
+        (out / name).write_bytes(data)
+        (out / (name + ".sha256")).write_text(f"{release.sha256(data)}  {name}\n")
+
+    def rejected(self, out, reason, *, status=1):
+        done = self.run_tool("verify", "--report", str(out / release.REPORT))
+        self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertNotIn("PASSED:", done.stdout)
+        self.assertIn(reason, done.stdout)
+        return done.stdout
+
+    def test_verify_compares_zip_entries_to_the_inventory(self):
+        out = self.candidate()
+        files = release.folder_files(out / "extracted/Example")
+        files["About/Preview.png"] = b"PNG"  # Same size, different content.
+        self.replace_zip(out, release.make_zip(files, "Example"))
+        output = self.rejected(out, "About/Preview.png in the ZIP is 3 bytes")
+        self.assertIn("FAILED: 1 problem(s)", output)
+
+    def test_verify_reports_a_bad_crc_without_crashing(self):
+        out = self.candidate()
+        data = (out / "Example-1.0.0.zip").read_bytes()
+        # Flip one byte in the uncompressed description without updating the CRC.
+        self.assertEqual(data.count(b"An example."), 1)
+        self.replace_zip(out, data.replace(b"An example.", b"An example!"))
+        output = self.rejected(out, "CRC")
+        self.assertIn("Example/About/About.xml", output)
+
+    def test_verify_rejects_encrypted_entries_before_reading_them(self):
+        out = self.candidate()
+        data = bytearray((out / "Example-1.0.0.zip").read_bytes())
+        # Set the encryption flag in the first local header and central directory entry.
+        data[data.index(b"PK\x03\x04") + 6] |= 1
+        data[data.index(b"PK\x01\x02") + 8] |= 1
+        self.replace_zip(out, data)
+        self.rejected(out, "Example/About/About.xml is encrypted")
+
+    def test_verify_reports_unreadable_checksums(self):
+        out = self.candidate()
+        checksum = out / "Example-1.0.0.zip.sha256"
+        checksum.write_bytes(b"\xff\xfe")
+        self.rejected(out, f"can't read {checksum.name}")
+        checksum.unlink()
+        checksum.mkdir()
+        self.rejected(out, f"can't read {checksum.name}")
+
+    def test_verify_rejects_a_malformed_inventory_line(self):
+        out = self.candidate()
+        path = out / release.INVENTORY
+        path.write_text(path.read_text() + "bad line\n")
+        self.rejected(out, "inventory's line 3 isn't a SHA-256", status=2)
+
+    def test_verify_requires_the_configured_tag_even_on_the_right_commit(self):
+        out = self.candidate()
+        git(self.repo, "tag", "-a", "-m", "Other tag", "other", self.commit)
+        self.addCleanup(git, self.repo, "tag", "-d", "other")
+        path = out / release.REPORT
+        report = json.loads(path.read_text())
+        path.write_text(json.dumps(dict(report, tag="other")))
+        output = self.rejected(out, "the report's tag, other, isn't the one")
+        self.assertIn("FAILED: 1 problem(s)", output)
+
+    def test_verify_rejects_workshop_id_in_extracted_download(self):
+        out = self.candidate()
+        (out / "extracted/Example" / release.WORKSHOP_ID).write_text("3100000000\n")
+        self.rejected(out, f"the extracted folder holds {release.WORKSHOP_ID}")
+
     def test_verify_needs_an_annotated_tag_on_the_commit(self):
         status, output = self.verify()
         self.assertEqual(status, 1)
@@ -2133,6 +2242,19 @@ class Publishing(unittest.TestCase):
 
 
 class Snapshot(unittest.TestCase):
+    def test_a_snapshot_preserves_links_instead_of_packaging_their_targets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp) / "repo"
+            repo.mkdir()
+            repository(repo, {"original": b"contents"})
+            (repo / "link").symlink_to("original")
+            source = release.snapshot(repo, Path(temp) / "copy")
+            self.assertEqual(os.readlink(source.dir / "link"), "original")
+            self.assertTrue(
+                git(source.dir, "ls-tree", source.commit, "link").startswith("120000 ")
+            )
+            self.assertEqual(git(source.dir, "show", "HEAD:link"), "original")
+
     def test_a_snapshot_has_new_files_and_not_ignored_ones(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp) / "repo"
@@ -2197,6 +2319,33 @@ class GameEnvironment(unittest.TestCase):
                 (found["game_version"], found["steam_build"]),
                 ("1.7.5041 rev1065", "27448281"),
             )
+
+    def test_group_requires_the_installed_package_id_ignoring_case(self):
+        group = config().tests.groups[1]
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp) / "1874644848"
+            about = folder / "About/About.xml"
+            found, problems = release.group_mods(group, temp)
+            self.assertEqual(found, [])
+            self.assertIn(f"Character Editor isn't in {folder}", problems[0])
+            about.parent.mkdir(parents=True)
+            for pid, reason in (
+                ("", "gives packageId ''"),
+                ("other.mod", "is 'other.mod', not void.CharacterEditor"),
+            ):
+                with self.subTest(pid=pid):
+                    about.write_text(
+                        f"<ModMetaData><packageId>{pid}</packageId></ModMetaData>"
+                    )
+                    found, problems = release.group_mods(group, temp)
+                    self.assertEqual(found, [])
+                    self.assertIn(reason, problems[0])
+            about.write_text(
+                "<ModMetaData><packageId>VOID.charactereditor</packageId></ModMetaData>"
+            )
+            found, problems = release.group_mods(group, temp)
+            self.assertEqual(problems, [])
+            self.assertEqual([mod["folder"] for mod in found], [str(folder)])
 
     def test_a_group_s_mod_with_malformed_about_xml(self):
         group = config().tests.groups[1]

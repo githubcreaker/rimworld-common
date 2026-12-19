@@ -29,6 +29,7 @@ import recovery
 import release
 import runner
 import session
+import smoke
 import validate
 import workshop
 from test_release import ABOUT, DECLARATIONS, MINIMAL, git, repository
@@ -90,6 +91,26 @@ def make_mod(folder, pid):
 
 
 class Fingerprint(unittest.TestCase):
+    def test_cache_location_respects_platform_and_overrides(self):
+        home = Path("/home/test")
+        for platform, env, expected in (
+            (
+                "darwin",
+                {"XDG_CACHE_HOME": "/xdg"},
+                home / "Library/Caches/rimworld-common",
+            ),
+            ("linux", {}, home / ".cache/rimworld-common"),
+            ("linux", {"XDG_CACHE_HOME": "/xdg"}, Path("/xdg/rimworld-common")),
+            ("darwin", {"RIMWORLD_COMMON_CACHE": "/override"}, Path("/override")),
+        ):
+            with (
+                self.subTest(platform=platform, env=env),
+                patch.dict(os.environ, env, clear=True),
+                patch.object(sys, "platform", platform),
+                patch.object(Path, "home", return_value=home),
+            ):
+                self.assertEqual(pinned.cache_root(), expected)
+
     def test_names_use_git_separators_even_on_windows(self):
         module = Mock()
         module.name = "runner.py"
@@ -308,6 +329,18 @@ sys.exit(int(mode == "failed"))
         self.assertFalse(
             json.loads((self.out / release.REPORT).read_text())["eligible"]
         )
+
+    def test_worktree_pin_selection_matches_the_files_in_a_snapshot(self):
+        self.prepare(None)
+        args = Mock(command="check", worktree=True)
+        self.assertIsNone(pinned.selected_pin(self.root, args))
+        pin = self.root / release.LOCK
+        pin.write_bytes(self.pin)
+        self.assertEqual(pinned.selected_pin(self.root, args), self.pin)
+        write(self.root / ".gitignore", release.LOCK + "\n")
+        self.assertIsNone(pinned.selected_pin(self.root, args))
+        git(self.root, "add", "--force", release.LOCK)
+        self.assertEqual(pinned.selected_pin(self.root, args), self.pin)
 
     def test_wrong_pin_stops_check(self):
         self.prepare(b"stale")
@@ -637,7 +670,7 @@ configs = ["core"]
         self.assertEqual(git(self.common, "rev-list", "--all"), self.revision)
 
 
-class Runner(unittest.TestCase):
+class RunnerFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -684,6 +717,146 @@ class Runner(unittest.TestCase):
     def prepare(self, *args):
         return plan.Run(workshop.project(self.repo), list(args))
 
+
+class Smoke(RunnerFixture):
+    """Run the smoke command against a disposable snapshot with controlled qualification results."""
+
+    def setUp(self):
+        super().setUp()
+        git(self.repo, "init", "--quiet")
+        write(self.runplan.place.managed / "Assembly-CSharp.dll", "reference")
+        write(
+            self.repo / release.SETTINGS,
+            SETTINGS + '[[tests.groups]]\nname = "second"\nconfigs = ["all"]\n',
+        )
+        self.report = {
+            "snapshot": True,
+            "eligible": False,
+            "problems": [],
+            "tests": {"demo": {"exit": 0}, "second": {"exit": 0}},
+        }
+        self.output = {
+            "demo": "PASS smoke\nSummary",
+            "second": "TEST smoke PASS: ok\nSummary",
+        }
+        self.status = 1  # Qualification always refuses to publish a snapshot.
+        self.enterContext(contextlib.chdir(self.repo))
+        self.enterContext(
+            patch.object(smoke, "subprocess")
+        ).call.side_effect = self.qualify
+
+    def qualify(self, command, *, cwd, env):
+        self.assertIn("--worktree", command)
+        self.assertNotIn("--only", command)
+        self.assertNotEqual(cwd, self.repo)
+        self.assertEqual((cwd / "Tests/InGame/runner.toml").read_text(), PROFILE)
+        self.assertFalse((cwd / release.LOCK).exists())
+        self.assertEqual(
+            workshop.project(cwd).tests.runner,
+            ("{python}", "-I", "{common}/run.py", "game"),
+        )
+        for folder in (
+            Path(env["RIMWORLD_DIR"]) / "RimWorld.app/Mods",
+            Path(env["LOG_DIR"]),
+        ):
+            (folder / ".srl-ingame-tests.lock").touch()
+        out = Path(command[command.index("--out") + 1])
+        if self.report is not None:
+            write(out / release.REPORT, json.dumps(self.report))
+        for group, text in self.output.items():
+            write(out / "tests" / group / "run.txt", text)
+        return self.status
+
+    def test_smoke_migrates_a_legacy_runner_only_in_the_snapshot(self):
+        common = self.root / "common/Tests"
+        example = common.parent / "Examples/Demo/runner.toml"
+        example.parent.mkdir(parents=True)
+        self.profile.rename(example)
+        settings = self.repo / release.SETTINGS
+        legacy = settings.read_text().replace(
+            '["{python}", "-I", "{common}/run.py", "game"]', '["bash", "Tests/run.sh"]'
+        )
+        write(settings, legacy)
+        write(self.repo / release.LOCK, "original pin")
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        dispatch = runpy.run_path(str(HERE / "run.py"))["main"]
+        with patch.object(release, "COMMON", common):
+            self.assertEqual(dispatch(["validate"]), 0)
+            self.assertEqual(dispatch(["test-runner", "--all"]), 0)
+        self.assertFalse(self.profile.exists())
+        self.assertEqual(settings.read_text(), legacy)
+        self.assertEqual((self.repo / release.LOCK).read_text(), "original pin")
+
+    def test_smoke_needs_evidence_for_every_requested_group(self):
+        self.assertEqual(smoke.main(["--all"]), 0)
+        for text in ("PASS smoke", "Summary", "TEST smoke FAIL: bad\nSummary"):
+            with (
+                self.subTest(text=text),
+                self.assertRaisesRegex(
+                    release.Failure, "Missing check details .*second/run.txt"
+                ),
+            ):
+                self.output["second"] = text
+                smoke.main(["--all"])
+        del self.output["second"]
+        with self.assertRaisesRegex(
+            release.Failure, "Missing archived group output .*second/run.txt"
+        ):
+            smoke.main(["--all"])
+
+    def test_smoke_requires_a_successful_but_ineligible_snapshot(self):
+        valid = self.report
+        assert valid is not None
+        for status, changes in (
+            (0, {}),
+            (2, {}),
+            (1, {"snapshot": False}),
+            (1, {"eligible": True}),
+            (1, {"problems": ["failed build"]}),
+            (1, {"tests": {"demo": {"exit": 0}}}),
+            (1, {"tests": {"demo": {"exit": 0}, "second": {"exit": 1}}}),
+        ):
+            with (
+                self.subTest(status=status, changes=changes),
+                self.assertRaisesRegex(
+                    release.Failure, "Fake-game qualification failed"
+                ),
+            ):
+                self.status = status
+                self.report = {**valid, **changes}
+                smoke.main(["--all"])
+        self.report = None
+        with self.assertRaisesRegex(release.Failure, "Missing qualification report"):
+            smoke.main(["--all"])
+
+
+class Runner(RunnerFixture):
+    def test_xml_command_compares_the_configured_project_version(self):
+        for folder, pid in (
+            ("Mod", "me.demo"),
+            ("Tests/InGame/Harness", "demo.harness"),
+        ):
+            write(
+                self.repo / folder / "About/About.xml",
+                ABOUT.format(version="1.0.0").replace("someone.Example", pid),
+            )
+        for version, status in (("1.0.0", 0), ("1.0.1", 1)):
+            with self.subTest(version=version):
+                write(
+                    self.repo / "Source/Demo.csproj",
+                    f"<Project><PropertyGroup><Version>{version}</Version></PropertyGroup></Project>",
+                )
+                done = subprocess.run(
+                    [sys.executable, "-I", HERE / "run.py", "--repo", self.repo, "xml"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                if status:
+                    self.assertIn("the version differs", done.stdout)
+                    self.assertIn("Source/Demo.csproj <Version>: 1.0.1", done.stdout)
+
     def test_documented_profile_works_with_release_example(self):
         def example(path):
             return (HERE / path).read_text().split("```toml\n", 1)[1].split("```", 1)[0]
@@ -715,6 +888,41 @@ class Runner(unittest.TestCase):
         self.assertEqual(
             run.proj.tested_path, self.repo / "Tests/InGame/tested-mods.tsv"
         )
+
+    def test_plan_prints_parent_first_without_touching_the_install(self):
+        run = self.prepare("--plan", "--config", "all", "load")
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            patch.object(session, "locked") as lock,
+            patch.object(session, "build") as build,
+            patch.object(runner, "play") as play,
+        ):
+            self.assertEqual(runner.execute(run), 0)
+        self.assertEqual(
+            output.getvalue().splitlines(),
+            [
+                "all save -> save | DLCs: Biotech | me.demo, demo.harness",
+                "all load -> load | DLCs: Biotech | demo.harness",
+            ],
+        )
+        lock.assert_not_called()
+        build.assert_not_called()
+        play.assert_not_called()
+        self.assertFalse(self.work.exists())
+        self.assertEqual(list(self.mods.iterdir()), [])
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+
+    def test_plan_rejects_unknown_settings_and_invalid_extra_package_ids(self):
+        write(self.profile, "typo = true\n" + PROFILE)
+        with self.assertRaisesRegex(
+            release.Failure, "Unknown setting .*runner.toml: typo"
+        ):
+            self.prepare()
+        write(self.profile, PROFILE)
+        make_mod(self.root / "extra", "bad id")
+        with self.assertRaisesRegex(release.Failure, "invalid packageId 'bad id'"):
+            self.prepare("--with-mod", str(self.root / "extra"))
+        self.assertFalse(self.work.exists())
 
     def test_bad_inputs_fail_before_staging(self):
         for bad in (
@@ -748,6 +956,80 @@ class Runner(unittest.TestCase):
             with self.assertRaisesRegex(release.Failure, "last test group"):
                 workshop.remove_from_settings(workshop.project(self.repo), "1")
         self.assertEqual(settings.read_text(), text)
+
+    def test_validate_detects_a_group_edit_that_keeps_the_item(self):
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        settings = self.repo / release.SETTINGS
+        text = SETTINGS.replace('name = "demo"', 'name = "example-probe"') + (
+            'mods = [{ workshop_id = "222", package_id = "demo.extra", name = "Extra" }]\n'
+        )
+        write(settings, text)
+        remove = workshop.remove_from_settings
+
+        def ineffective_edit(proj, item, group):
+            if item == "222":
+                return proj.text, proj.config, [], []
+            return remove(proj, item, group)
+
+        with contextlib.chdir(self.repo):
+            self.assertEqual(validate.main([]), 0)
+            with (
+                patch.object(
+                    workshop, "remove_from_settings", side_effect=ineffective_edit
+                ),
+                self.assertRaisesRegex(
+                    release.Failure, "Could not remove Extra from example-probe"
+                ),
+            ):
+                validate.main([])
+        self.assertEqual(settings.read_text(), text)
+
+    def test_validate_requires_the_expansion_in_every_group_configuration(self):
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        write(self.profile, PROFILE + 'needs = ["Biotech"]\n')
+        with contextlib.chdir(self.repo):
+            with self.assertRaisesRegex(
+                release.Failure, "demo core cannot run load, missing DLCs .*Biotech"
+            ):
+                validate.main([])
+            write(
+                self.repo / release.SETTINGS,
+                SETTINGS.replace('["core","all"]', '["all"]'),
+            )
+            self.assertEqual(validate.main([]), 0)
+
+    def test_validate_requires_a_sorted_tested_list_with_sources_and_digests(self):
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        path = self.runplan.proj.tested_path
+        game = (workshop.GAME_ID, workshop.GAME_SOURCE, "", "", "", "a" * 64)
+        first = ("alpha.mod", "steam 111", "", "", "", "b" * 64)
+        second = ("Alpha.Mod", "steam 222", "", "", "", "c" * 64)
+        last = ("Zebra.mod", "steam 333", "", "", "", "d" * 64)
+        sorted_list = "should start with the game and be sorted"
+        invalid = "Missing source or invalid digest for alpha.mod"
+        with contextlib.chdir(self.repo):
+            write(path, workshop.tested_text([game, first, second, last]))
+            self.assertEqual(validate.main([]), 0)
+            for rows, reason in (
+                ([], sorted_list),
+                ([first], sorted_list),
+                ([game, last, first], sorted_list),
+                ([game, second, first], sorted_list),
+                ([game, (first[0], "", *first[2:])], invalid),
+                ([game, (*first[:-1], "g" * 64)], invalid),
+                ([game, (*first[:-1], "a" * 63)], invalid),
+            ):
+                with (
+                    self.subTest(rows=rows),
+                    self.assertRaisesRegex(release.Failure, reason),
+                ):
+                    write(path, workshop.tested_text(rows))
+                    validate.main([])
+            write(path, "wrong header\n")
+            with self.assertRaisesRegex(
+                release.Failure, "doesn't start with the header"
+            ):
+                validate.main([])
 
     def test_validate_checks_dispatcher_subcommand(self):
         write(self.repo / "Source/Demo.csproj", "<Project/>")
@@ -2337,6 +2619,50 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
     def test_real_process_pass(self):
         self.assertIn("PASSED core: load", self.launch_game("", expected=0))
 
+    def test_real_process_receives_mod_order_headless_and_rendering_options(self):
+        (self.runplan.place.app / "Data/Biotech").mkdir()
+        write(self.profile, "use_mod_flag = true\n" + PROFILE + "draw = true\n")
+        extra = self.root / "extra"
+        make_mod(extra, "some.extra")
+        self.runplan = self.prepare(
+            "--headless", "--config", "all", "--with-mod", str(extra)
+        )
+        self.launch, load = self.runplan.launches
+        with (
+            patch.dict(os.environ, WAYLITH_BACKEND="inherited"),
+            patch.object(runner.subprocess, "Popen", wraps=subprocess.Popen) as start,
+        ):
+            self.launch_game("", expected=0)
+        save_cmd = self.launch.log.read_text().splitlines()[0].split()
+        load_cmd = load.log.read_text().splitlines()[0].split()
+        self.assertIn("-Headless", save_cmd)
+        self.assertIn("-mod=some.extra,me.demo,demo.harness", save_cmd)
+        self.assertNotIn("-Headless", load_cmd)
+        self.assertIn("-mod=some.extra,demo.harness", load_cmd)
+        self.assertEqual(
+            [
+                call.kwargs["env"].get("WAYLITH_BACKEND")
+                for call in start.call_args_list
+            ],
+            [None, "offscreen"],
+        )
+
+    def test_window_and_dlc_exclusion_reach_the_game_process(self):
+        # Excluding an absent expansion leaves the installed set unchanged.
+        # The explicit exclusion must still suppress -mod=.
+        write(self.profile, "use_mod_flag = true\n" + PROFILE)
+        self.runplan = self.prepare("--window", "--without-dlc", "Biotech", "save")
+        self.launch = self.runplan.launches[0]
+        with (
+            patch.dict(os.environ, WAYLITH_BACKEND="inherited"),
+            patch.object(runner.subprocess, "Popen", wraps=subprocess.Popen) as start,
+        ):
+            self.launch_game("", expected=0)
+        command = self.launch.log.read_text().splitlines()[0]
+        self.assertNotIn("-mod=", command)
+        self.assertNotIn("-Headless", command)
+        self.assertNotIn("WAYLITH_BACKEND", start.call_args.kwargs["env"])
+
     def test_nonzero_exit_after_passing_result(self):
         self.assertIn("the game exited with status 7", self.launch_game("bad-exit"))
 
@@ -2576,6 +2902,57 @@ with session.locked(run), session.staged(run):
             self.assertEqual((self.logs / "Player.log").read_text(), "old log")
             self.assertEqual((self.logs / "Player-prev.log").read_text(), "older log")
         self.assertFalse(recovery.location(self.runplan).exists())
+
+    def test_legacy_recovery_checks_even_unmoved_originals_and_restores_old_digests(
+        self,
+    ):
+        live, saved = self.mods / "Live", self.mods / "Saved"
+        for mod in (live, saved):
+            write(mod / "notes", "original")
+        write(saved / ".DS_Store", "old Finder metadata")
+        root = recovery.start(self.runplan, [live, saved], [])
+        journal = root / "session.json"
+        record = json.loads(journal.read_text())
+        del record["install_id"]
+        # Recorded by d04ae54 for this fixture, including the Finder metadata.
+        record["parked"]["Saved"][1] = (
+            "ea59cc5550f398c188d132d16a761f98661a75d77760a0cec09cb1189528eacd"
+        )
+        self.assertNotEqual(record["parked"]["Saved"][1], recovery.digest(saved))
+        journal.write_text(json.dumps(record))
+        parked = saved.rename(root / "parked-mods/Saved")
+        write(live / "notes", "edited")
+        with self.assertRaisesRegex(release.Failure, "changed original: .*Live"):
+            recovery.restore(self.runplan, interrupted=True)
+        self.assertEqual((live / "notes").read_text(), "edited")
+        self.assertTrue(parked.exists())
+        write(live / "notes", "original")
+        recovery.restore(self.runplan, interrupted=True)
+        self.assertEqual((saved / "notes").read_text(), "original")
+        self.assertEqual((saved / ".DS_Store").read_text(), "old Finder metadata")
+        self.assertFalse(root.exists())
+
+    def test_legacy_record_still_requires_the_right_install_and_directory_identities(
+        self,
+    ):
+        root = recovery.start(self.runplan, [], [])
+        journal = root / "session.json"
+        record = json.loads(journal.read_text())
+        del record["install_id"]
+        for change in (
+            {"install": str(self.repo)},
+            {"mods_id": None},
+            {"logs_id": None},
+        ):
+            with (
+                self.subTest(change=change),
+                self.assertRaisesRegex(release.Failure, "belongs to different"),
+            ):
+                journal.write_text(json.dumps(dict(record, **change)))
+                recovery.restore(self.runplan, interrupted=True)
+        journal.write_text(json.dumps(record))
+        recovery.restore(self.runplan, interrupted=True)
+        self.assertFalse(root.exists())
 
     def test_recovery_retry_preserves_edits_to_originals_already_in_mods(self):
         returned, blocked, unmoved = (

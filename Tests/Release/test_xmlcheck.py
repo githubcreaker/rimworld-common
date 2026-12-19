@@ -83,6 +83,25 @@ class Base(unittest.TestCase):
 
 
 class Files(Base):
+    def test_a_wrong_root_is_reported_for_each_kind_of_mod_file(self):
+        roots = {
+            "Mod/About/About.xml": "ModMetaData",
+            "Mod/About/Manifest.xml": "Manifest",
+            "Mod/LoadFolders.xml": "loadFolders",
+            "Mod/Defs/A.xml": "Defs",
+            "Mod/Patches/A.xml": "Patch",
+            "Mod/Languages/English/Keyed/Example.xml": "LanguageData",
+            "Mod/Languages/English/DefInjected/ThingDef/A.xml": "LanguageData",
+        }
+        self.write(dict.fromkeys(roots, "<Wrong/>"))
+        self.assertCountEqual(
+            self.problems(),
+            [
+                f"{name}:1: the root is <Wrong>, not <{root}>"
+                for name, root in roots.items()
+            ],
+        )
+
     def test_a_good_mod(self):
         self.mod()
         self.assertEqual(self.problems(), [])
@@ -136,6 +155,16 @@ class Files(Base):
 
 
 class About(Base):
+    def test_dependency_workshop_url_requires_steam_or_https(self):
+        self.assertEqual(
+            self.about(
+                "steam://url/CommunityFilePage/2009463077", "http://example.org/item"
+            ),
+            [
+                "Mod/About/About.xml:14: <steamWorkshopUrl> isn't a steam:// or https:// address"
+            ],
+        )
+
     def test_missing_elements(self):
         self.mod(**{"Mod/About/About.xml": "<ModMetaData><name>X</name></ModMetaData>"})
         self.assertEqual(
@@ -794,6 +823,12 @@ class LoadedAsTheGameLoadsThem(Base):
         self.assertEqual(xmlcheck.folders_for("1.4", set(), listed), [("Old", False)])
         # Without LoadFolders.xml: the version's folder, or the newest older one, then Common and the top.
         folders = {"1.4", "1.6", "Common", "Source"}
+        # A list for a future version alone is no override. An explicit empty one is.
+        self.assertEqual(
+            xmlcheck.folders_for("1.6", folders, {"1.7": [("Future", False)]}),
+            [("1.6", False), ("Common", False), ("", False)],
+        )
+        self.assertEqual(xmlcheck.folders_for("1.6", folders, {"1.6": []}), [])
         self.assertEqual(
             xmlcheck.folders_for("1.6", folders, {}),
             [("1.6", False), ("Common", False), ("", False)],
@@ -809,6 +844,16 @@ class LoadedAsTheGameLoadsThem(Base):
 
 
 class FilesAsTheGameReadsThem(Base):
+    def test_encoding_without_a_byte_order_mark_in_either_byte_order(self):
+        for name in ("UTF-16", "UTF-32"):
+            for order in ("le", "be"):
+                with self.subTest(name=name, order=order):
+                    data = f'<?xml version="1.0" encoding="{name}"?><Defs/>'.encode(
+                        f"{name}-{order}"
+                    )
+                    self.assertEqual(xmlcheck.encoding_of(data), name)
+                    self.assertEqual(xmlcheck.declared_encoding(data), name)
+
     def test_defs_and_patches_in_utf_16(self):
         utf16 = '<?xml version="1.0" encoding="utf-16"?>\n<Defs/>\n'.encode("utf-16")
         self.mod(**{"Mod/Defs/A.xml": utf16, "Docs/notes.xml": utf16})

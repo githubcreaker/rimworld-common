@@ -1535,9 +1535,6 @@ def zip_problems(data, inventory, top):
         return [f"the ZIP can't be read: {e}"]
     problems = []
     with archive:
-        bad = archive.testzip()
-        if bad:
-            problems.append(f"the ZIP's entry {bad} fails its CRC check")
         seen = {}
         found = {}
         for info in archive.infolist():
@@ -1579,7 +1576,12 @@ def zip_problems(data, inventory, top):
                 )
                 continue
             seen[key] = name
-            content = archive.read(info)
+            # Reading the full entry checks its CRC after we've ruled out encryption.
+            try:
+                content = archive.read(info)
+            except (zipfile.BadZipFile, EOFError, NotImplementedError) as e:
+                problems.append(f"can't read the ZIP's entry {name}: {e}")
+                continue
             found[name[len(top) + 1 :]] = (len(content), sha256(content))
     return problems + inventory_problems(found, inventory, "the ZIP")
 
@@ -2411,11 +2413,13 @@ def command_verify(args):
             f"{name} isn't the ZIP the report records: {sha256(data)}, not {package.get('zip_sha256')}"
         )
     checksum = out / f"{name}.sha256"
-    if (
-        not checksum.exists()
-        or checksum.read_text(encoding="utf-8") != f"{sha256(data)}  {name}\n"
-    ):
-        problems.append(f"{checksum.name} doesn't give the ZIP's SHA-256")
+    try:
+        recorded = checksum.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        problems.append(f"can't read {checksum.name}: {e}")
+    else:
+        if recorded != f"{sha256(data)}  {name}\n":
+            problems.append(f"{checksum.name} doesn't give the ZIP's SHA-256")
     problems += zip_problems(data, entries, top)
     if (
         inventory_text(package_files(mod_files(root, commit, config.folder)))

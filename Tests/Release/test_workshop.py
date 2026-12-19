@@ -744,6 +744,48 @@ class Recording(Steamless):
 
 
 class Settings(Steamless):
+    def test_shared_runner_rejects_missing_and_malformed_profiles(self):
+        settings = SETTINGS.replace(
+            '["bash", "Tests/run.sh"]', '["{common}/run.py", "game"]'
+        )
+        proj = self.project(settings)
+        with self.assertRaisesRegex(
+            Failure, "missing .*runner.toml for the shared runner"
+        ):
+            proj.group_items()
+        for contents, reason in (
+            ("[workshop", "runner.toml:"),
+            ("workshop = []", "workshop must be a table"),
+            ('[workshop]\n"test.harness" = 444', "invalid Workshop mapping"),
+            ('[workshop]\n"extra.mod" = "444"', "extra.mod isn't in tests.runner_mods"),
+        ):
+            with (
+                self.subTest(contents=contents),
+                self.assertRaisesRegex(Failure, reason),
+            ):
+                write(proj.profile_path, contents)
+                workshop.project(self.root).group_items()
+
+    def test_scenario_mappings_cannot_reuse_a_package_or_workshop_item(self):
+        self.project(
+            SETTINGS.replace('["test.harness"]', '["test.harness", "test.addon"]')
+        )
+        profile = self.root / "Tests/InGame/runner.toml"
+        for mapping in (
+            '"test.addon" = "111"',  # Group item.
+            '"test.addon" = "2009463077"',  # Base item.
+            '"test.harness" = "444"\n"test.addon" = "444"',
+            '"test.harness" = "444"\n"Test.Harness" = "555"',
+        ):
+            with (
+                self.subTest(mapping=mapping),
+                self.assertRaisesRegex(
+                    Failure, "duplicate Workshop item or package ID"
+                ),
+            ):
+                write(profile, "[workshop]\n" + mapping)
+                workshop.project(self.root).group_items()
+
     def test_workshop_edits_preserve_crlf_settings_and_version_records(self):
         path = self.root / self.proj.settings_path
         path.write_bytes(SETTINGS.replace("\n", "\r\n").encode())
@@ -1546,6 +1588,42 @@ class Adding(Steamless):
         self.assertEqual(lib.held(), ["100", "111", "222"])
         self.assertTrue(lib.shut_down)
 
+    def test_adding_an_existing_item_does_not_open_steam_or_edit_settings(self):
+        steam = mock.MagicMock()
+        result, output = self.command(steam, "add", "111", "--group", "first")
+        self.assertEqual(result, 0, output)
+        self.assertIn("in group first already", output)
+        steam.__enter__.assert_not_called()
+        self.assertEqual((self.root / self.proj.settings_path).read_text(), SETTINGS)
+
+    def test_runner_item_or_package_conflict_rolls_back_the_new_subscription(self):
+        profile = write(
+            self.root / "Tests/InGame/runner.toml",
+            '[workshop]\n"test.harness" = "444"\n',
+        )
+        self.mod("444", "Different.Mod")
+        self.mod("555", "Test.Harness")
+        for item in ("444", "555"):
+            with self.subTest(item=item):
+                lib = self.library()
+                result, output = self.command(
+                    WiredSteam(lib), "add", item, "--group", "first"
+                )
+                self.assertEqual(result, 2, output)
+                self.assertIn("conflicts with a runner mod", output)
+                self.assertEqual(
+                    [(op, number) for op, number, _, _ in lib.calls],
+                    [("subscribe", int(item)), ("unsubscribe", int(item))],
+                )
+                self.assertEqual(lib.held(), ["111", "222"])
+                self.assertEqual(
+                    (self.root / self.proj.settings_path).read_text(), SETTINGS
+                )
+                self.assertEqual(
+                    profile.read_text(), '[workshop]\n"test.harness" = "444"\n'
+                )
+                self.assertFalse(self.proj.tested_path.exists())
+
     def test_a_failed_add_puts_back_the_subscriptions(self):
         """Whatever stops it, the subscriptions are as before, by Steam's state, those there before included."""
         settings = self.root / "Tests/Release/release.toml"
@@ -2019,6 +2097,33 @@ class Files(unittest.TestCase):
         workshop.replace_files([(self.dir / "new.txt", "new\n", None)])
         self.assertFalse((self.dir / "new.txt").exists())
 
+    def test_rollback_removes_a_new_file_unless_edited_meanwhile(self):
+        path = self.dir / "new.tsv"
+        changes = [(path, None, "new\n"), self.changes[1]]
+
+        def fail(n, args):
+            if n == 2:
+                self.assertEqual(path.read_text(), "new\n")
+                if edited:
+                    path.write_text("user edit\n")
+                raise OSError(28, "No space left on device", str(self.b))
+
+        for edited in (False, True):
+            with (
+                self.subTest(edited=edited),
+                self.replacing(fail),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+                self.assertRaisesRegex(Failure, "couldn't write .*b.tsv"),
+            ):
+                workshop.replace_files(changes)
+            self.assertEqual(self.b.read_text(), "b\n")
+            if edited:
+                self.assertEqual(path.read_text(), "user edit\n")
+                self.assertIn("new.tsv, which was edited", output.getvalue())
+            else:
+                self.assertFalse(path.exists())
+                self.assertNotIn("WARNING", output.getvalue())
+
     def test_a_failure_or_an_interruption_writes_neither(self):
         def fail(n, args):
             if n == 2:
@@ -2229,6 +2334,59 @@ class SteamCalls(unittest.TestCase):
         self.lib.folder = self.dir / "elsewhere"
         with self.assertRaisesRegex(Failure, "its About/About.xml isn't in"):
             self.steam.subscribe("123")
+
+    def test_installed_state_without_install_info_cannot_supply_a_mod(self):
+        self.lib.states[123] = workshop.ITEM_SUBSCRIBED | workshop.ITEM_INSTALLED
+        for success in (False, True):
+            # Even a successful call can leave the output buffer empty.
+            with (
+                self.subTest(success=success),
+                mock.patch.object(
+                    self.lib,
+                    "SteamAPI_ISteamUGC_GetItemInstallInfo",
+                    return_value=success,
+                ),
+                self.assertRaisesRegex(
+                    Failure,
+                    "Steam says it's installed, but its About/About.xml isn't in None",
+                ),
+            ):
+                self.steam.subscribe("123")
+        self.assertEqual(self.lib.calls, [])
+        self.assertEqual(self.lib.held(), ["123"])
+
+    def test_failed_api_result_reconciles_an_applied_change_once(self):
+        for success in (False, True):
+            with self.subTest(success=success):
+                _, lib, steam = self.stepped()
+
+                def ambiguous(
+                    utils, handle, buffer, size, callback, failed, success=success
+                ):
+                    # Return a plausible success in the buffer even though the call failed.
+                    ctypes.memmove(buffer, workshop.CALL_RESULT.pack(1, 123), size)
+                    ctypes.cast(failed, ctypes.POINTER(ctypes.c_bool))[0] = success
+                    return success
+
+                with (
+                    mock.patch.object(
+                        lib,
+                        "SteamAPI_ISteamUtils_GetAPICallResult",
+                        side_effect=ambiguous,
+                    ),
+                    self.assertRaisesRegex(Failure, "123: Steam gave no answer"),
+                ):
+                    steam.subscribe("123")
+                self.assertEqual(lib.held(), ["123"])
+                with self.quiet() as output:
+                    steam.restore()
+                    steam.restore()
+                self.assertEqual(lib.held(), [])
+                self.assertFalse(steam.pending)
+                self.assertEqual(
+                    [op for op, *_ in lib.calls], ["subscribe", "unsubscribe"]
+                )
+                self.assertNotIn("WARNING", output.getvalue())
 
     def test_what_it_puts_back(self):
         """Steam's state of each item it changed is put back as it was before, whatever Steam answered."""
@@ -2448,6 +2606,37 @@ class SteamCalls(unittest.TestCase):
                 else:
                     self.assertEqual(calls[3:], [])
                     self.assertRegex(text, r"  445, not subscribed before: Steam hadn't finished subscribing to it within 30 s, and may yet\. To put it back: python3 -I \S*run\.py workshop unsubscribe 445\n")  # fmt: skip
+
+    def test_a_subscription_completed_only_after_its_last_turn_is_reported(self):
+        clock, lib, steam = self.stepped()
+        lib.script[("subscribe", 123)] = [(1, 4)]
+        clock.stop_at = 0.25
+        with self.assertRaises(KeyboardInterrupt):
+            steam.set_subscribed("123", True)
+        # One callback ran before interruption. Two more run in settle(0).
+        # Deliver the last one during the final state check, after both turns.
+        reconcile = steam.reconcile
+        checks = 0
+
+        def check():
+            nonlocal checks
+            checks += 1
+            if checks == 3:
+                lib.SteamAPI_RunCallbacks()
+            reconcile()
+
+        with (
+            mock.patch.object(steam, "reconcile", side_effect=check),
+            self.quiet() as output,
+        ):
+            steam.restore(settle=0)
+        self.assertEqual(lib.held(), ["123"])
+        self.assertEqual([op for op, *_ in lib.calls], ["subscribe"])
+        self.assertIn("WARNING", output.getvalue())
+        self.assertIn(
+            "Steam finished subscribing to it only after its turn", output.getvalue()
+        )
+        self.assertIn("workshop unsubscribe 123", output.getvalue())
 
     def test_too_many_requests_after_the_wait(self):
         """Result 84 that comes once putting back stopped waiting for it holds back the requests after it."""
