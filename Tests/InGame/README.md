@@ -223,8 +223,13 @@ Recovery keeps the current player logs and remaining staged copies under
 `.rimworld-recovered-*` beside the recovery folder. The console prints the
 location. Inspect the logs and `session/copies` there for newer work before
 removing the archive yourself. A deleted test copy and regular Finder
-`.DS_Store` files are safe to ignore. Replacements and changed backups
-still stop recovery. Normal cleanup at the end of a run creates no archive.
+`.DS_Store` files are safe to ignore. Normal cleanup at the end of a run
+creates no archive.
+
+After a crash, recovery preserves edits inside original mod folders already
+in `Mods`, whether they never moved or an earlier recovery attempt put them
+back. The runner still checks that each folder is the original. Older
+recovery records without `install_id` also require the contents to match.
 
 With the game closed and the locks held, the next run also cleans up
 abandoned `.rimworld-prepare-*` and `.rimworld-restored-*` folders.
@@ -234,8 +239,10 @@ contents and any parked originals are left in place.
 Once a restore has finished, cleanup checks the leftover session files
 without reading the mods you may have updated since then.
 
-If an original, backup or destination has changed, the runner stops and
-preserves the conflict for inspection. Keep the recovery folder intact.
+Recovery stops if an original is missing, a mod folder has been replaced,
+or a parked original or log backup has changed. It also stops if the game,
+`Mods` or logs directory has changed or another folder occupies a parked
+mod's destination. Keep the recovery folder intact.
 Resolve the reported conflict before retrying. Use the original runner for
 an interrupted legacy shell run. Backups from the earlier shared prototype
 without a recovery record still need manual inspection.
