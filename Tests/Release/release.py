@@ -319,6 +319,15 @@ class Config:
     def tag_for(self, version):
         return self.tag.replace("{version}", version)
 
+    def checklist(self):
+        """Manual checks to record at qualification and confirm at verification."""
+        checks = list(self.manual_checks)
+        if self.tests is None:
+            checks.append(
+                f"{self.where} gives no in-game tests: load the download in RimWorld and check it by hand."
+            )
+        return checks
+
     def reviewed(self, version, tag):
         """The list reviewed for a declaration the game reads for one version."""
         return self.declarations_by_version.get(version, {}).get(
@@ -945,6 +954,10 @@ def loaded_folders(files, version):
     ]
 
 
+def mod_version(about):
+    return (about.findtext("modVersion") or "").strip() if about is not None else None
+
+
 def metadata_problems(config, files, evaluated):
     """What release.toml requires of the mod's metadata: its package ID and identifier, the declarations reviewed, a
     version of three numbers, and, for a mod with code, a DLL the game loads for each supported version, and the
@@ -952,14 +965,13 @@ def metadata_problems(config, files, evaluated):
     nothing else to give the DLL another. The XML check has the rest, the version the same in About.xml, Manifest.xml
     and the project among them. Returns the version and the problems."""
     problems = []
-    version = None
     if "About/About.xml" not in files:
         problems.append(f"{config.folder} has no About/About.xml")
     about = parse_xml(files.get("About/About.xml", (None, b""))[1])
+    version = mod_version(about)
     if about is not None:
         if (about.findtext("packageId") or "") != config.package_id:
             problems.append(f"About/About.xml: the packageId isn't {config.package_id}")
-        version = (about.findtext("modVersion") or "").strip()
         review = f"if the change is meant, review it and update mod.declarations in {config.where}"
         problems += attribute_problems(about)
         for tag in PLAIN:
@@ -2029,11 +2041,7 @@ def command_qualify(args):
         f"Qualifying {config.package}, {'a snapshot of the working tree' if source.snapshot else source.commit},"
         f" in {out}"
     )
-    manual_checks = list(config.manual_checks)
-    if tests is None:
-        manual_checks.append(
-            f"{config.where} gives no in-game tests: load the download in RimWorld and check it by hand."
-        )
+    manual_checks = config.checklist()
     report = {
         "created": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
         "commit": source.commit,
@@ -2328,9 +2336,10 @@ def command_verify(args):
     package = report.get("package", {})
     if not isinstance(package, dict):
         raise Failure(f"{path} has invalid package evidence: expected an object")
-    manual_checks = report.get("manual_checks", [])
-    if not isinstance(manual_checks, list) or not all(
-        isinstance(item, str) for item in manual_checks
+    reported_checks = report.get("manual_checks")
+    if "manual_checks" in report and (
+        not isinstance(reported_checks, list)
+        or not all(isinstance(item, str) for item in reported_checks)
     ):
         raise Failure(f"{path} has invalid manual checks: expected a list of strings")
     problems += tag_problems(root, tag, commit, False, True)
@@ -2343,6 +2352,22 @@ def command_verify(args):
         raise Failure(
             f"can't read the settings of the report's commit, {commit}: {e}"
         ) from None
+    manual_checks = config.checklist()
+    if reported_checks != manual_checks:
+        problems.append(
+            f"the report's manual checks differ from those required by {relative} at {commit}"
+        )
+    # Check the version before using it in a download path. Read the same
+    # committed files for both the version and the inventory comparison.
+    files = package_files(mod_files(root, commit, config.folder))
+    committed_version = mod_version(parse_xml(files.get("About/About.xml", b"")))
+    if version != committed_version or not VERSION.fullmatch(version):
+        report_problems(problems)
+        say(
+            f"FAILED: cannot verify report version {version!r} against modVersion {committed_version} "
+            f"in {config.folder}/About/About.xml at {commit}"
+        )
+        return 1
     problems += evidence_problems(report, config, out)
     if config.tag_for(version) != tag:
         problems.append(
@@ -2424,10 +2449,7 @@ def command_verify(args):
         if recorded != f"{sha256(data)}  {name}\n":
             problems.append(f"{checksum.name} doesn't give the ZIP's SHA-256")
     problems += zip_problems(data, entries, top)
-    if (
-        inventory_text(package_files(mod_files(root, commit, config.folder)))
-        != inventory
-    ):
+    if inventory_text(files) != inventory:
         problems.append(f"the mod's files at {tag} aren't those in the download")
     problems += folder_problems(
         config, out / "extracted" / top, entries, "the extracted folder", workshop=False

@@ -110,7 +110,13 @@ is still a warning.
 After qualification, create the annotated tag locally. Verification checks
 eligibility, the tag's target, the shared commit and hashes against the tagged
 commit's pin, the inventory against that commit, the ZIP and checksum,
-and the extracted files. Keep the `tests/<group>/results` directories
+and the extracted files. The reported version must match `modVersion` in
+the tagged commit's `About/About.xml`. The report must include the exact
+manual checklist from that commit's settings, in order, including the
+reminder to load the download by hand when there are no in-game tests.
+Verification checks the instructions. You still perform those checks by hand.
+
+Keep the `tests/<group>/results` directories
 beside the report. Verification checks every configured group, its exit
 status and its recorded launches and skips against the archived outcomes.
 It rejects inconsistent eligibility fields and compressed ZIP entries.

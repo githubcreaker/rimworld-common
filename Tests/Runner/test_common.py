@@ -202,6 +202,68 @@ class External(unittest.TestCase):
         report.write_text(json.dumps(data))
         self.assertEqual(self.cli("verify", "--report", str(report)).returncode, 1)
 
+    def test_verify_rejects_a_consistently_relabeled_download(self):
+        self.prepare(self.pin)
+        done = self.cli("qualify", "--out", str(self.out))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        path = self.out / release.REPORT
+        report = json.loads(path.read_text())
+        package = report["package"]
+        old, new = package["zip"], "Example-1.0.1.zip"
+        (self.out / old).rename(self.out / new)
+        (self.out / f"{old}.sha256").unlink()
+        (self.out / f"{new}.sha256").write_text(f"{package['zip_sha256']}  {new}\n")
+        package["zip"] = new
+        report.update(version="1.0.1", tag="v1.0.1")
+        path.write_text(json.dumps(report))
+        git(self.root, "tag", "-a", "-m", "Wrong version", "v1.0.1")
+        # Even the working tree agrees. Only the committed metadata says 1.0.0.
+        write(self.root / "Example/About/About.xml", ABOUT.format(version="1.0.1"))
+        done = self.cli("verify", "--report", str(path))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("About/About.xml", done.stdout)
+        self.assertIn("modVersion 1.0.0", done.stdout)
+        self.assertIn("1.0.1", done.stdout)
+        self.assertNotIn("PASSED:", done.stdout)
+        self.assertNotIn("Traceback", done.stderr)
+
+    def test_verify_requires_the_committed_manual_checks_and_game_reminder(self):
+        checks = ["Review the preview.", "Review the changelog."]
+        self.prepare(self.pin, f"\n[release]\nmanual_checks = {json.dumps(checks)}\n")
+        done = self.cli("qualify", "--out", str(self.out))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        git(self.root, "tag", "-a", "-m", "Test release", "v1.0.0")
+        path = self.out / release.REPORT
+        report = json.loads(path.read_text())
+        expected = report.pop("manual_checks")
+        self.assertEqual(expected[:-1], checks)
+        self.assertIn("load the download in RimWorld", expected[-1])
+        # Later edits to the mod's instructions have no bearing on the tag.
+        write(self.root / release.SETTINGS, "broken")
+        done = self.cli("verify", "--report", str(path))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        for check in expected:
+            self.assertIn(check, done.stdout)
+        for changed in (
+            None,
+            [],
+            checks,
+            expected[1:],
+            [*reversed(checks), expected[-1]],
+            ["Unrelated instruction.", *expected[1:]],
+            [*expected, "Extra."],
+        ):
+            with self.subTest(checks=changed):
+                data = (
+                    report if changed is None else dict(report, manual_checks=changed)
+                )
+                path.write_text(json.dumps(data))
+                done = self.cli("verify", "--report", str(path))
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("manual checks", done.stdout)
+                self.assertNotIn("PASSED:", done.stdout)
+                self.assertNotIn("Traceback", done.stderr)
+
     def test_snapshot_verification_diagnoses_the_ineligible_source(self):
         self.prepare(self.pin)
         done = self.cli("qualify", "--worktree", "--out", str(self.out))
@@ -442,6 +504,13 @@ configs = ["core"]
         report = self.out / release.REPORT
         self.assertEqual(self.cli("verify", "--report", str(report)).returncode, 0)
         data = json.loads(report.read_text())
+        self.assertEqual(data["manual_checks"], [])
+        report.write_text(
+            json.dumps({k: v for k, v in data.items() if k != "manual_checks"})
+        )
+        done = self.cli("verify", "--report", str(report))
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("manual checks", done.stdout)
         entry = data["tests"]["demo"]
         for bad, reason in (
             ({}, "doesn't cover exactly the configured test groups"),
