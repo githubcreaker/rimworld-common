@@ -1,14 +1,22 @@
 # Releasing a RimWorld mod
 
-Run the [shared command](../../README.md) from the mod root. It uses the
-settings at `Tests/Release/release.toml` in the selected checkout. Keep
-release output in a new or empty directory outside the repository.
+Run the [shared launcher](../../README.md#start-from-a-mod-checkout) from
+the mod root. It uses the settings at `Tests/Release/release.toml` in the
+selected checkout. Keep release output in a new or empty directory outside
+the repository.
 
 ```bash
-python3 -I ../rimworld-common/Tests/run.py release check
-python3 -I ../rimworld-common/Tests/run.py release qualify --out ~/Releases/MyMod-1.0.0
-python3 -I ../rimworld-common/Tests/run.py release verify --report ~/Releases/MyMod-1.0.0/release-report.json
+python3 -I Tests/run.py release check
+python3 -I Tests/run.py release qualify --out ~/Releases/MyMod-1.0.0
+python3 -I Tests/run.py release verify --report ~/Releases/MyMod-1.0.0/release-report.json
 ```
+
+For a mod without the launcher, use `../rimworld-common/Tests/run.py` in
+those commands. The mod's launcher requires a working-tree pin to start.
+It verifies and caches that revision before handing off to the release
+tools. They select the pin for the source being checked, which may differ
+from the working tree. To work offline, keep any older revisions you need
+in the shared cache or in the adjacent common checkout's Git history.
 
 Exit status 0 means success, 1 means a failed check or ineligible candidate,
 and 2 means the command could not run, for example when a pinned commit

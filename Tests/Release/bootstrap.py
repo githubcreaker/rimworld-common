@@ -1,0 +1,204 @@
+"""Copy this file unchanged to a mod's Tests/run.py. Requires Python 3.11 and Git."""
+
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REMOTE = "https://github.com/githubcreaker/rimworld-common.git"
+LOCK = "Tests/Release/common.sha256"
+
+
+def cache_root():
+    if path := os.environ.get("RIMWORLD_COMMON_CACHE"):
+        return Path(path).expanduser().absolute()
+    if sys.platform == "darwin":
+        base = Path.home() / "Library/Caches"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "rimworld-common"
+
+
+def tool_file(path):
+    return path.suffix in (".py", ".sh", ".targets") and not path.name.startswith(
+        ("test_", "__")
+    )
+
+
+FOLDERS = (".", "Release", "InGame", "Deploy")
+
+
+def common_hashes(tests):
+    return {
+        path.relative_to(tests).as_posix(): hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+        for folder in FOLDERS
+        for path in sorted((tests / folder).iterdir())
+        if tool_file(path)
+    }
+
+
+def pin_text(revision, hashes):
+    return f"# commit {revision}\n" + "".join(
+        f"{hashes[name]}  {name}\n" for name in sorted(hashes)
+    )
+
+
+def pin_revision(pin):
+    header = re.fullmatch(rb"# commit ([0-9a-f]{40})", pin.partition(b"\n")[0])
+    if not header:
+        raise ValueError(f"Invalid commit header in {LOCK}")
+    return header[1].decode("ascii")
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", "-C", root, *args])
+
+
+def has_commit(common, revision):
+    return (common / ".git").exists() and subprocess.run(
+        ["git", "-C", common, "cat-file", "-e", f"{revision}^{{commit}}"],
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+
+
+def cached_checkout(cache, revision, source, verify):
+    """Publish only complete checkouts and verify the winner of a concurrent fetch."""
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = cache / revision
+    if not os.path.lexists(target):
+        with tempfile.TemporaryDirectory(dir=cache) as temp:
+            staged = Path(temp) / "checkout"
+            staged.mkdir()
+            git(staged, "init", "--quiet")
+            cwd, repo = source()
+            # Do not store credentials in the cache or include them in diagnostics.
+            try:
+                result = subprocess.run(
+                    [
+                        "git",
+                        "--git-dir",
+                        staged / ".git",
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--depth=1",
+                        "--",
+                        repo,
+                        revision,
+                    ],
+                    cwd=cwd,
+                    env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+                    check=False,
+                    capture_output=True,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(
+                    "Timed out fetching the pinned common commit"
+                ) from None
+            if result.returncode:
+                raise RuntimeError(
+                    f"Cannot fetch rimworld-common {revision}. Check the repository and network connection"
+                )
+            git(staged, "checkout", "--quiet", "--detach", revision)
+            verify(staged, cached=False)
+            try:
+                staged.rename(target)
+            except OSError:
+                if not os.path.lexists(target):
+                    raise
+    verify(target, cached=True)
+    return target
+
+
+def verified_tools(root, pin, *, cached):
+    """Verify the full pin with this trusted script before running any downloaded code."""
+    if any(
+        p.is_symlink() or not p.is_dir() for p in (root, root / ".git", root / "Tests")
+    ):
+        raise ValueError(f"Invalid common checkout at {root}")
+    revision = git(root, "rev-parse", "HEAD").decode().strip()
+    if revision != pin_revision(pin) or git(root, "diff", "--name-only", "HEAD"):
+        raise ValueError(f"Wrong revision or local changes at {root}")
+    extra = git(root, "ls-files", "--others", "-z").split(b"\0")
+    if any(
+        name and not (cached and b"/__pycache__/" in name and name.endswith(b".pyc"))
+        for name in extra
+    ):
+        raise ValueError(f"Unexpected files in {root}")
+    if pin_text(revision, common_hashes(root / "Tests")).encode() != pin:
+        raise ValueError(f"{LOCK} differs from the shared tools at {revision}")
+
+
+def main(mod, args):
+    common = mod.parent / "rimworld-common"
+    if not args or args[0] in ("-h", "--help"):
+        print(
+            "Usage: python3 Tests/run.py [--dev] COMMAND [ARGS ...]\n"
+            "Use the verified pin by default. --dev uses ../rimworld-common directly.\n"
+            "Commands: validate, xml, game, workshop, deploy, test-deploy, test-runner, release"
+        )
+        return 0
+
+    def run(root, argv):
+        return subprocess.call(
+            [sys.executable, "-I", "-B", root / "Tests/run.py", *argv], cwd=mod
+        )
+
+    if args[0] == "--dev":
+        if not (common / "Tests/run.py").is_file():
+            raise FileNotFoundError(f"--dev requires a checkout at {common}")
+        return run(common, args[1:])
+
+    path = mod / LOCK
+    if path.resolve() != path or not path.is_file():
+        raise ValueError(f"Expected a regular file at {path}")
+    pin = path.read_bytes()
+    revision = pin_revision(pin)
+
+    def source():
+        return mod, common if has_commit(common, revision) else REMOTE
+
+    def verify(root, *, cached):
+        verified_tools(root, pin, cached=cached)
+
+    target = cached_checkout(cache_root(), revision, source, verify)
+    # A clean clone excludes stale bytecode and isolates nested game commands.
+    with tempfile.TemporaryDirectory(prefix="rimworld-common-") as folder:
+        root = Path(folder) / "common"
+        # Historical release commands can also resolve older commits from the
+        # neighboring Git object store, even when this cached clone is shallow.
+        reference = (
+            ["--reference-if-able", common] if (common / ".git").exists() else []
+        )
+        git(
+            mod,
+            "-c",
+            "advice.detachedHead=false",
+            "clone",
+            "--quiet",
+            "--no-hardlinks",
+            *reference,
+            "--",
+            target,
+            root,
+        )
+        # Historical releases may select a different pin from the mod's history.
+        git(root, "remote", "set-url", "origin", REMOTE)
+        verify(root, cached=False)
+        return run(root, args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(Path(__file__).resolve().parents[1], sys.argv[1:]))
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"Cannot start rimworld-common: {error}", file=sys.stderr)
+        sys.exit(1 if isinstance(error, ValueError) else 2)

@@ -1,0 +1,162 @@
+"""Compare and update the shared revision in mod checkouts. Never stage or commit."""
+
+import argparse
+import os
+from pathlib import Path, PurePosixPath
+
+import bootstrap
+import release
+import workshop
+from release import LOCK, SETTINGS, Failure, git, git_text, say
+
+
+def committed_pin(common, revision):
+    """Read Git objects directly, without running historical code or switching branches."""
+    if not bootstrap.has_commit(common, revision):
+        raise Failure(f"Unknown common revision {revision}. Fetch its history first")
+    hashes = {}
+    tree = git(common, "ls-tree", "-r", "-z", revision, "--", "Tests")
+    for record in tree.split(b"\0"):
+        if not record:
+            continue
+        meta, name = record.split(b"\t", 1)
+        path = PurePosixPath(os.fsdecode(name)).relative_to("Tests")
+        if str(path.parent) in bootstrap.FOLDERS and bootstrap.tool_file(path):
+            mode, _, blob = meta.split()
+            if mode not in (b"100644", b"100755"):
+                raise Failure(f"Invalid shared tool at {revision}: {path}")
+            hashes[str(path)] = release.sha256(
+                git(common, "cat-file", "blob", blob.decode())
+            )
+    return bootstrap.pin_text(revision, hashes)
+
+
+def siblings(common, update):
+    """Only existing consumers opt into a bulk update. A new mod needs an explicit path."""
+    for root in sorted(common.parent.iterdir()):
+        if root == common or root.is_symlink() or not (root / ".git").exists():
+            continue
+        if (root / SETTINGS).is_file() and (
+            not update
+            or os.path.lexists(root / LOCK)
+            or git(root, "ls-files", "--", LOCK)
+        ):
+            yield root
+
+
+def read_pin(root):
+    if not (root / ".git").exists() or not (root / SETTINGS).is_file():
+        raise Failure(f"Expected a mod checkout with {SETTINGS} in {root}")
+    path = root / LOCK
+    if path.resolve() != path or (path.exists() and not path.is_file()):
+        raise Failure(f"Expected a regular file at {path}")
+    return workshop.read_text(path)
+
+
+def describe(common, revision, same_tools, target):
+    if revision == target:
+        return "Current"
+    changed = git(
+        common, "diff", "--name-only", "--no-renames", "-z", revision, target
+    ).split(b"\0")[:-1]
+    if changed and all(name.lower().endswith(b".md") for name in changed):
+        return "Documentation only"
+    if same_tools:
+        return "Tool checksums unchanged"
+    return "Tools changed"
+
+
+def launcher_change(root, pin):
+    """Install a missing launcher or refresh an unmodified copy of a published one."""
+    path = root / "Tests/run.py"
+    if path.resolve() != path or (path.exists() and not path.is_file()):
+        raise Failure(f"Expected a regular file at {path}")
+    new = Path(bootstrap.__file__).read_text(encoding="utf-8")
+    old = workshop.read_text(path)
+    if old == new:
+        return None
+    if git(root, "status", "--porcelain", "--", "Tests/run.py"):
+        raise Failure(f"Local changes to {path}")
+    if old is not None:
+        digest = release.sha256(old.encode())
+        if not pin or f"{digest}  Release/bootstrap.py" not in pin.splitlines():
+            raise Failure(f"Refusing to overwrite a custom launcher at {path}")
+    return path, old, new
+
+
+def main(argv, repo=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("action", choices=("status", "update"))
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--repo", action="append", type=Path, help="mod root (repeatable)"
+    )
+    group.add_argument("--all", action="store_true", help="all adjacent pinned mods")
+    parser.add_argument("--dry-run", action="store_true", help="preview an update")
+    parser.add_argument(
+        "--bootstrap", action="store_true", help="also install or refresh Tests/run.py"
+    )
+    args = parser.parse_args(argv)
+    update = args.action == "update"
+    if repo and args.all:
+        parser.error("choose either --repo or --all")
+    if not update and (args.dry_run or args.bootstrap):
+        parser.error("--dry-run and --bootstrap apply to pins update")
+    roots = ([repo] if repo else []) + (args.repo or [])
+    if update and not (roots or args.all):
+        parser.error("pins update requires --repo PATH or --all")
+
+    common = release.COMMON.parent
+    target = git_text(common, "rev-parse", "--verify", "HEAD^{commit}")
+    expected = committed_pin(common, target)
+    if update and release.fingerprint() != expected:
+        raise Failure("The common checkout differs from its committed tools")
+    if not update and git(common, "status", "--porcelain", "--", "Tests"):
+        say("Comparing committed tools only. Tests/ has local changes")
+    if not roots:
+        roots = list(siblings(common, update))
+    if not roots:
+        raise Failure("No adjacent mod checkouts found. Use --repo PATH")
+
+    roots = list(dict.fromkeys(p.resolve() for p in roots))
+    width = max(len(root.name) for root in roots)
+    say(f"{'Mod':<{width}}  Pinned   Common HEAD  Status")
+    known = {target: expected}
+    changes = []
+    errors = False
+    launchers = []
+    for root in roots:
+        short = "-"
+        try:
+            pin = read_pin(root)
+            state = "Missing pin"
+            if pin is not None:
+                revision = bootstrap.pin_revision(pin.encode())
+                short = revision[:7]
+                if revision not in known:
+                    known[revision] = committed_pin(common, revision)
+                if known[revision] != pin:
+                    raise Failure(f"{LOCK} differs from the committed checksums")
+                same = pin.partition("\n")[2] == expected.partition("\n")[2]
+                state = describe(common, revision, same, target)
+            if update and pin != expected:
+                if git(root, "status", "--porcelain", "--", LOCK):
+                    raise Failure(f"Local changes to {LOCK}, leaving it untouched")
+                changes.append((root / LOCK, pin, expected))
+            if args.bootstrap and (change := launcher_change(root, pin)):
+                launchers.append(change)
+                state += ", refresh launcher"
+        except (Failure, OSError, ValueError) as exc:
+            state = f"ERROR: {exc}"
+            errors = True
+        say(f"{root.name:<{width}}  {short:7}  {target[:7]}      {state}")
+    if errors:
+        raise Failure("Check the errors above. No pins changed")
+    if update:
+        count = f"{len(changes)} pin(s) and {len(launchers)} launcher(s)"
+        if args.dry_run:
+            say(f"Would update {count}")
+        else:
+            workshop.replace_files(changes + launchers)
+            say(f"Updated {count}. Review the changes before committing")
+    return 0

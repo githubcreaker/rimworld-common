@@ -648,13 +648,11 @@ def embedded(root):
 
 def common_hashes(common=COMMON):
     """Executable files in the shared toolchain. Mod-specific inputs belong to the mod commit."""
-    return {
-        path.relative_to(common).as_posix(): sha256(path.read_bytes())
-        for folder in (common, common / "Release", common / "InGame", common / "Deploy")
-        for path in sorted(folder.iterdir())
-        if path.suffix in (".py", ".sh", ".targets")
-        and not path.name.startswith(("test_", "__"))
-    }
+    # Keep the standalone mod launcher and release checks on the same format.
+    # Embedded copies of release.py have no shared pin or launcher.
+    import bootstrap
+
+    return bootstrap.common_hashes(common)
 
 
 def common_revision(common=COMMON):
@@ -668,9 +666,9 @@ def common_revision(common=COMMON):
 
 
 def pin_text(revision, hashes):
-    return f"# commit {revision}\n" + "".join(
-        f"{hashes[name]}  {name}\n" for name in sorted(hashes)
-    )
+    import bootstrap
+
+    return bootstrap.pin_text(revision, hashes)
 
 
 def fingerprint(common=COMMON):

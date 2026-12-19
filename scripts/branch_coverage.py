@@ -11,8 +11,19 @@ import sys
 import tempfile
 from pathlib import Path
 
+# `uv` installs this dependency only in the script's isolated environment.
+from coverage import CoverageData  # ty: ignore[import-not-found]
+
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "coverage-report"
+
+
+def source_path(name):
+    # Directory aliases handle common checkouts, but a mod also renames
+    # bootstrap.py to run.py. Attribute that copy to the launcher.
+    if Path(name).match("bootstrap fixtures/*/Tests/run.py"):
+        return str(ROOT / "Tests/Release/bootstrap.py")
+    return name
 
 
 def row(name, stats):
@@ -39,6 +50,13 @@ def main():
             subprocess.run(
                 [sys.executable, "-m", "coverage", *args], cwd=ROOT, env=env, check=True
             )
+            if args == ["combine"]:
+                combined = CoverageData(basename=env["COVERAGE_FILE"])
+                combined.read()
+                env["COVERAGE_FILE"] = str(Path(temp) / "report")
+                mapped = CoverageData(basename=env["COVERAGE_FILE"])
+                mapped.update(combined, map_path=source_path)
+                mapped.write()
 
     results = json.loads(data.read_text(encoding="utf-8"))
     lines = [

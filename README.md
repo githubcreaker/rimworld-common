@@ -6,22 +6,65 @@ matrix, the C# harness and fixtures, and the expectations for each scenario.
 Fix the shared code here once. A mod can adopt a reviewed revision on its own
 release schedule.
 
-Clone [`rimworld-common`](https://github.com/githubcreaker/rimworld-common)
-beside the mod checkouts. Each mod can pin a different common commit in
-`Tests/Release/common.sha256`. The shared `release` command reads the pin
-from the selected mod source and verifies the exact commit and checksums.
-If the development checkout has edits under `Tests/` or is at a different
-commit, the launcher uses a [cached checkout](Tests/Release/RELEASE.md#check)
-for that revision. Your branch and local edits stay in place.
+## Start from a mod checkout
 
-Development commands such as `game`, `validate` and `test-runner` use the
-checkout you invoke. This lets you test framework changes across mods
-before updating any pins.
+With Git and Python 3.11 or newer, run these commands from a mod that has
+the shared launcher. Both leave RimWorld closed.
+
+```bash
+python3 Tests/run.py validate
+python3 Tests/run.py xml
+```
+
+Each mod pins a common commit and checksums in `Tests/Release/common.sha256`.
+On first use, the launcher gets that commit from `../rimworld-common` if
+available, or from [GitHub](https://github.com/githubcreaker/rimworld-common).
+It verifies the pin before adding the checkout to the shared
+[cache](Tests/Release/RELEASE.md#check). Subsequent runs can use the cache
+offline. Each run uses a clean temporary clone, leaving the cache and any
+local edits alone. A missing or invalid pin stops the launcher.
+
+To try unpublished changes, clone `rimworld-common` beside the mod checkouts
+and use `python3 Tests/run.py --dev validate`. The `--dev` flag goes before
+the command and selects the adjacent checkout. The shared `release` command
+still reads the pin from the selected mod source and verifies the exact
+commit and checksums. It can retrieve a different revision from the cache
+without switching branches or changing local edits.
+
+## Manage common revisions
+
+Run these commands from `rimworld-common`. They compare pins with its
+local `HEAD`. Fetch and review the revision you intend to share first.
+
+```bash
+python3 -I Tests/run.py pins status
+python3 -I Tests/run.py pins update --all --dry-run
+python3 -I Tests/run.py pins update --repo ../rimworld-old-wounds
+python3 -I Tests/run.py pins update --all
+```
+
+`pins status` compares adjacent mod checkouts with the committed tools
+without fetching or writing files. A documentation-only change can wait
+until a mod next needs an update. Unchanged tool checksums can also mean
+changes to examples, tests or workflows. Review those changes separately.
+
+Push the reviewed common commit before adopting it in a mod. Updates require
+a clean shared `Tests/` tree. Use `--repo PATH` for one mod or repeat it for
+several. `--all` updates adjacent mod repositories that already have a pin.
+Use `--dry-run` to preview the selection. The command checks every selected
+pin against local Git history before writing any changes. It preserves
+unrelated edits and leaves staging, commits and pushes to you.
+
+Add `--bootstrap` to install the [launcher](Tests/Release/bootstrap.py) or
+refresh an unchanged copy from the previously pinned revision. Custom
+launchers are left alone and block the requested refresh. Without this
+option, updates only change `Tests/Release/common.sha256`.
 
 ## Try it with the existing mods
 
-From this directory, these commands use the adjacent checkouts as they are.
-They leave the game closed and leave Steam subscriptions alone.
+From this directory, development commands such as `game`, `validate` and
+`test-runner` use the common checkout you invoke, including local edits.
+These examples leave the game closed and Steam subscriptions alone.
 
 ```bash
 python3 -I Tests/run.py --repo ../rimworld-more-or-less-rebuff validate
@@ -47,6 +90,7 @@ python3 -I ../rimworld-common/Tests/run.py game --help
 | Command | What it does |
 | --- | --- |
 | `fingerprint` | Prints the common commit and checksums for a clean checkout. The mod's XML workflow compares this output with its pin. |
+| `pins status`, `pins update` | [Compare and update mod pins](#manage-common-revisions) from this checkout. |
 | `validate` | Cross-checks the runner profile, shipped files, test mods, recorded versions and release groups. Tries Workshop group edits in memory. |
 | `xml [paths...]` | Checks the working tree, including test mods, translations and version consistency. See [XML rules](Tests/Release/XML.md). |
 | `workshop status` | Compares installed game and Workshop files with the last successful test record. Reports missing items, changes and duplicate package IDs. |
@@ -90,8 +134,8 @@ subscriptions. Their checks cover that mod's input files only. Use
 
 3. Switch release callers and the `runner` line in `[tests]` together.
    Update scripts, CI and instructions to use
-   `python3 -I ../rimworld-common/Tests/run.py release` for `check`,
-   `qualify` and `verify`. The vendored `release.py` scripts expand only
+   `python3 -I Tests/run.py release` with the launcher installed in step 4
+   for `check`, `qualify` and `verify`. The vendored `release.py` scripts expand only
    `{python}` and would pass a literal `{common}/run.py` to Python.
 
    ```toml
@@ -106,30 +150,29 @@ subscriptions. Their checks cover that mod's input files only. Use
 4. Review the shared commit and record its ID and checksums in the mod.
    Run these commands from the mod root. XML CI can adopt this step
    independently of switching the game runner. If the mod already uses the
-   workflow and the intended pin, start with `validate`.
+   launcher, workflow and intended pin, start with `validate`.
 
    ```bash
-   common=../rimworld-common/Tests
-   pin=Tests/Release/common.sha256
-   python3 -I "$common/run.py" fingerprint > "$pin.new" && mv "$pin.new" "$pin"
+   python3 -I ../rimworld-common/Tests/run.py pins update --repo . --bootstrap
    mkdir -p .github/workflows
-   cp "$common/CI/xml.yml" .github/workflows/xml.yml
-   python3 -I ../rimworld-common/Tests/run.py validate
-   python3 -I ../rimworld-common/Tests/run.py release check --worktree
-   python3 -I ../rimworld-common/Tests/run.py test-deploy
-   python3 -I ../rimworld-common/Tests/run.py test-runner --all
+   cp ../rimworld-common/Tests/CI/xml.yml .github/workflows/xml.yml
+   python3 -I Tests/run.py validate
+   python3 -I Tests/run.py release check --worktree
+   python3 -I Tests/run.py test-deploy
+   python3 -I Tests/run.py test-runner --all
    ```
 
 5. Compare a real game run with the mod's existing runner. Update its
    documentation, repository tests, scripts and CI callers before retiring
-   vendored tools. Keep mod-specific assertions. Commit the profile, supporting
-   files, runner setting and checksum file together in the mod when ready.
+   vendored tools. Keep mod-specific assertions. Commit `Tests/run.py`, the
+   profile, supporting files, runner setting and checksum file together when ready.
 
 The checkout used for `release qualify` runs the **selected commit's** runner.
 An unchanged mod still invokes its original shell script. `test-runner`
-rehearses the switch in a temporary snapshot. A missing checksum file allows
-release checks with a warning and blocks release eligibility. A mismatch fails
-the release check. To update, review the common revision, regenerate the pin
+rehearses the switch in a temporary snapshot. When invoked directly from the
+common checkout, `release` allows a missing pin with a warning and blocks
+release eligibility. A mismatch fails the release check. To update,
+review the common revision, regenerate the pin
 and inspect the diff. The [XML workflow](Tests/CI/xml.yml) reads that commit,
 checks out the shared repository beside the mod, compares the entire pin,
 then runs the shared XML tests and checker. Push the common commit before

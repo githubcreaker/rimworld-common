@@ -2,14 +2,15 @@
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+import bootstrap
 import release
+from bootstrap import cache_root
 from release import LOCK, Failure, git, git_text, say
 
 
@@ -61,16 +62,6 @@ def selected_pin(root, args):
     return git(root, "show", f"{commit}:{LOCK}")
 
 
-def cache_root():
-    if path := os.environ.get("RIMWORLD_COMMON_CACHE"):
-        return Path(path).expanduser().absolute()
-    if sys.platform == "darwin":
-        base = Path.home() / "Library/Caches"
-    else:
-        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return base / "rimworld-common"
-
-
 def verify_checkout(root, pin, *, cached=False):
     """Check the detached checkout before importing or executing anything in it."""
     if (
@@ -92,70 +83,20 @@ def verify_checkout(root, pin, *, cached=False):
         raise Failure(f"{LOCK} differs from the shared tools at {root}")
 
 
-def fetch(staged, revision):
-    """Fetch only into the cache. The pin supplies a commit, never a Git URL."""
-    common = release.COMMON.parent
-    local = subprocess.run(
-        ["git", "-C", common, "cat-file", "-e", f"{revision}^{{commit}}"],
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    source = (
-        str(common)
-        if local.returncode == 0
-        else git_text(common, "remote", "get-url", "origin")
-    )
-    # Resolve relative remotes beside the common checkout. Keep credentials
-    # out of diagnostics and FETCH_HEAD when the remote is a URL.
-    try:
-        result = subprocess.run(
-            [
-                "git",
-                "--git-dir",
-                staged / ".git",
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--depth=1",
-                "--",
-                source,
-                revision,
-            ],
-            cwd=common,
-            env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
-            check=False,
-            capture_output=True,
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        raise Unavailable("Timed out fetching the pinned common commit") from None
-    if result.returncode:
-        raise Unavailable(
-            "Cannot fetch the pinned common commit. Check rimworld-common's origin and revision"
-        )
-
-
 def checkout(revision, pin):
-    cache = cache_root()
-    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-    target = cache / revision
-    if not os.path.lexists(target):
-        with tempfile.TemporaryDirectory(dir=cache) as temp:
-            staged = Path(temp) / "checkout"
-            staged.mkdir()
-            git(staged, "init", "--quiet")
-            fetch(staged, revision)
-            git(staged, "checkout", "--quiet", "--detach", revision)
-            verify_checkout(staged, pin)
-            try:
-                staged.rename(target)
-            except OSError:
-                # Another launcher may have published this revision first.
-                if not os.path.lexists(target):
-                    raise
-    verify_checkout(target, pin, cached=True)
-    return target
+    def source():
+        common = release.COMMON.parent
+        if bootstrap.has_commit(common, revision):
+            return common, common
+        return common, git_text(common, "remote", "get-url", "origin")
+
+    def verify(root, *, cached):
+        verify_checkout(root, pin, cached=cached)
+
+    try:
+        return bootstrap.cached_checkout(cache_root(), revision, source, verify)
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        raise Unavailable(str(exc)) from None
 
 
 def child_argv(args, argv):

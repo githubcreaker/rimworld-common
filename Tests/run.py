@@ -17,7 +17,6 @@ def main(argv=None):
     parser.add_argument(
         "--repo",
         type=Path,
-        default=Path.cwd(),
         help="mod repository root (default current directory)",
     )
     parser.add_argument(
@@ -32,6 +31,7 @@ def main(argv=None):
             "test-deploy",
             "test-runner",
             "fingerprint",
+            "pins",
         ),
     )
     parser.add_argument(
@@ -39,12 +39,16 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     try:
+        if args.command == "pins":
+            import pins
+
+            return pins.main(args.args, args.repo)
         if args.command == "fingerprint":
             if args.args:
                 parser.error("fingerprint takes no arguments")
             print(release.fingerprint(), end="")
             return 0
-        os.chdir(args.repo)
+        os.chdir(args.repo or Path.cwd())
         if args.command != "release" and not Path(release.SETTINGS).is_file():
             parser.error(
                 f"no {release.SETTINGS} in {Path.cwd()}. Give --repo with a mod root"

@@ -1,0 +1,299 @@
+"""Exercise fresh clones, offline reuse and pin changes with local Git remotes."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TESTS / "Release"))
+import bootstrap
+import release
+from test_release import ABOUT, DECLARATIONS, MINIMAL, git, repository
+
+
+class Checkout(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve() / "bootstrap fixtures"
+        self.common = self.root / "rimworld-common"
+        self.common.mkdir(parents=True)
+        self.revision = repository(
+            self.common,
+            {f"Tests/{p}": (TESTS / p).read_bytes() for p in release.common_hashes()},
+        )
+        self.tool = self.common / "Tests/run.py"
+        self.pin = release.fingerprint(self.common / "Tests").encode()
+        self.mod = self.make_mod("First mod")
+        self.cache = self.root / "shared cache"
+        self.cached = self.cache / self.revision
+        self.remote = self.root / "remote"
+
+    def make_mod(self, name, *, pinned=True):
+        root = self.root / name
+        root.mkdir()
+        files = {
+            release.SETTINGS: (MINIMAL + DECLARATIONS).encode(),
+            "Example/About/About.xml": ABOUT.format(version="1.0.0").encode(),
+            "CHANGELOG.md": b"# Changelog\n\n## 1.0.0\n\n- First.\n",
+        }
+        if pinned:
+            files[release.LOCK] = self.pin
+            files["Tests/run.py"] = Path(bootstrap.__file__).read_bytes()
+        repository(root, files)
+        return root
+
+    def cli(self, *args, root=None, expected=0):
+        # Redirect only the fixed upstream URL. No test can contact GitHub.
+        env = dict(
+            os.environ,
+            RIMWORLD_COMMON_CACHE=str(self.cache),
+            GIT_ALLOW_PROTOCOL="file",
+            GIT_CONFIG_COUNT="1",
+            GIT_CONFIG_KEY_0=f"url.{self.remote.as_uri()}.insteadOf",
+            GIT_CONFIG_VALUE_0=bootstrap.REMOTE,
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", (root or self.mod) / "Tests/run.py", *args],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        output = result.stdout + result.stderr
+        self.assertNotIn("Traceback", output)
+        self.assertEqual(result.returncode, expected, output)
+        return output
+
+    def advance(self, filename="README.md"):
+        with (self.common / filename).open("a") as f:
+            f.write("\n# Another version\n")
+        git(self.common, "add", "--", filename)
+        git(self.common, "commit", "-qm", "Update tools")
+        return release.fingerprint(self.common / "Tests").encode()
+
+
+class Bootstrap(Checkout):
+    def test_sibling_can_be_dirty_and_on_another_revision(self):
+        self.advance()
+        self.tool.write_text("raise SystemExit('local edits ran')\n")
+        self.assertIn("0 problem(s)", self.cli("xml"))
+        self.assertEqual(git(self.cached, "rev-parse", "HEAD"), self.revision)
+        self.assertIn("local edits ran", self.cli("--dev", "xml", expected=1))
+        self.assertIn("local edits ran", self.tool.read_text())
+        self.assertFalse(list(self.cached.rglob("__pycache__")))
+
+    def test_fresh_clone_fetches_once_and_another_mod_works_offline(self):
+        second = self.make_mod("Second")
+        self.common.rename(self.remote)
+        self.assertIn("0 problem(s)", self.cli("xml"))
+        self.remote.rename(self.root / "offline")
+        self.assertIn("PASSED", self.cli("release", "check", root=second))
+        self.assertIn("0 problem(s)", self.cli("xml", root=second))
+        self.assertEqual(list(self.cache.iterdir()), [self.cached])
+        self.assertFalse(list(self.cached.rglob("__pycache__")))
+        self.assertEqual(git(second, "status", "--porcelain"), "")
+        self.assertIn("--dev requires", self.cli("--dev", "validate", expected=2))
+
+    def test_forwards_arguments_and_returns_command_status(self):
+        self.tool.write_text(
+            "import sys, os\nprint(os.getcwd(), repr(sys.argv[1:]), sys.flags.isolated)\nsys.exit(17)\n"
+        )
+        pin = self.advance("Tests/run.py")
+        (self.mod / release.LOCK).write_bytes(pin)
+        args = ["game", "--plan", "with spaces", "--config=core"]
+        self.assertIn(f"{self.mod} {args!r} 1", self.cli(*args, expected=17))
+
+    def test_release_can_select_an_older_pin_from_local_history_offline(self):
+        previous = git(self.mod, "rev-parse", "HEAD")
+        (self.mod / release.LOCK).write_bytes(self.advance())
+        git(self.mod, "commit", "-qam", "New pin")
+        out = self.cli("release", "check", "--commit", previous)
+        self.assertIn(f"Using pinned rimworld-common {self.revision}", out)
+        self.assertIn("PASSED", out)
+        self.assertEqual(git(self.cached, "rev-parse", "HEAD"), self.revision)
+
+    def test_no_fetch_for_help_or_missing_invalid_and_linked_pins(self):
+        path = self.mod / release.LOCK
+        path.unlink()
+        self.assertIn("--dev", self.cli("--help"))
+        self.assertIn("regular file", self.cli("xml", expected=1))
+        path.write_text("# commit ../escape\n")
+        self.assertIn("Invalid commit", self.cli("xml", expected=1))
+        target = path.rename(self.root / "actual")
+        path.symlink_to(target)
+        self.assertIn("regular file", self.cli("xml", expected=1))
+        self.assertFalse(self.cache.exists())
+
+    def test_mismatched_hashes_prevent_publication_and_execution(self):
+        self.tool.write_text("raise SystemExit('must never run')\n")
+        new = self.advance("Tests/run.py")
+        path = self.mod / release.LOCK
+        for bad in (
+            new.splitlines(keepends=True)[0],
+            new + b"extra\n",
+            new.split(b"\n", 1)[0] + b"\n" + self.pin.split(b"\n", 1)[1],
+        ):
+            path.write_bytes(bad)
+            out = self.cli("xml", expected=1)
+            self.assertIn("differs", out)
+            self.assertNotIn("must never run", out)
+            self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_cache_cannot_substitute_code_or_a_different_checkout(self):
+        self.cli("xml")
+        extra = self.cached / "Tests/Runner"
+        extra.mkdir()
+        (extra / "validate.py").write_text("raise SystemExit('unexpected code')")
+        self.assertIn("Unexpected files", self.cli("validate", expected=1))
+        (extra / "validate.py").unlink()
+        (self.cached / "Tests/run.py").write_text("raise SystemExit('altered code')")
+        self.assertIn("local changes", self.cli("xml", expected=1))
+        directory = self.cached.rename(self.root / "old cache")
+        self.cached.symlink_to(directory)
+        self.assertIn("Invalid common checkout", self.cli("xml", expected=1))
+
+    def test_unavailable_commit_does_not_run_sibling_or_leave_partial_cache(self):
+        (self.mod / release.LOCK).write_bytes(
+            self.pin.replace(self.revision.encode(), b"f" * 40)
+        )
+        self.assertIn("Cannot fetch", self.cli("xml", expected=2))
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+
+class Pins(Checkout):
+    def pins(self, *args, expected=0):
+        return self.cli("pins", *args, root=self.common, expected=expected)
+
+    def test_status_compares_committed_changes_without_touching_files(self):
+        self.assertIn("Current", self.pins("status"))
+        self.advance()
+        self.assertIn("Documentation only", self.pins("status"))
+        self.advance("Tests/test_only.py")
+        self.assertIn("Tool checksums unchanged", self.pins("status"))
+        self.advance("Tests/InGame/runner.py")
+        self.assertIn("Tools changed", self.pins("status"))
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+        self.assertFalse(self.cache.exists())
+
+    def test_updates_selected_mod_then_all_without_staging_or_touching_other_edits(
+        self,
+    ):
+        second = self.make_mod("Second")
+        other = self.make_mod("Unpinned", pinned=False)
+        new = self.advance()
+        (self.mod / "notes").write_text("keep")
+        git(self.mod, "add", "notes")
+        before = git(self.mod, "write-tree")
+        self.assertIn("requires", self.pins("update", expected=2))
+        self.assertIn("Would update 2", self.pins("update", "--all", "--dry-run"))
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+        self.assertIn("Updated 1", self.pins("update", "--repo", self.mod.name))
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), new)
+        self.assertEqual((second / release.LOCK).read_bytes(), self.pin)
+        self.assertIn("Updated 1", self.pins("update", "--all"))
+        self.assertEqual((second / release.LOCK).read_bytes(), new)
+        self.assertFalse((other / release.LOCK).exists())
+        self.assertEqual(before, git(self.mod, "write-tree"))
+        self.assertEqual((self.mod / "notes").read_text(), "keep")
+        self.assertIn("Updated 0", self.pins("update", "--all"))
+
+    def test_explicit_adoption_installs_the_canonical_launcher(self):
+        other = self.make_mod("New", pinned=False)
+        self.assertIn("Missing pin", self.pins("status", "--repo", other))
+        self.cli("--repo", other, "pins", "update", "--bootstrap", root=self.common)
+        self.assertEqual((other / release.LOCK).read_bytes(), self.pin)
+        self.assertEqual(
+            (other / "Tests/run.py").read_bytes(), Path(bootstrap.__file__).read_bytes()
+        )
+        self.assertIn("0 problem(s)", self.cli("xml", root=other))
+
+    def test_bootstrap_refreshes_an_official_copy_and_preserves_custom_code(self):
+        new = self.advance("Tests/Release/bootstrap.py")
+        self.pins("update", "--all", "--bootstrap")
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), new)
+        self.assertEqual(
+            (self.mod / "Tests/run.py").read_bytes(),
+            (self.common / "Tests/Release/bootstrap.py").read_bytes(),
+        )
+        other = self.make_mod("Custom")
+        (other / "Tests/run.py").write_text("print('custom')\n")
+        git(other, "commit", "-qam", "My own launcher")
+        self.assertIn(
+            "custom launcher",
+            self.pins("update", "--repo", other, "--bootstrap", expected=2),
+        )
+        self.assertEqual((other / release.LOCK).read_bytes(), self.pin)
+
+    def test_bulk_errors_leave_every_pin_intact(self):
+        second = self.make_mod("Second")
+        path = second / release.LOCK
+        self.advance()
+        for broken, reason in (
+            (b"invalid", "Invalid commit header"),
+            (self.pin + b"extra", "differs"),
+            (
+                self.pin.replace(self.revision.encode(), b"f" * 40),
+                "Unknown common revision",
+            ),
+        ):
+            path.write_bytes(broken)
+            self.assertIn(reason, self.pins("update", "--all", expected=2))
+            self.assertEqual(path.read_bytes(), broken)
+            self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+        path.unlink()
+        self.assertIn("Local changes", self.pins("update", "--all", expected=2))
+        path.symlink_to(self.mod / release.LOCK)
+        self.assertIn("regular file", self.pins("update", "--all", expected=2))
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+
+    def test_uncommitted_tools_cannot_be_pinned(self):
+        self.advance()
+        (self.common / "Tests/extra.py").touch()
+        self.assertIn("Tests/ has local changes", self.pins("status"))
+        self.assertIn("uncommitted", self.pins("update", "--all", expected=2))
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+
+    def test_invalid_selections_do_not_widen_an_update(self):
+        self.advance()
+        self.assertIn(
+            "choose either",
+            self.cli(
+                "--repo",
+                self.mod,
+                "pins",
+                "update",
+                "--all",
+                root=self.common,
+                expected=2,
+            ),
+        )
+        self.assertIn(
+            "Expected a mod", self.pins("update", "--repo", self.root, expected=2)
+        )
+        self.assertIn(
+            "apply to pins update", self.pins("status", "--bootstrap", expected=2)
+        )
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+
+    def test_bulk_refresh_preserves_a_local_launcher_edit(self):
+        self.advance("Tests/Release/bootstrap.py")
+        second = self.make_mod("Second")
+        tool = second / "Tests/run.py"
+        tool.write_text("# Keep my changes")
+        out = self.pins("update", "--all", "--bootstrap", expected=2)
+        self.assertIn("Local changes", out)
+        self.assertEqual(tool.read_text(), "# Keep my changes")
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+        self.assertEqual(
+            (self.mod / "Tests/run.py").read_bytes(),
+            Path(bootstrap.__file__).read_bytes(),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

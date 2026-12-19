@@ -2,7 +2,7 @@
 branch = True
 source = Tests, Examples
 # The CLI tests also run copies of these modules outside the checkout.
-source_pkgs = run, release, xmlcheck, pinned
+source_pkgs = run, release, xmlcheck, pinned, bootstrap, pins
 patch = subprocess, _exit
 # run.py is executed as a script, not imported by the parent process.
 disable_warnings = module-not-imported
@@ -17,6 +17,7 @@ omit =
 common =
     Tests
     */common/Tests
+    */rimworld-common/Tests
 vendored =
     Tests/Release
     */Tools/Release
