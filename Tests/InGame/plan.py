@@ -102,7 +102,9 @@ def arguments(argv, hooks):
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
-        "--batch", action="store_true", help="use the profile's tested scenario pairs"
+        "--batch",
+        action="store_true",
+        help="use the profile's tested pairs (default) and show process numbers with --plan",
     )
     mode.add_argument(
         "--standalone",
@@ -438,7 +440,7 @@ class Run:
                 == [k.lower() for k in self.extras]
             ]
             group = args.release_group or (known[0] if len(known) == 1 else None)
-            if args.standalone or not (args.batch or args.release_group):
+            if args.standalone:
                 reason = "standalone mode"
             elif group not in known:
                 reason = "custom mod list"

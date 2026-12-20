@@ -125,11 +125,13 @@ further launches would be testing files outside the inventory.
 
 ### Sharing a game process
 
-Local runs start a process per scenario by default. Use `game --batch --plan`
-to see process numbers, or `game --batch --plan-json` for the scenario count,
-process count and ordered plan. Drop the plan flag to run the tests.
-Release qualification uses declared pairs automatically. Pass `--standalone`
-to `game` or `release qualify` for a fresh start every time.
+Local runs and release qualification use the profile's eligible pairs by
+default. Pass `--standalone` to `game` or `release qualify` to start a fresh
+process for every scenario.
+
+Use `game --plan-json` to see the scenario count, process count and ordered
+plan. The plain `game --plan` output keeps one line per scenario. Explicit
+`--batch` still works and adds process numbers to `game --batch --plan`.
 
 Declare a pair in the profile only when the harness can switch between
 the two scenarios. For example, Old Wounds keeps two independent controls.

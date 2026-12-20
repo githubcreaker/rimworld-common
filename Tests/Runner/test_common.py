@@ -2665,11 +2665,13 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
     def test_batch_planning_controls_and_selection(self):
         controls = 'standalone = ["demo/core"]'
         for flags, expected in (
-            ([], [1, 1, 1, 1]),
+            ([], [1, 1, 2]),
             (["--batch"], [1, 1, 2]),
+            (["--standalone"], [1, 1, 1, 1]),
             (["--release-group", "demo"], [1, 1, 2]),
             (["--release-group", "demo", "--standalone"], [1, 1, 1, 1]),
-            (["--batch", "--window"], [1, 1, 1, 1]),
+            (["--window"], [1, 1, 1, 1]),
+            (["--headless"], [1, 1, 1, 1]),
             (["--batch", "--config", "all", "load"], [2]),
             (["--batch", "--config", "all", "save"], [1]),
         ):
@@ -2701,8 +2703,17 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
         run.launches[1].mods.reverse()
         self.assertEqual(len(list(run.processes())), 2)
 
-    def test_batch_slow_second_phase_and_raw_evidence(self):
-        run = self.paired("--batch", "--config", "core")
+    def test_standalone_starts_each_scenario_in_a_declared_pair(self):
+        run = self.paired("--standalone", "--config", "core")
+        self.launch_game("", expected=0)
+        self.assertFalse(list(run.results.glob("batch-*")))
+        for phase in run.launches:
+            text = phase.log.read_text()
+            self.assertIn("Command line arguments:", text)
+            self.assertIn(f"RESULT PASS scenario={phase.name}", text)
+
+    def test_default_batch_slow_second_phase_and_raw_evidence(self):
+        run = self.paired("--config", "core")
         self.launch_game("slow", expected=0)
         results = (run.results / "outcomes.tsv").read_text().splitlines()
         self.assertEqual(len(results), 3)
