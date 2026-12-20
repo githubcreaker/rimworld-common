@@ -692,7 +692,7 @@ class Checker:
         return load_folder_entries(root)
 
     def defs(self, path, root):
-        """Returns the Defs the file gives the game, as `(type, defName, line)`, for the checks across files."""
+        """Returns the concrete Defs as `(type, defName, node)` for checks across files."""
         found = []
         if root.tag != "Defs":
             self.add(path, root.line, f"the root is <{root.tag}>, not <Defs>")
@@ -714,12 +714,12 @@ class Checker:
                         ),
                     )
                 elif named:
-                    found.append((node.tag, named, node.line))
+                    found.append((node.tag, named, node))
                 continue
             if not name.text:
                 self.add(path, name.line, "an empty <defName>")
                 continue
-            found.append((node.tag, name.text, name.line))
+            found.append((node.tag, name.text, node))
         return found
 
     def patches(self, path, root):
@@ -763,9 +763,10 @@ class Checker:
         return own
 
     def def_injected(self, path, root, keys):
+        entries = []
         if root.tag != "LanguageData":
             self.add(path, root.line, f"the root is <{root.tag}>, not <LanguageData>")
-            return
+            return entries
         for node in root.children:
             key = node.tag
             if node.tag == "rep":  # the older form, which the game still reads
@@ -790,6 +791,8 @@ class Checker:
                     also=[keys[key][0]],
                 )
             keys.setdefault(key, (path, node.line))
+            entries.append((key, node.line))
+        return entries
 
     def across_versions(self, found):
         """Reports the problems found for a mod's versions, once each, naming the versions when a problem's file loads
@@ -842,13 +845,48 @@ def duplicate_defs(found, version, folders, defs):
     """Each `defName` given twice for one type of Def among the files the game loads from these folders."""
     seen = {}
     for path, entries in found.loaded(version, folders, defs).values():
-        for tag, name, line in entries:
+        for tag, name, node in entries:
             if (tag, name) in seen:
                 first = seen[(tag, name)]
-                found.note(version, path, line,
+                found.note(version, path, node.line,
                      f"the {tag} {name} is defined twice, first in {first[0]}:{first[1]}", [first[0]])  # fmt: skip
             else:
-                seen[(tag, name)] = (path, line)
+                seen[(tag, name)] = (path, node.line)
+
+
+def injection_targets(found, version, folders, defs, injections, fields):
+    """For mods that declare a closed set of simple local fields, check the type, Def and field together.
+    An inherited, patched or external field need not appear in the mod's XML, so this is opt-in."""
+    targets = {}
+    for path, entries in found.loaded(version, folders, defs).values():
+        for tag, name, node in entries:
+            targets[(tag, name)] = path, node
+    for path, tag, entries in found.loaded(version, folders, injections).values():
+        if tag not in fields:
+            found.note(
+                version, path, 1, f"{tag} isn't a type in translations.def_fields"
+            )
+            continue
+        for key, line in entries:
+            name, _, field = key.partition(".")
+            if (tag, name) not in targets:
+                found.note(
+                    version, path, line, f"{key} refers to an unknown local {tag}"
+                )
+                continue
+            source, node = targets[(tag, name)]
+            if field not in fields[tag]:
+                found.note(
+                    version,
+                    path,
+                    line,
+                    f"{key} isn't a translated field of {tag} (expected {', '.join(fields[tag])})",
+                    [source],
+                )
+            elif node.find(field) is None:
+                found.note(
+                    version, path, line, f"{key} has no <{field}> in {source}", [source]
+                )
 
 
 def translations(found, version, folders, keyed):
@@ -1184,7 +1222,9 @@ def content_place(relative, folders):
     return best
 
 
-def check(root=".", paths=None, mod=None, version_files=()):
+def check(
+    root=".", paths=None, mod=None, version_files=(), *, translations_config=None
+):
     """Every problem in the repository at root, as (path, line, message). paths limits the problems to those in
     these files and folders, while every file is still read, so that a mod's files are checked together."""
     root = Path(root)
@@ -1197,6 +1237,19 @@ def check(root=".", paths=None, mod=None, version_files=()):
         mod = from_root(root, mod)
         if mod not in abouts:
             raise ValueError(f"{mod} has no About/About.xml")
+    overlay = {}
+    if translations_config and translations_config.test_languages:
+        base = translations_config.test_languages + "/"
+        overlay = {
+            name: "Languages/" + name[len(base) :]
+            for name in files
+            if name.startswith(base) and name.lower().endswith(".xml")
+        }
+        if not overlay:
+            raise ValueError(
+                f"translations.test_languages names {base} with no XML files"
+            )
+        prefixes.append(base)
     checker = Checker()
     parsed = {}
     for name in files:
@@ -1283,11 +1336,17 @@ def check(root=".", paths=None, mod=None, version_files=()):
             candidates |= {
                 f for f, _ in map(load_folder, (t for t, _ in listed)) if f is not None
             }
-        defs, keyed, keyed_folders, injected = {}, {}, {}, {}
-        for relative in inside:
-            name = prefix + relative
+        defs, keyed, keyed_folders, injected, injections = {}, {}, {}, {}, {}
+        content = {
+            prefix + relative: content_place(relative, candidates)
+            for relative in inside
+        }
+        if folder == mod:
+            # The harness is a separate mod, loaded after this one. Check its translations against
+            # this mod, without overriding a shipped translation or supplying any missing English.
+            content.update({name: (None, rest) for name, rest in overlay.items()})
+        for name, place in content.items():
             node = parsed.get(name)
-            place = content_place(relative, candidates)
             if node is None or place is None:
                 continue
             where, rest = place
@@ -1307,14 +1366,22 @@ def check(root=".", paths=None, mod=None, version_files=()):
                 own = checker.keyed(
                     name, node, keyed_folders.setdefault((where, parts[1]), {})
                 )
-                keyed[(where, rest)] = (name, parts[1], own)
+                if where is not None:
+                    keyed[(where, rest)] = (name, parts[1], own)
+                elif parts[1] != "English":
+                    keyed[(where, name)] = (name, "test " + parts[1], own)
             elif (
                 parts[0] == "Languages"
                 and len(parts) >= 5
                 and parts[2] == "DefInjected"
             ):
-                checker.def_injected(
+                targets = checker.def_injected(
                     name, node, injected.setdefault((where, parts[1], parts[3]), {})
+                )
+                injections[(where, rest if where is not None else name)] = (
+                    name,
+                    parts[3],
+                    targets,
                 )
         # The checks across files, among those the game loads for each supported version.
         supported = list(dict.fromkeys(supported)) or [None]
@@ -1328,7 +1395,18 @@ def check(root=".", paths=None, mod=None, version_files=()):
                     f for f, conditional in loaded if not conditional or f == extra
                 ]
                 duplicate_defs(found, version, chosen_folders, defs)
-            translations(found, version, [f for f, _ in loaded], keyed)
+            # None is the test overlay, which loads in every version.
+            folders = [f for f, _ in loaded] + [None]
+            translations(found, version, folders, keyed)
+            if folder == mod and translations_config and translations_config.def_fields:
+                injection_targets(
+                    found,
+                    version,
+                    folders,
+                    defs,
+                    injections,
+                    translations_config.def_fields,
+                )
         checker.across_versions(found)
         versions_by_mod[folder] = versions
 
@@ -1389,7 +1467,7 @@ def check(root=".", paths=None, mod=None, version_files=()):
     return sorted(problems, key=lambda p: (p[0], p[1], p[2]))
 
 
-def main(argv=None):
+def main(argv=None, *, translations_config=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "paths",
@@ -1407,7 +1485,13 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     try:
-        problems = check(".", args.paths, args.mod, args.version_file)
+        problems = check(
+            ".",
+            args.paths,
+            args.mod,
+            args.version_file,
+            translations_config=translations_config,
+        )
     except ValueError as e:
         print(f"xmlcheck: {e}", file=sys.stderr)
         return 2

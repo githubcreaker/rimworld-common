@@ -272,6 +272,8 @@ class Translations:
         str  # every key the code names that starts with this must have an English text
     )
     code: tuple  # the folders of C# code to search, from the repository's root
+    test_languages: str | None  # optional test overlay, outside the shipped mod
+    def_fields: dict  # optional local Def types and their translated fields
 
 
 @dataclass(frozen=True)
@@ -522,13 +524,30 @@ def load_config(text, where=Path(SETTINGS).name):
             fail("build.dll", f"is {build.dll}, which mod.files doesn't list")
 
     translations = None
-    if (section := table(top, "translations", "translations", ("key_prefix", "code"), required=False)) is not None:  # fmt: skip
+    if (section := table(top, "translations", "translations", ("key_prefix", "code", "test_languages", "def_fields"), required=False)) is not None:  # fmt: skip
+        overlay = None
+        if "test_languages" in section:
+            name = "translations.test_languages"
+            overlay = relative(string(section, "test_languages", name), name)
+            if overlay == folder or overlay.startswith(folder + "/"):
+                fail(name, "must be outside the shipped mod")
+        fields = (
+            table(
+                section, "def_fields", "translations.def_fields", None, required=False
+            )
+            or {}
+        )
         translations = Translations(
             string(section, "key_prefix", "translations.key_prefix"),
             tuple(
                 relative(path, "translations.code")
                 for path in strings(section, "code", "translations.code", empty=False)
             ),
+            overlay,
+            {
+                tag: strings(fields, tag, f"translations.def_fields.{tag}", empty=False)
+                for tag in fields
+            },
         )
 
     tests = None
@@ -1024,7 +1043,10 @@ def xml_problems(config, source_dir, version_files):
     """The XML check, xmlcheck.py: every XML file, and the mod's by where they are, as the game reads them."""
     try:
         found = xmlcheck.check(
-            source_dir, mod=config.folder, version_files=version_files
+            source_dir,
+            mod=config.folder,
+            version_files=version_files,
+            translations_config=config.translations,
         )
     except ValueError as error:
         # A required input can be committed but absent from the checkout.
@@ -1225,6 +1247,17 @@ def workshop_problems(config, content, where):
     return []
 
 
+# Keep quoted strings intact so that, for example, a URL doesn't start a
+# comment. The literal second argument of Scribe_*.Look is a save field.
+# Keys passed to helpers, returned from switches or held in arrays still count.
+CS_TOKEN = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])*'"""
+    r'|\bScribe_\w+\s*\.\s*Look\s*\(\s*ref\s+[\w.]+\s*,\s*"[\w.]+"(?=\s*[,)])'
+    r'|@"(?P<verbatim>(?:""|[^"])*)"|"(?P<literal>(?:\\.|[^"\\])*)"',
+    re.DOTALL,
+)
+
+
 def language_problems(config, files, sources):
     """Every key the code names, with the prefix release.toml gives, has its English text. The XML check has the
     rest: each language file's keys, and each translation's keys and arguments against English's."""
@@ -1238,9 +1271,14 @@ def language_problems(config, files, sources):
         ):
             english |= {entry.tag for entry in root}
     key = re.compile(
-        rf'"({re.escape(config.translations.key_prefix)}[A-Za-z0-9_.]*[A-Za-z0-9_])"'
+        rf"{re.escape(config.translations.key_prefix)}[A-Za-z0-9_.]*[A-Za-z0-9_]"
     )
-    used = {found for text in sources.values() for found in key.findall(text)}
+    used = {
+        value
+        for text in sources.values()
+        for token in CS_TOKEN.finditer(text)
+        if (value := token["literal"] or token["verbatim"]) and key.fullmatch(value)
+    }
     return [
         f"{found}, which the code names, has no English text"
         for found in sorted(used - english)

@@ -78,7 +78,9 @@ def main(argv=None):
             options = ["--mod", config.folder]
             if config.build:
                 options += ["--version-file", config.build.project]
-            return xmlcheck.main(options + args.args)
+            return xmlcheck.main(
+                options + args.args, translations_config=config.translations
+            )
         import deploy
 
         return deploy.main(config, args.args, test=args.command == "test-deploy")

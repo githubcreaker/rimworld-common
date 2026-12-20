@@ -77,7 +77,8 @@ The following checks run before a build.
   An update requires the correct `About/PublishedFileId.txt`. This file
   stays out of the download.
 - The tool looks for English text for translation keys named in code and
-  runs each configured lint command.
+  runs each configured lint command. See [translation settings](XML.md#check-translations-against-a-mod)
+  for test language files, keys built at run time and local Def fields.
 
 ### Between releases
 

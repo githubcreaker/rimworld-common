@@ -975,6 +975,50 @@ class Files(unittest.TestCase):
 
 
 class Languages(unittest.TestCase):
+    def test_shared_prefix_for_keys_and_save_data(self):
+        code = {
+            "settings.cs": """
+            /// <see cref="Example.Type"/>
+            // "Example.Comment"
+            /* "Example.Other" */
+            var url = "https://example.org"; Show("Example.Label", "Example.Tip");
+            Scribe_Values.Look(ref option, "Example.Save", false);
+            Scribe_Values.Look(
+                ref settings.value, "Example.OtherSave");
+            var s = @"Example.Verbatim";
+            "Example.Save".Translate();
+            string[] expected = { "Example.Dynamic" };
+        """
+        }
+        self.assertEqual(
+            release.language_problems(config(), mod(), code),
+            [
+                f"Example.{name}, which the code names, has no English text"
+                for name in ("Dynamic", "Label", "Save", "Tip", "Verbatim")
+            ],
+        )
+
+    def test_translation_settings(self):
+        def with_options(options):
+            return config(CONFIG.replace("[tests]", options + "\n[tests]"))
+
+        parsed = with_options(
+            'test_languages = "Tests/Languages"\n[translations.def_fields]\n"Demo.Event" = ["label"]'
+        )
+        self.assertEqual(parsed.translations.def_fields, {"Demo.Event": ("label",)})
+        self.assertEqual(parsed.translations.test_languages, "Tests/Languages")
+        for setting in (
+            'test_languages = "../outside"',
+            'test_languages = "Example/Languages"',
+            "def_fields = { JobDef = [] }",
+            'def_fields = "label"',
+        ):
+            with (
+                self.subTest(setting=setting),
+                self.assertRaisesRegex(release.Failure, "translations"),
+            ):
+                with_options(setting)
+
     def test_every_key_the_code_names_is_in_english(self):
         code = {
             "a.cs": '"Example.Operation".Translate(); ("Example.Settings." + x).Translate();'

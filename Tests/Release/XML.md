@@ -2,7 +2,7 @@
 
 Run the [pinned launcher](../../README.md#start-from-a-mod-checkout) from the mod root with Python 3.11
 or later. No game installation is needed. The command reads the mod folder
-and the optional C# version file from `Tests/Release/release.toml`.
+and any version and translation settings from `Tests/Release/release.toml`.
 
 ```bash
 python3 -I Tests/run.py xml
@@ -51,15 +51,50 @@ never load together.
 | `Defs` | Root, named concrete definitions, duplicates by type and forbidden document type declarations. |
 | `Patches` | Patch root, operations with a class and no document type declarations. |
 | `Languages/*/Keyed` | Unique nonempty keys, English originals, balanced braces, argument names and choice syntax. |
-| `Languages/*/DefInjected` | Translation structure, nonempty entries and duplicates. |
+| `Languages/*/DefInjected` | Translation structure, nonempty entries, duplicates and, when configured, local Def types, names and fields. |
 
 Version values must agree across About.xml, Manifest.xml and the supplied
 project files. The release check separately verifies the evaluated build
 version, reviewed declarations, package contents and keys named in code.
 
+## Check translations against a mod
+
+The optional settings below belong to the mod's `Tests/Release/release.toml`.
+
+```toml
+[translations]
+key_prefix = "MyMod."
+code = ["Source", "Tests/InGame/Harness/Translations"]
+test_languages = "Tests/InGame/Languages"
+
+[translations.def_fields]
+JobDef = ["reportString"]
+"MyMod.EventDef" = ["label", "description"]
+```
+
+Set `test_languages` to the test mod's language directory outside the
+shipped mod. The checker compares its translations with the mod's English
+keys and arguments separately from any translations the mod ships. A test
+file cannot supply missing English keys or hide errors in a shipped file.
+Partial translations are welcome.
+
+Use `def_fields` only when every injection targets a simple field defined
+directly in this mod's XML. List every allowed type and field. For each
+supported version, the checker looks up the type from the directory and
+the Def name and field from the entry, such as `First.label`. Quote type
+names containing dots. Omit this table for translations that depend on
+inheritance, patches or other mods.
+
+The [release check](RELEASE.md#check) also scans the C# folders in `code`
+for quoted keys with the given prefix. It skips comments and literal save
+field names passed to `Scribe_*.Look`. For keys built at run time, keep
+the complete names in a list in the test harness and include its directory
+in `code`. Compare that list with the English keys in both directions in
+the game.
+
 ## What still needs the game
 
 The checks target RimWorld 1.7 file conventions. They cannot resolve Def
 inheritance, generated Defs, patch targets, the meaning of individual
-fields or whether a translation names an existing Def. Use a real game
+fields or the grammar of every placeholder. Use a real game
 run and review the log for those checks.

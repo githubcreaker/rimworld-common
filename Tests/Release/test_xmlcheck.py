@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xmlcheck
@@ -671,6 +672,119 @@ class Translations(Base):
                 "Mod/Languages/French/DefInjected/ThingDef/Things.xml:5: Thing.rules holds <x>, not <li>",
             ],
         )
+
+
+class LocalTranslations(Base):
+    defs = "Mod/1.7/Defs/Events.xml"
+    event = "<Defs><Demo.Event><defName>First</defName><label>first</label></Demo.Event></Defs>"
+    injected = "Languages/German/DefInjected/Demo.Event/Example.xml"
+    keyed = "Languages/German/Keyed/Example.xml"
+
+    def local(self, *, tests=False, paths=None):
+        return self.problems(
+            mod="Mod",
+            paths=paths,
+            translations_config=SimpleNamespace(
+                test_languages="Tests/Languages" if tests else None,
+                def_fields={"Demo.Event": ("label", "description")},
+            ),
+        )
+
+    def test_fields_belong_to_the_named_local_def(self):
+        where = "Mod/" + self.injected
+        self.mod(
+            **{
+                self.defs: self.event,
+                where: """<LanguageData>
+<First.label>gut</First.label>
+<First.labell>typo</First.labell>
+<First.description>missing from the Def</First.description>
+<Other.label>wrong name</Other.label>
+<First.defName>identifier</First.defName>
+</LanguageData>""",
+            }
+        )
+        self.assertEqual(
+            self.problems(), []
+        )  # no restrictions on translation mods by default
+        problems = self.local()
+        self.assertEqual(len(problems), 4)
+        self.assertIn("First.labell isn't a translated field", problems[0])
+        self.assertIn("First.description has no <description>", problems[1])
+        self.assertIn("Other.label refers to an unknown local Demo.Event", problems[2])
+        self.assertIn("First.defName isn't a translated field", problems[3])
+        self.assertEqual(
+            self.local(paths=[self.defs]), [problems[0], problems[1], problems[3]]
+        )
+
+    def test_version_override_and_legacy_form(self):
+        self.mod(
+            **{
+                "Mod/About/About.xml": ABOUT.replace("<li>1.7", "<li>1.6</li><li>1.7"),
+                "Mod/1.6/Defs/Events.xml": self.event,
+                self.defs: self.event.replace("First", "Second"),
+                "Mod/"
+                + self.injected: "<LanguageData><rep><path>First.label</path><trans>gut</trans></rep></LanguageData>",
+            }
+        )
+        self.assertEqual(
+            self.local(),
+            [
+                "Mod/"
+                + self.injected
+                + ":1: First.label refers to an unknown local Demo.Event, for 1.7"
+            ],
+        )
+
+    def test_test_mods_are_independent(self):
+        self.mod(
+            **{
+                "Other/About/About.xml": ABOUT,
+                "Other/"
+                + self.injected: "<LanguageData><Other.label>gut</Other.label></LanguageData>",
+                "Mod/"
+                + self.injected.replace(
+                    "Demo.Event", "Event"
+                ): "<LanguageData><First.label>gut</First.label></LanguageData>",
+            }
+        )
+        self.assertEqual(len(self.local()), 1)
+        self.assertIn("Event isn't a type", self.local()[0])
+
+    def test_harness_overlay_does_not_hide_or_supply_mod_keys(self):
+        translated = (
+            "<LanguageData><Example.Hello>Hallo, {NAME}.</Example.Hello></LanguageData>"
+        )
+        self.mod(
+            **{
+                self.defs: self.event,
+                "Mod/" + self.keyed: translated,
+                "Tests/" + self.keyed: translated,
+                "Tests/Languages/English/Keyed/Only.xml": "<LanguageData><Only>test</Only></LanguageData>",
+                "Tests/"
+                + self.injected: "<LanguageData><First.label>gut</First.label></LanguageData>",
+            }
+        )
+        self.assertEqual(self.local(tests=True), [])
+        self.write(
+            {
+                "Mod/" + self.keyed: translated.replace("NAME", "BAD"),
+                "Tests/" + self.keyed: translated.replace("Example.Hello", "Only"),
+                "Tests/"
+                + self.injected: "<LanguageData><First.labell>gut</First.labell></LanguageData>",
+            }
+        )
+        problems = self.local(tests=True)
+        self.assertEqual(len(problems), 4)
+        self.assertIn("leaves out English's arguments: NAME", problems[0])
+        self.assertIn("uses arguments English doesn't: BAD", problems[1])
+        self.assertIn("First.labell isn't a translated field", problems[2])
+        self.assertIn("Only isn't an English key", problems[3])
+
+    def test_missing_overlay(self):
+        self.mod()
+        with self.assertRaisesRegex(ValueError, "translations.test_languages"):
+            self.local(tests=True)
 
 
 class DefsAndPatches(Base):
