@@ -112,6 +112,23 @@ def main(args):
                     and "Summary" in text,
                     f"Missing check details in {log}",
                 )
+                group = next(g for g in proj.tests.groups if g.name == name)
+                expected = [
+                    (phases[0].config, [phase.name for phase in phases])
+                    for phases, _ in run.release_plan(group)
+                    if len(phases) == 2
+                ]
+                actual = []
+                for path in log.parent.glob("results/batch-*/process.json"):
+                    index = json.loads(path.read_text())
+                    require(index["group"] == name, f"Wrong group in {path}")
+                    actual.append(
+                        (index["config"], [p["scenario"] for p in index["phases"]])
+                    )
+                require(
+                    sorted(actual) == sorted(expected),
+                    f"Wrong scenario pairs for {name}: {actual}, expected {expected}",
+                )
             else:
                 raise Failure(f"Missing archived group output at {log}")
         require(

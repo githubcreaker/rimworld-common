@@ -1961,11 +1961,17 @@ def runner_command(tests, group, mods, package, inventory, work):
     return args
 
 
-def run_group(tests, source, group, mods, out, package, inventory, env):
+def run_group(
+    tests, source, group, mods, out, package, inventory, env, standalone=False
+):
     """Runs the in-game tests of one group on the extracted download, showing the runner's output and keeping it."""
     work = Path(out) / "tests" / group.name
     work.mkdir(parents=True)
     args = runner_command(tests, group, mods, package, inventory, work)
+    if tests.runner == ("{python}", "-I", "{common}/run.py", "game"):
+        args += ["--release-group", group.name]
+        if standalone:
+            args.append("--standalone")
     say(f"\n=== Tests: {group.name}")
     with open(work / "run.txt", "w", encoding="utf-8", buffering=1) as log:
         try:
@@ -2199,7 +2205,15 @@ def command_qualify(args):
             groups_run[group.name] = entry
             if not found:
                 entry["exit"], results = run_group(
-                    tests, source, group, mods, out, package, out / INVENTORY, env
+                    tests,
+                    source,
+                    group,
+                    mods,
+                    out,
+                    package,
+                    out / INVENTORY,
+                    env,
+                    args.standalone,
                 )
                 if entry["exit"] in bootstrap.STOP_CODES:
                     say(f"Stopped during test group {group.name}.")
@@ -2509,6 +2523,11 @@ def main(argv=None, *, launcher=None):
         action="append",
         metavar="GROUP",
         help="run only this group of tests; give it again for more",
+    )
+    qualify.add_argument(
+        "--standalone",
+        action="store_true",
+        help="use one process per scenario with the shared runner",
     )
     qualify.add_argument(
         "--no-game", action="store_true", help="stop before the in-game tests"

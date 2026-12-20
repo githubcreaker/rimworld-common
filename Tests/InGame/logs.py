@@ -85,16 +85,17 @@ class Result:
     skips: list[str]
     problems: list[str]
     skip: str = ""
+    seconds: float | None = None
 
 
-def inspect(run, launch, text, run_id):
+def inspect(run, launch, text, run_id, *, startup_mods=None):
     harness = launch.scenario.harness or launch.name
     start = start_line(text, run.tag, harness, run_id)
     problems = []
     mod_match = re.search(r" mods=(\S+)", start)
     alternate = run.profile.get("log_format") == "test"
     loaded = (
-        game_mods(text)
+        (game_mods(text) or startup_mods or [])
         if alternate
         else mod_match[1].lower().split(",")
         if mod_match

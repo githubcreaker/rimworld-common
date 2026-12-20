@@ -95,6 +95,21 @@ def arguments(argv, hooks):
         action="store_true",
         help="print the launch plan without building or running",
     )
+    action.add_argument(
+        "--plan-json",
+        action="store_true",
+        help="show scenarios and process boundaries without launching",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--batch", action="store_true", help="use the profile's tested scenario pairs"
+    )
+    mode.add_argument(
+        "--standalone",
+        action="store_true",
+        help="start a fresh process for each scenario",
+    )
+    parser.add_argument("--release-group", help="name of the release group being run")
     view = parser.add_mutually_exclusive_group()
     view.add_argument("--window", action="store_true")
     view.add_argument("--headless", action="store_true")
@@ -140,7 +155,7 @@ class Run:
             proj.profile,
             proj.profile_path,
             "prefix dll_field mod_folder work timeout exit_grace local overlays defaults scenario workshop settings hooks "
-            "layout log_format installed_dlcs use_mod_flag ignore_workshop_duplicates check_mod_order shared_properties",
+            "batch screenshots layout log_format installed_dlcs use_mod_flag ignore_workshop_duplicates check_mod_order shared_properties",
         )
         require(
             proj.config.build, "The shared in-game runner needs [build] in release.toml"
@@ -189,6 +204,20 @@ class Run:
         self.paths()
         known = self.mod_sources()
         self.read_scenarios(known)
+        self.batches = self.read_batches()
+        self.screenshots = table(p.get("screenshots", {}), "screenshots")
+        for name, files in self.screenshots.items():
+            require(
+                name in self.scenarios
+                and isinstance(files, list)
+                and all(
+                    isinstance(f, str)
+                    and release.NAME.fullmatch(f)
+                    and f.endswith(".png")
+                    for f in files
+                ),
+                f"Invalid screenshot list for {name}",
+            )
         self.select_launches()
         self.destinations()
 
@@ -339,6 +368,103 @@ class Run:
                 f"{name} omits a base mod",
             )
             self.scenarios[name] = sc
+
+    def read_batches(self):
+        """Accept only explicitly named pairs, with an unambiguous successor."""
+        pairs = {}
+        controls = {f"{g.name}/{c}" for g in self.proj.tests.groups for c in g.configs}
+        rules = self.profile.get("batch", [])
+        require(isinstance(rules, list), "Use [[batch]] for each pair")
+        for rule in rules:
+            row = table(rule, "batch", "scenarios standalone")
+            names = row.get("scenarios")
+            exclude = row.get("standalone", [])
+            require(
+                isinstance(names, list)
+                and len(names) == 2
+                and all(isinstance(n, str) and n in self.scenarios for n in names)
+                and names[0] != names[1]
+                and names[0] not in pairs,
+                f"Invalid batch scenarios: {names}",
+            )
+            require(
+                isinstance(exclude, list)
+                and all(isinstance(c, str) and c in controls for c in exclude),
+                f"Invalid batch controls: {exclude}",
+            )
+            pairs[names[0]] = (names[1], exclude)
+        return pairs
+
+    def split_reason(self, first, following, group):
+        rule = self.batches.get(first.name)
+        if not rule:
+            return "no declared successor"
+        name, exclude = rule
+        if f"{group}/{first.config}" in exclude:
+            return "fresh-process control"
+        if not following or following.name != name or first.config != following.config:
+            return "successor not selected next"
+        a, b = first.scenario, following.scenario
+        if (
+            first.mods != following.mods
+            or first.dlcs != following.dlcs
+            or a.language != b.language
+            or a.args != b.args
+            or a.draw != b.draw
+            or a.settings != b.settings
+            or a.needs != b.needs
+            or a.need_pass
+            or b.need_pass
+            or (
+                self.settings
+                and any(sc.parent == first.name for sc in self.scenarios.values())
+            )
+            or (self.settings and a.parent != b.parent)
+            or (not self.settings and b.parent not in ("", first.name, a.parent))
+        ):
+            return "different inputs or dependencies"
+        return ""
+
+    def processes(self, launches=None, group=None):
+        """Keep the original scenario order and return one or two phases per process."""
+        reason = ""
+        if launches is None:
+            launches = self.launches
+            args = self.args
+            known = [
+                g.name
+                for g in self.proj.tests.groups
+                if [m.package_id.lower() for m in g.mods]
+                == [k.lower() for k in self.extras]
+            ]
+            group = args.release_group or (known[0] if len(known) == 1 else None)
+            if args.standalone or not (args.batch or args.release_group):
+                reason = "standalone mode"
+            elif group not in known:
+                reason = "custom mod list"
+            elif (
+                args.mod_config
+                or args.without_dlc
+                or args.window
+                or args.headless
+                or args.dll
+                or any(getattr(args, key, None) for key in ("preview", "shots", "perf"))
+            ):
+                reason = "custom launch options"
+        i = 0
+        while i < len(launches):
+            first = launches[i]
+            following = launches[i + 1] if i + 1 < len(launches) else None
+            why = reason or self.split_reason(first, following, group)
+            size = 1 if why else 2
+            yield launches[i : i + size], why
+            i += size
+
+    def release_plan(self, group):
+        """Count declared pairs within each configuration of a release group."""
+        for cfg in group.configs:
+            launches = [self.launch(cfg, name) for name in self.proj.tests.scenarios]
+            yield from self.processes(launches, group.name)
 
     def select_launches(self):
         p, a, proj = self.profile, self.args, self.proj

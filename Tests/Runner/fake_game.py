@@ -78,7 +78,33 @@ def fake():
         for error in errors:
             print(f"{stamp} ERROR [Verse] {error}", file=f)
         print(prefix + ("TEST smoke PASS: ok" if alt else "PASS smoke"), file=f)
-        print(prefix + f"RESULT PASS scenario={scenario} checks=1", file=f)
+        following = args.get(tag.lower() + "next")
+        suffix = f" run={run_id}" if following else ""
+        print(prefix + f"RESULT PASS scenario={scenario}{suffix} checks=1", file=f)
+        if following:
+            if mode == "partial":
+                sys.exit(3)
+            if mode == "slow":
+                f.flush()
+                time.sleep(1.5)
+            if mode == "between":
+                print(f"{stamp} ERROR [Verse] transition failed", file=f)
+            run_id += ".2"
+            print(prefix + f"NEXT scenario={following} run={run_id}", file=f)
+            if mode == "transition":
+                f.flush()
+                time.sleep(30)
+                return
+            start = f"{prefix}start scenario={following} run={run_id}"
+            if not alt:
+                start += " mods=" + ",".join(active)
+            print(start + f" {field}={dll}", file=f)
+            print(prefix + ("TEST second PASS: ok" if alt else "PASS second"), file=f)
+            print(
+                prefix + f"RESULT PASS scenario={following} run={run_id} checks=1",
+                file=f,
+            )
+            print(prefix + f"BATCH END run={run_id}", file=f)
         if mode == "bad-exit":
             sys.exit(7)
         if mode == "no-exit":

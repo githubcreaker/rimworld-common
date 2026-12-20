@@ -97,6 +97,12 @@ def main(argv):
     )
     run.call("validate", run)
     launches = sum(len(group.configs) * len(tests.scenarios) for group in tests.groups)
+    if run.batches:
+        count = sum(1 for group in tests.groups for _ in run.release_plan(group))
+        release.say(
+            f"Release plan: {launches} results in {count} processes (saved {launches - count})"
+        )
+        launches = count
     release.say(f"{config.package} uses {proj.profile_path}")
     release.say(
         f"PASSED {len(tests.scenarios)} scenarios, {len(tests.groups)} release groups, {launches} launches"

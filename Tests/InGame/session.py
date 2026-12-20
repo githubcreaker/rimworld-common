@@ -9,6 +9,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
 import recovery
 import release
@@ -77,7 +78,11 @@ def prepare_results(run):
     for launch in run.launches:
         require(not launch.out.is_symlink(), f"Linked results folder: {launch.out}")
         targets.extend((launch.stdout, launch.log))
-    if run.profile.get("layout") == "per-config":
+        if not run.args.headless:
+            targets.extend(
+                launch.out / name for name in run.screenshots.get(launch.name, [])
+            )
+    if run.profile.get("layout") == "per-config" and not run.screenshots:
         for config in run.selected:
             folder = results / config
             for pattern in (
@@ -93,8 +98,19 @@ def prepare_results(run):
                 not target.is_symlink() and target.is_file(),
                 f"Unsafe results file: {target}",
             )
+    archive = None
     for target in set(targets):
-        target.unlink(missing_ok=True)
+        if run.screenshots and target.is_file():
+            # A retry needs empty destinations so a stale screenshot cannot
+            # satisfy a check. Preserve replaced evidence outside the new results.
+            if archive is None:
+                archive = Path(tempfile.mkdtemp(prefix="previous-", dir=run.work))
+                say(f"Previous results: {archive}")
+            saved = archive / target.relative_to(results)
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            target.replace(saved)
+        else:
+            target.unlink(missing_ok=True)
 
 
 def harness_properties(run, referenced):

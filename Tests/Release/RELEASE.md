@@ -129,6 +129,11 @@ Each configured group runs against that extraction. Results go under
 or `WORKSHOP_DIR` to select the directory of Workshop items. `RIMWORLD_DIR`
 and `HARMONY_DIR` override the default game and Harmony locations.
 
+The shared runner uses the group's [scenario pairs](../InGame/README.md#sharing-a-game-process)
+when the profile declares them. Each scenario still has its own outcome.
+Use `release qualify --standalone --out DIR` to start every scenario in a
+fresh game process. Custom runners keep their original command.
+
 The report `release-report.json` records the source, `common_commit`, tools, versions,
 hashes, inventory, test evidence, eligibility and reasons for rejection.
 It contains local paths and should stay private. A working-tree snapshot,

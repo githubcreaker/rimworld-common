@@ -1,5 +1,6 @@
 """Build, stage and run a series of game launches, then record their results."""
 
+import json
 import os
 import secrets
 import shutil
@@ -10,6 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import batch
 import logs
 import release
 import session
@@ -130,7 +132,7 @@ def use_mod_flag(run, launch):
     return installed == set(launch.dlcs)
 
 
-def play(run, launch):
+def play(run, launch, following=None):
     """Stop only this launch's process group. Keep the evidence from before a forced shutdown."""
     run_id = f"{launch.config}-{launch.name}-{os.getpid()}-{secrets.token_hex(5)}"
     harness = launch.scenario.harness or launch.name
@@ -145,6 +147,9 @@ def play(run, launch):
         f"-{flag}={harness}",
         f"-{flag}run={run_id}",
     ]
+    pair = batch.Batch(run, launch, following, run_id) if following else None
+    if pair:
+        command.append(f"-{flag}next={batch.harness(following)}")
     if run.args.headless and not launch.scenario.draw:
         command.append("-Headless")
     elif not run.args.window:
@@ -158,7 +163,7 @@ def play(run, launch):
     reached = False
     result_at = None
     text = ""
-    with launch.stdout.open("wb") as out:
+    with (pair.stdout if pair else launch.stdout).open("wb") as out:
         process = None
         measure = out if launch.measure else None
         try:
@@ -174,6 +179,11 @@ def play(run, launch):
                 elapsed = time.monotonic() - started
                 if result_at is None:
                     text = player_log(log)
+                    if pair:
+                        reason = pair.watch(text, elapsed)
+                        if reason:
+                            break
+                        continue
                     if f"[{run.tag}] RESULT " in text and (
                         reached or f"{flag}run={run_id}" in text
                     ):
@@ -199,12 +209,15 @@ def play(run, launch):
                     if not reached and elapsed >= int(run.start_timeout):
                         reason = f"stopped early, as the harness didn't start within {run.start_timeout} s"
                         break
-            text = player_log(log)
         finally:
-            if process is not None:
-                with workshop.shielded():
+            with workshop.shielded():
+                if process is not None:
                     stop(process, measure)
-    launch.log.write_text(text, encoding="utf-8")
+                if pair:
+                    pair.save(log)
+    text = player_log(log)
+    if not pair:
+        launch.log.write_text(text, encoding="utf-8")
     for line in text.splitlines():
         message = line.partition(f"[{run.tag}] ")[2]
         if message.startswith(
@@ -219,6 +232,10 @@ def play(run, launch):
             )
         ):
             say("  " + message)
+    if pair:
+        return pair.inspect(
+            text, reason, process.returncode, time.monotonic() - started
+        )
     result = logs.inspect(run, launch, text, run_id)
     if reason:
         result.problems.append(reason)
@@ -271,9 +288,16 @@ def run_launches(run, table):
         say("\nSummary")
         for line in summary:
             say("  " + line)
+        shots = {
+            phase.out / name
+            for phase in run.launches
+            for name in run.screenshots.get(phase.name, [])
+            if not run.args.headless
+        }
         for out in dict.fromkeys(launch.out for launch in run.launches):
             for shot in sorted(out.glob("*.png")):
-                say(f"Screenshot: {shot}")
+                if not run.screenshots or shot in shots:
+                    say(f"Screenshot: {shot}")
         say(f"Logs: {run.results}")
 
 
@@ -300,7 +324,10 @@ def launch_sequence(run, table, summary):
             file=table,
             flush=True,
         )
-        duration = f" in {time.monotonic() - began:.2f} s" if result else ""
+        seconds = result.seconds if result else None
+        if result and len(phases) == 1:
+            seconds = time.monotonic() - began
+        duration = f" in {seconds:.2f} s" if seconds is not None else ""
         line = f"{status} {config}: {name}{duration}" + (
             f" ({reason})" if reason else ""
         )
@@ -308,7 +335,8 @@ def launch_sequence(run, table, summary):
         summary.append(line)
         previous[name] = status
 
-    for launch in run.launches:
+    for phases, _ in run.processes():
+        launch = phases[0]
         if launch.config != config:
             config = launch.config
             snapshots.clear()
@@ -337,7 +365,8 @@ def launch_sequence(run, table, summary):
             and not (run.mods_dir / folder).is_dir()
         )
         if missing:
-            outcome(name, "SKIPPED", "needs " + ", ".join(missing))
+            for phase in phases:
+                outcome(phase.name, "SKIPPED", "needs " + ", ".join(missing))
             failed |= bool(run.args.package)
             continue
         if not package_ok(run):
@@ -345,29 +374,33 @@ def launch_sequence(run, table, summary):
             return 1
         launch.out.mkdir(exist_ok=True)
         configure(run, launch, snapshots)
-        run.call("before", run, launch)
-        say(f"Running {config} {name}")
+        for phase in phases:
+            run.call("before", run, phase)
+            say(f"Running {config} {phase.name}")
         began = time.monotonic()
-        result = play(run, launch)
-        run.call("after", run, launch)
-        if run.settings and run.settings.is_file():
-            snapshots[name] = run.settings.read_bytes()
-        if result.early:
-            say(
-                f"Engine logged {result.early} early error(s). These block release qualification."
-            )
-        if result.problems and previous.get(parent) == "FAILED":
-            result.problems.append(f"it builds on {parent}, which failed")
-        if result.problems:
-            outcome(name, "FAILED", "; ".join(result.problems), result)
-            failed = True
-        elif result.skip:
-            outcome(name, "SKIPPED", result.skip, result)
-            failed |= bool(run.args.package)
-        else:
-            outcome(name, "PASSED", result=result)
-            ran = True
-        started |= result.started
+        results = [play(run, launch)] if len(phases) == 1 else play(run, *phases)
+        for phase, result in zip(phases, results, strict=True):
+            name = phase.name
+            parent = phase.scenario.parent
+            run.call("after", run, phase)
+            if run.settings and run.settings.is_file():
+                snapshots[name] = run.settings.read_bytes()
+            if result.early:
+                say(
+                    f"Engine logged {result.early} early error(s). These block release qualification."
+                )
+            if result.problems and previous.get(parent) == "FAILED":
+                result.problems.append(f"it builds on {parent}, which failed")
+            if result.problems:
+                outcome(name, "FAILED", "; ".join(result.problems), result)
+                failed = True
+            elif result.skip:
+                outcome(name, "SKIPPED", result.skip, result)
+                failed |= bool(run.args.package)
+            else:
+                outcome(name, "PASSED", result=result)
+                ran = True
+            started |= result.started
         require(
             started,
             f"The harness didn't start in the first launch. See {launch.log}"
@@ -381,11 +414,35 @@ def launch_sequence(run, table, summary):
 
 
 def execute(run):
-    if run.args.plan:
-        for launch in run.launches:
-            say(
-                f"{launch.config} {launch.name} -> {launch.scenario.harness or launch.name} | DLCs: {', '.join(launch.dlcs) or 'none'} | {', '.join(launch.mods)}"
+    if run.args.plan_json:
+        groups = [
+            {
+                "config": phases[0].config,
+                "scenarios": [p.name for p in phases],
+                "reason": why or "declared pair",
+            }
+            for phases, why in run.processes()
+        ]
+        say(
+            json.dumps(
+                {
+                    "scenarios": len(run.launches),
+                    "processes": len(groups),
+                    "plan": groups,
+                }
             )
+        )
+        return 0
+    if run.args.plan:
+        groups = list(run.processes())
+        for number, (phases, why) in enumerate(groups, 1):
+            suffix = ""
+            if run.args.batch or run.args.release_group:
+                suffix = f" | Process {number}/{len(groups)} ({why or 'declared pair'})"
+            for launch in phases:
+                say(
+                    f"{launch.config} {launch.name} -> {launch.scenario.harness or launch.name} | DLCs: {', '.join(launch.dlcs) or 'none'} | {', '.join(launch.mods)}{suffix}"
+                )
         return 0
     listed, exists = workshop.list_entries(run.proj, entries(run), run.place)
     if run.args.check_mods:

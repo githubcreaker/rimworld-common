@@ -2643,13 +2643,183 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
                         rule["message"] in launch.log.read_text(), expected
                     )
 
+    def paired(self, *args, controls="", alt=False):
+        write(
+            self.repo / release.SETTINGS,
+            SETTINGS.replace('without_mod = ["load"]', "without_mod = []"),
+        )
+        profile = PROFILE.partition("[scenario.load]")[0].replace(
+            'settings = "DemoSettings"', "exit_grace = 1"
+        )
+        if alt:
+            profile = 'log_format = "test"\n' + profile
+        profile += (
+            '[scenario.load]\nparent = "save"\nquick = false\n[[batch]]\nscenarios = ["save", "load"]\n'
+            + controls
+        )
+        write(self.profile, profile)
+        self.runplan = self.prepare(*args)
+        self.launch = self.runplan.launches[0]
+        return self.runplan
+
+    def test_batch_planning_controls_and_selection(self):
+        controls = 'standalone = ["demo/core"]'
+        for flags, expected in (
+            ([], [1, 1, 1, 1]),
+            (["--batch"], [1, 1, 2]),
+            (["--release-group", "demo"], [1, 1, 2]),
+            (["--release-group", "demo", "--standalone"], [1, 1, 1, 1]),
+            (["--batch", "--window"], [1, 1, 1, 1]),
+            (["--batch", "--config", "all", "load"], [2]),
+            (["--batch", "--config", "all", "save"], [1]),
+        ):
+            with self.subTest(flags=flags):
+                run = self.paired("--plan-json", *flags, controls=controls)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(runner.execute(run), 0)
+                data = json.loads(out.getvalue())
+                self.assertEqual(data["processes"], len(expected))
+                self.assertEqual([len(x["scenarios"]) for x in data["plan"]], expected)
+                self.assertEqual(data["scenarios"], sum(expected))
+        self.assertFalse(self.work.exists())
+        with self.assertRaisesRegex(release.Failure, "controls"):
+            self.paired(controls='standalone = ["unknown/all"]')
+
+    def test_batch_incompatible_inputs_split(self):
+        for attr, value in (
+            ("language", "German"),
+            ("args", ["-flag"]),
+            ("settings", "custom.xml"),
+            ("needs", ["Royalty"]),
+            ("need_pass", True),
+            ("draw", True),
+        ):
+            run = self.paired("--batch", "--config", "all")
+            setattr(run.launches[1].scenario, attr, value)
+            self.assertEqual(len(list(run.processes())), 2)
+        run = self.paired("--batch", "--config", "all")
+        run.launches[1].mods.reverse()
+        self.assertEqual(len(list(run.processes())), 2)
+
+    def test_batch_slow_second_phase_and_raw_evidence(self):
+        run = self.paired("--batch", "--config", "core")
+        self.launch_game("slow", expected=0)
+        results = (run.results / "outcomes.tsv").read_text().splitlines()
+        self.assertEqual(len(results), 3)
+        self.assertTrue(all("\tPASSED\t1\t0\t" in r for r in results[1:]))
+        (folder,) = run.results.glob("batch-*")
+        self.assertEqual(
+            (folder / "Player.log").read_bytes(),
+            b"".join(p.log.read_bytes() for p in run.launches),
+        )
+        self.assertEqual(
+            (folder / "stdout.txt").read_bytes(),
+            b"".join(p.stdout.read_bytes() for p in run.launches),
+        )
+        self.assertEqual(
+            [
+                p["scenario"]
+                for p in json.loads((folder / "process.json").read_text())["phases"]
+            ],
+            ["save", "load"],
+        )
+        for phase in run.launches:
+            self.assertEqual(phase.log.read_text().count("RESULT PASS"), 1)
+
+    def test_batch_test_lines_share_startup_mod_list(self):
+        run = self.paired("--batch", "--config", "core", alt=True)
+        self.launch_game("", expected=0)
+        for phase in run.launches:
+            self.assertEqual(phase.log.read_text().count("] TEST "), 1)
+        rows = (run.results / "outcomes.tsv").read_text().splitlines()
+        self.assertEqual(rows[1].split("\t")[5], rows[2].split("\t")[5])
+        self.assertIn("demo.harness", rows[2])
+
+    def test_batch_failures_keep_both_outcomes(self):
+        for mode, problem in (
+            ("partial", "second phase did not run"),
+            ("between", "error record"),
+            ("bad-exit", "status 7"),
+            ("transition", "did not start"),
+        ):
+            with self.subTest(mode=mode):
+                run = self.paired("--batch", "--config", "core")
+                output = self.launch_game(mode)
+                self.assertIn(problem, output)
+                rows = (run.results / "outcomes.tsv").read_text().splitlines()
+                self.assertEqual(len(rows), 3)
+                self.assertTrue(any("\tFAILED\t" in row for row in rows))
+                if mode == "partial":
+                    self.assertIn("\tPASSED\t", rows[1])
+                    self.assertIn("status 3", rows[2])
+
+    def test_batch_each_phase_validates_its_own_evidence(self):
+        run = self.paired("--batch", "--config", "core")
+        run.results.mkdir(parents=True)
+        pair = runner.batch.Batch(run, *run.launches, "abc")
+        one = self.text.replace("checks=3", "run=abc checks=3")
+        two = one.replace("save", "load").replace("abc", "abc.2")
+        text = one + INFO + pair.boundary + "\n" + two + INFO + pair.end + "\n"
+        self.assertFalse(any(r.problems for r in pair.inspect(text, "", 0, 1)))
+        for bad in (
+            text + ERROR + "shutdown",
+            text.replace("run=abc.2 checks", "run=wrong checks"),
+            text.replace(pair.end, pair.end + "bad"),
+            text + two,
+            text.replace(pair.boundary, ""),
+            text.replace("load run=abc.2 mods=", "load run=oops mods="),
+            text.replace(two, two.replace("me.demo", "wrong.mod")),
+            text.replace(two, two.replace("Demo.dll", "other.dll")),
+            text.replace(two, two.replace("checks=3", "checks=0")),
+            text.replace(two, two.replace("PASS", "SKIP")),
+            text.replace(two, two.replace("run=abc.2 mods=", "run=abc.2 mods=no.mod,")),
+            text.replace(
+                two,
+                two.replace(
+                    "start scenario", "start scenario=load run=abc.2 start scenario"
+                ),
+            ),
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(any(r.problems for r in pair.inspect(bad, "", 0, 1)))
+
+    def test_retry_keeps_earlier_screenshots_and_archives_overwrites(self):
+        write(
+            self.profile,
+            'layout = "per-config"\n'
+            + PROFILE
+            + '\n[screenshots]\nsave=["settings-window.png"]\nload=["settings-window-load.png"]\n',
+        )
+        run = self.prepare("--config", "core", "save")
+        run.work.mkdir()
+        session.prepare_results(run)
+        folder = run.results / "core"
+        for name in (
+            "settings-window.png",
+            "settings-window-load.png",
+            "player-save.log",
+            "stdout-save.txt",
+            "player-load.log",
+            "stdout-load.txt",
+        ):
+            write(folder / name, "original")
+        write(run.results / "outcomes.tsv", "table")
+        session.prepare_results(run)
+        (archive,) = run.work.glob("previous-*")
+        self.assertEqual((archive / "outcomes.tsv").read_text(), "table")
+        for name in ("settings-window.png", "player-save.log", "stdout-save.txt"):
+            self.assertFalse((folder / name).exists())
+            self.assertEqual((archive / "core" / name).read_text(), "original")
+        for name in ("settings-window-load.png", "player-load.log", "stdout-load.txt"):
+            self.assertEqual((folder / name).read_text(), "original")
+
     def launch_game(self, mode, *, measure=False, expected=1):
         run = self.runplan
         write(run.place.app / "Version.txt", "1.7.9999")
         shutil.copy2(HERE / "Runner/fake_game.py", run.place.managed / "RimWorld")
         self.launch.measure = measure
         run.timeout = 1 if mode == "hang" else 10
-        run.start_timeout = 1 if mode == "no-start" else 9
+        run.start_timeout = 1 if mode in ("no-start", "transition") else 9
         output = io.StringIO()
         with (
             patch.dict(
@@ -2658,7 +2828,7 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
                 FAKE_DLL=run.proj.config.build.dll,
                 FAKE_PACKAGE="me.demo",
                 FAKE_FIELD="demo",
-                FAKE_FORMAT="checks",
+                FAKE_FORMAT=run.profile.get("log_format", "checks"),
                 FAKE_ERRORS="{}",
                 FAKE_MODE=mode,
             ),

@@ -118,10 +118,49 @@ a passing summary in the default format.
 The alternate `log_format = "test"` reads the game's active mod list and
 counts individual `TEST` lines, as in Same Room Lovin'. It accepts
 `RESULT SKIP scenario=<name> : <reason>` for a skipped launch. Skipped
-launches block release qualification. Each launch needs one
+launches block release qualification. Each scenario needs one
 result. Multiple results would make the verdict ambiguous. A pass needs
 at least one check. A changed package stops the group immediately because
 further launches would be testing files outside the inventory.
+
+### Sharing a game process
+
+Local runs start a process per scenario by default. Use `game --batch --plan`
+to see process numbers, or `game --batch --plan-json` for the scenario count,
+process count and ordered plan. Drop the plan flag to run the tests.
+Release qualification uses declared pairs automatically. Pass `--standalone`
+to `game` or `release qualify` for a fresh start every time.
+
+Declare a pair in the profile only when the harness can switch between
+the two scenarios. For example, Old Wounds keeps two independent controls.
+
+```toml
+[[batch]]
+scenarios = ["main", "load"]
+standalone = ["baseline/core", "baseline/all"]
+```
+
+The runner checks adjacent scenarios after selecting dependencies. It
+never adds a partner. A change of group, configuration, mod list or order,
+starting language or settings input requires a new process. Custom mod
+lists, display options, replacement DLLs and benchmarks also run separately.
+Each entry in `standalone` names a release group and configuration.
+
+Link [TestBatch.cs](TestBatch.cs) in the test harness. Use `Scenario` and
+`RunId` for each start, include `ResultId` in the result, and call
+`ExitOrContinue` where the harness would normally quit. Only a successful
+first scenario can continue. The helper logs `NEXT` with the second ID
+before returning to the menu. The callback must check any surviving state
+and start a fresh colony or load the specified save. Each phase has its own
+start deadline and timeout. The exit grace period starts at `BATCH END`.
+
+Both scenarios keep their own log, standard output, checks and result row.
+The first log includes startup. The second begins at the transition and
+includes shutdown. The runner checks each part separately and retains the
+complete `Player.log`, `stdout.txt` and `process.json` under
+`results/batch-*`. The index links scenario names and IDs to their files,
+times, checks, skips, problems and the shared exit status. If the process
+stops between scenarios, the second row records the failure.
 
 ### New test worlds
 
@@ -153,7 +192,7 @@ beside the profile, even when planning. Define only the functions needed.
 | `options(parser)` | Adds arguments before parsing. |
 | `prepare(run)` | Adjusts configuration and scenario selection before planning launches. |
 | `validate(run)` | Adds checks to the `validate` command. |
-| `before(run, launch)`, `after(run, launch)` | Run just before and after each game process. |
+| `before(run, launch)`, `after(run, launch)` | Run once per scenario, before the process starts and after it exits. |
 | `errors(launch, text, records)` | Receives log text and pairs of character offset and message lines. The first `records.early` entries precede the game's command line. Returns the list of problems in place of the default error check. |
 | `finish(run)` | Produces reports after the launch loop. |
 
@@ -220,6 +259,11 @@ and a summary go to the console and qualification's `tests/<group>/run.txt`.
 Use `--record-mods` to record tested
 versions after a successful run. `<prefix>_TESTED_MODS` selects a different
 record for the game command.
+
+A profile can list screenshot filenames by scenario under `[screenshots]`.
+On a retry the runner moves the previous tables and files it will replace
+to a unique `previous-*` directory under the work folder. Other logs and
+screenshots stay in place. The summary lists only the selected screenshots.
 
 The shared runner locks the install, Mods, logs and work directories. It
 temporarily moves matching installed mods aside, stages copies, uses separate
