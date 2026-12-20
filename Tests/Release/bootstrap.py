@@ -79,9 +79,8 @@ def cache_root():
 
 
 def tool_file(path):
-    return path.suffix in (".py", ".sh", ".targets") and not path.name.startswith(
-        ("test_", "__")
-    )
+    suffixes = (".py", ".sh", ".targets", ".cs")
+    return path.suffix in suffixes and not path.name.startswith(("test_", "__"))
 
 
 FOLDERS = (".", "Release", "InGame", "Deploy")

@@ -123,6 +123,28 @@ result. Multiple results would make the verdict ambiguous. A pass needs
 at least one check. A changed package stops the group immediately because
 further launches would be testing files outside the inventory.
 
+### New test worlds
+
+World generation can queue an `Ideo` for removal and then give it to a
+faction. RimWorld removes it on the first tick without checking again. To
+guard a test world, link the shared source in the harness project. The runner
+sets `RimWorldCommonTests` to its own `Tests` directory, and the pin covers
+the source file.
+
+```xml
+<ItemGroup>
+  <Compile Include="$(RimWorldCommonTests)/InGame/TestWorldIdeos.cs" Link="TestWorldIdeos.cs" />
+</ItemGroup>
+```
+
+Call `RimWorldTests.TestWorldIdeos.CheckRemovalQueue("[MMTEST] ")` only
+from the active harness's `GameComponent.StartedNewGame`. It cancels removal
+only for entries a faction holds and logs each correction.
+Loading a save skips this callback. The runner still checks the full game
+log for errors.
+
+### Hooks
+
 An optional top-level `hooks = "hooks.py"` loads **trusted Python code** from
 beside the profile, even when planning. Define only the functions needed.
 

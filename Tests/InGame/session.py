@@ -141,6 +141,8 @@ def harness_properties(run, referenced):
             not requested,
             f"Missing or unsafe shared build properties: {', '.join(sorted(requested))}",
         )
+    # Link harness sources from the same checkout as this runner, including in release snapshots.
+    properties["rimworldcommontests"] = f"RimWorldCommonTests={release.COMMON}"
     return [f"-p:{value}" for value in properties.values()]
 
 

@@ -98,6 +98,9 @@ def make_mod(folder, pid):
 
 
 class Fingerprint(unittest.TestCase):
+    def test_pin_covers_shared_harness_source(self):
+        self.assertIn("InGame/TestWorldIdeos.cs", release.common_hashes())
+
     def test_cache_location_respects_platform_and_overrides(self):
         home = Path("/home/test")
         for platform, env, expected in (
@@ -1551,6 +1554,14 @@ class Runner(RunnerFixture):
                 workshop.project(self.repo), "333", [group], place
             )
             self.assertEqual((needs, unknown), (expected, []))
+
+    def test_harness_links_source_from_the_running_checkout(self):
+        run = self.prepare()
+        for referenced in (False, True):
+            self.assertIn(
+                f"-p:RimWorldCommonTests={HERE}",
+                session.harness_properties(run, referenced),
+            )
 
     def test_managed_directory_ends_in_one_separator(self):
         for path in ("{managed}", "{managed}/", "{managed}//", "{rimworld}/custom"):
