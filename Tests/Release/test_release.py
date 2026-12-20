@@ -746,6 +746,36 @@ class Changelog(unittest.TestCase):
             ["changelog.md's first section is '0.1.0', not this version, 0.1.1"],
         )
 
+    def test_development_before_the_first_release(self):
+        for heading in ("Unreleased", "0.1.0"):
+            with self.subTest(heading=heading):
+                self.assertEqual(
+                    release.changelog_problems(
+                        f"## {heading}\nFirst.\n", "0.1.0", development=True
+                    ),
+                    [],
+                )
+
+    def test_development_keeps_the_numbered_history(self):
+        draft = "## Unreleased\nFix.\n"
+        current = "## 1.0.0\nFirst.\n"
+        for text, reason in (
+            ("", "no section"),
+            (draft, "no section for version 1.0.0"),
+            ("## Unreleased\n\n" + current, "Unreleased section is empty"),
+            (draft + draft + current, "'Unreleased' isn't a version"),
+            (current + draft, "'Unreleased' isn't a version"),
+            (draft + "## 1.0.0\n", "section for 1.0.0 is empty"),
+            (draft + "## 1.0.1\nFix.\n", "not this version"),
+            (draft + current + current, "second section"),
+            (draft + current + "## 2.0.0\nLater.\n", "comes after"),
+        ):
+            with self.subTest(text=text):
+                problems = release.changelog_problems(
+                    text, "1.0.0", development=True, tagged=True
+                )
+                self.assertIn(reason, " ".join(problems))
+
     def test_an_empty_section(self):
         problems = release.changelog_problems(
             "## 0.2.0\n\n## 0.1.0\n\n- First.\n", "0.2.0"
@@ -804,6 +834,22 @@ class Tags(unittest.TestCase):
         self.assertEqual(
             problems, [f"the tag v0.1.0 points to {self.first}, not to {self.second}"]
         )
+
+    def test_development_still_requires_an_annotated_tag(self):
+        git(self.repo, "tag", "v0.1.0", self.first)
+        problems = release.tag_problems(
+            self.repo, "v0.1.0", self.second, False, False, development=True
+        )
+        self.assertIn("lightweight", " ".join(problems))
+
+    def test_development_rejects_a_tag_from_a_later_commit(self):
+        git(self.repo, "tag", "-a", "-m", "release", "v0.1.0", self.second)
+        git(self.repo, "checkout", "--detach", self.first)
+        for snapshot in (False, True):
+            problems = release.tag_problems(
+                self.repo, "v0.1.0", self.first, snapshot, False, development=True
+            )
+            self.assertIn("outside the history", " ".join(problems))
 
     def test_a_tag_and_a_snapshot(self):
         git(self.repo, "tag", "-a", "-m", "release", "v0.1.0", self.second)
@@ -1906,6 +1952,47 @@ class SharedRelease:
             text=True,
             check=False,
         )
+
+
+class Development(unittest.TestCase):
+    def test_pinned_checks_between_releases(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        fixture = SharedRelease(temp, MINIMAL, {})
+        repo = fixture.repo
+        git(repo, "tag", "-a", "-m", "First release", "v1.0.0")
+        log = repo / "CHANGELOG.md"
+        log.write_text("# Changelog\n\n## Unreleased\n\nFix.\n\n## 1.0.0\n\nFirst.\n")
+
+        done = fixture.run("check", "--development", "--worktree")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("development check", done.stdout)
+        git(repo, "commit", "-am", "Fix after release")
+        for args in ((), ("--commit", "HEAD"), ("--worktree",)):
+            with self.subTest(args=args):
+                done = fixture.run("check", "--development", *args)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                strict = fixture.run("check", *args)
+                self.assertEqual(strict.returncode, 1, strict.stdout + strict.stderr)
+                self.assertIn("'Unreleased' isn't a version", strict.stdout)
+                self.assertIn("the tag v1.0.0", strict.stdout)
+
+        done = fixture.run("qualify", "--out", fixture.out)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("'Unreleased' isn't a version", done.stdout)
+        self.assertIn("the tag v1.0.0", done.stdout)
+        for args in (
+            ("qualify", "--out", fixture.out),
+            ("verify", "--report", fixture.out / release.REPORT),
+        ):
+            done = fixture.run(*args, "--development")
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("unrecognized arguments: --development", done.stderr)
+
+        # A worktree check still catches changes outside the changelog.
+        (repo / "Example/extra.txt").write_text("Not reviewed")
+        done = fixture.run("check", "--development", "--worktree")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("extra.txt", done.stdout)
 
 
 class TestGroups(unittest.TestCase):

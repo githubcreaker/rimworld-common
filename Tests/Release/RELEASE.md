@@ -27,8 +27,9 @@ pushing and uploading to the maintainer.
 
 The default source is a clone of HEAD. Select another revision with
 `--commit REV`. Use `--worktree` to take a snapshot of files Git tracks or
-would add, excluding nested repositories. Existing tags apply to snapshots
-too. A snapshot cannot be the commit named by an existing version tag.
+would add, excluding nested repositories. By default a snapshot fails if
+the version already has a tag. Use [development mode](#between-releases)
+to check fixes while keeping the published version.
 
 The first line of `Tests/Release/common.sha256` is `# commit <full SHA>`.
 The remaining lines are SHA-256 checksums relative to the shared `Tests`
@@ -77,6 +78,39 @@ The following checks run before a build.
   stays out of the download.
 - The tool looks for English text for translation keys named in code and
   runs each configured lint command.
+
+### Between releases
+
+Keep the last published version in the mod and its project while fixes
+accumulate. Commit and push changes as usual. Add player-facing notes
+under one `## Unreleased` heading above the numbered history. Leave the
+heading out until you have something to put there.
+
+```bash
+python3 -I Tests/run.py release check --development --worktree
+```
+
+Omit `--worktree` to check HEAD, or use `--commit REV` to select a commit.
+The selected source must use tools that support this option. The flag
+changes two checks.
+
+- A nonempty `## Unreleased` section may come first. The newest numbered
+  section still matches the mod version. Before the first release, you
+  can keep the planned version's notes or use just the draft if the
+  version has no tag.
+- An existing version tag must be annotated and point to the selected
+  commit or one of its ancestors. A working tree uses HEAD for this
+  comparison. Fetch tags and history when checking a shallow clone.
+
+The same checks for metadata, files, XML, pinned tools and prose still
+run. The launcher's separate `--dev` option selects local tools.
+
+When ready to publish, choose the version, rename the draft to
+`## X.Y.Z` and update the version everywhere the mod records it. Rebuild
+any shipped DLL and run `python3 -I Tests/run.py release check --worktree`
+without `--development`. Follow the [release steps](#releasing-by-hand)
+from there. Only `check` accepts `--development`. Qualification and
+verification always use the release rules.
 
 ## qualify
 

@@ -4,7 +4,7 @@ how, and how to use it in another mod's repository: the mod's own settings are i
 
 From the repository root, with Python 3.11 or later and nothing to install:
 
-    python3 -I Tests/run.py release check [--commit REV | --worktree]
+    python3 -I Tests/run.py release check [--development] [--commit REV | --worktree]
     python3 -I Tests/run.py release qualify --out DIR [--commit REV | --worktree] [--only GROUP ...] [--no-game]
         [--workshop DIR]
     python3 -I Tests/run.py release verify --report DIR/release-report.json
@@ -13,7 +13,8 @@ From the repository root, with Python 3.11 or later and nothing to install:
 check reads a commit, HEAD unless --commit names another, in a clone made for it, so edits not committed play no part:
 the commit's release.toml too. It checks the XML, the version everywhere it is written, the changelog, what About.xml
 declares, the files in the mod's folder, the translation keys the code names, and the docs. With --worktree it reads
-the files as they are instead, committed or not.
+the files as they are instead, committed or not. Between releases, --development allows an Unreleased section and
+an annotated version tag on an earlier commit in the same history.
 
 qualify checks the same in a clone in DIR, then builds the DLL again and compares it with the committed one, makes the
 download, <package>-<version>.zip, checks it, extracts it, and runs the mod's in-game tests on that extracted copy,
@@ -1064,7 +1065,7 @@ def evaluated_version(project, source_dir):
     return {n: found[n] for n in names}
 
 
-def tag_problems(repo, tag, commit, snapshot_mode, must_exist):
+def tag_problems(repo, tag, commit, snapshot_mode, must_exist, *, development=False):
     """The release's tag, if there is one yet, must be annotated, as git tag -a makes it, and point to the commit
     released."""
     problems = []
@@ -1078,7 +1079,18 @@ def tag_problems(repo, tag, commit, snapshot_mode, must_exist):
         problems.append(
             f"the tag {tag} is a lightweight one; make it with git tag -a, so that it records who tagged and when"
         )
-    if snapshot_mode:
+    if development:
+        # A snapshot is a temporary commit in a separate repository. Its
+        # real history ends at the mod checkout's HEAD.
+        tip = "HEAD" if snapshot_mode else commit
+        result = run(
+            ["git", "merge-base", "--is-ancestor", tagged, tip], repo, check=False
+        )
+        if result.returncode == 1:
+            problems.append(f"the tag {tag} is outside the history of {tip}")
+        elif result.returncode:
+            raise Failure(f"cannot check the history of {tag}: {result.stdout.strip()}")
+    elif snapshot_mode:
         problems.append(
             f"the tag {tag} exists, at {tagged[:12]}, and a snapshot of the working tree isn't that commit"
         )
@@ -1091,9 +1103,11 @@ def version_key(version):
     return tuple(int(n) for n in version.split("."))
 
 
-def changelog_problems(text, version, name="CHANGELOG.md"):
-    """The changelog: version headings only, newest first, none twice, the first this version's, with something in
-    it."""
+def changelog_problems(
+    text, version, name="CHANGELOG.md", *, development=False, tagged=False
+):
+    """Check numbered sections newest first. During development a single
+    draft may precede them or stand alone before the first release."""
     problems = []
     sections = []
     fenced = False
@@ -1104,6 +1118,12 @@ def changelog_problems(text, version, name="CHANGELOG.md"):
             sections.append((line[3:].strip(), number, []))
         elif sections:
             sections[-1][2].append(line)
+    if development and sections and sections[0][0] == "Unreleased":
+        _, _, draft = sections.pop(0)
+        if not any(line.strip() for line in draft):
+            problems.append(f"{name}'s Unreleased section is empty")
+        if not sections and not tagged:
+            return problems
     seen = set()
     previous = None
     for heading, number, _ in sections:
@@ -1330,7 +1350,7 @@ def pin_problems(source):
     return []
 
 
-def check_source(config, source, root, need_tag):
+def check_source(config, source, root, need_tag, *, development=False):
     """Every check that needs no build and no game. Returns the version and the problems."""
     files = mod_files(source.dir, source.commit, config.folder)
     problems = checkout_problems(config, source, files)
@@ -1350,14 +1370,21 @@ def check_source(config, source, root, need_tag):
     version, found = metadata_problems(config, files, evaluated)
     problems += found
     if version and VERSION.fullmatch(version):
+        tag = config.tag_for(version)
         changelog = inside(source.dir, config.changelog)
         if changelog and changelog.is_file():
             if (text := checked_text(changelog, source.dir, problems)) is not None:
-                problems += changelog_problems(text, version, config.changelog)
+                problems += changelog_problems(
+                    text,
+                    version,
+                    config.changelog,
+                    development=development,
+                    tagged=development and tagged_commit(root, tag) is not None,
+                )
         else:
             problems.append(f"there is no {config.changelog}")
         problems += tag_problems(
-            root, config.tag_for(version), source.commit, source.snapshot, need_tag
+            root, tag, source.commit, source.snapshot, need_tag, development=development
         )
     originals = {}
     for original in config.copies.values():
@@ -1939,11 +1966,14 @@ def command_check(args):
             f"Checking {config.package}, {'a snapshot of the working tree' if source.snapshot else source.commit}"
         )
         problems = pin_problems(source)
-        version, found = check_source(config, source, root, need_tag=False)
+        version, found = check_source(
+            config, source, root, need_tag=False, development=args.development
+        )
         problems += found
     report_problems(problems)
+    mode = "development check, " if args.development else ""
     say(
-        f"{'FAILED' if problems else 'PASSED'}: version {version}, {len(problems)} problem(s)"
+        f"{'FAILED' if problems else 'PASSED'}: {mode}version {version}, {len(problems)} problem(s)"
     )
     return 1 if problems else 0
 
@@ -2425,6 +2455,11 @@ def main(argv=None, *, launcher=None):
             action="store_true",
             help="read the working tree, committed or not",
         )
+    commands.choices["check"].add_argument(
+        "--development",
+        action="store_true",
+        help="allow a leading Unreleased section and an annotated version tag on an ancestor",
+    )
     qualify = commands.choices["qualify"]
     qualify.add_argument(
         "--out",

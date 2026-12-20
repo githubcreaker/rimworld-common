@@ -95,7 +95,7 @@ after a command for its options.
 
 ```bash
 python3 -I Tests/run.py xml
-python3 -I Tests/run.py release check --worktree
+python3 -I Tests/run.py release check --development --worktree
 python3 -I Tests/run.py game --help
 ```
 
@@ -112,6 +112,7 @@ python3 -I Tests/run.py game --help
 | `test-deploy` | Runs the shared MSBuild deployment tests on temporary copies. |
 | `deploy [--mods DIR] [--name NAME]` | Builds Release and mirrors the mod into a single folder under `Mods`. Defaults to the installed game and the mod's package name. |
 | `release check` | Checks HEAD in a disposable clone. Use `--commit REV` for another commit or `--worktree` for a snapshot. |
+| `release check --development` | [Check work between releases](Tests/Release/RELEASE.md#between-releases) with the same source options. Allows a draft changelog entry and a tag on an earlier commit. |
 | `release qualify --out DIR` | Rebuilds and compares the DLL, creates and extracts a deterministic ZIP, then runs the configured groups against the extracted package. |
 | `release verify --report FILE [--staging DIR]` | Compares a qualified report, annotated tag, source, download and optional upload folder. Publishing stays manual. |
 
