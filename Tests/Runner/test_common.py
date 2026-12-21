@@ -39,6 +39,7 @@ from test_release import (
     ABOUT,
     DECLARATIONS,
     MINIMAL,
+    PNG,
     SharedRelease,
     common_checkout,
     git,
@@ -202,7 +203,7 @@ class External(unittest.TestCase):
         files = {
             release.SETTINGS: settings.encode(),
             "Example/About/About.xml": ABOUT.format(version="1.0.0").encode(),
-            "Example/About/Preview.png": b"png",
+            "Example/About/Preview.png": PNG,
             "CHANGELOG.md": b"# Changelog\n\n## 1.0.0\n\n- First.\n",
         }
         if pin:

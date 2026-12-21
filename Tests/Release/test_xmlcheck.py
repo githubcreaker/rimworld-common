@@ -6,10 +6,12 @@
 import contextlib
 import io
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -427,6 +429,290 @@ class About(Base):
                 "Mod/About/About.xml:20: <description> is empty",
                 "Mod/About/About.xml:20: <url> isn't a web address: 'none'",
             ],
+        )
+
+
+class WorkshopAssets(Base):
+    preview = "Mod/About/Preview.png"
+    icon = "Mod/About/ModIcon.png"
+    about_path = "Mod/About/About.xml"
+
+    @staticmethod
+    def chunk(kind, data):
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data))
+        )
+
+    def png(
+        self,
+        width=1,
+        height=1,
+        *,
+        size=None,
+        depth=8,
+        color=2,
+        interlace=0,
+        chunks=None,
+    ):
+        header = struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, interlace)
+        start = b"\x89PNG\r\n\x1a\n" + self.chunk(b"IHDR", header)
+        if chunks is None:
+            chunks = [zlib.compress(bytes(4))]
+        end = b"".join(self.chunk(b"IDAT", part) for part in chunks)
+        end += self.chunk(b"IEND", b"")
+        if size is not None:
+            start += self.chunk(b"paDg", bytes(size - len(start) - len(end) - 12))
+        return start + end
+
+    def test_preview_size_limit_is_exclusive_and_icon_has_no_preview_limit(self):
+        self.mod(
+            **{
+                self.preview: self.png(size=1_048_575),
+                self.icon: self.png(size=1_048_576),
+            }
+        )
+        self.assertEqual(self.problems(), [])
+        for size in (1_048_576, 1_048_577):
+            with self.subTest(size=size):
+                self.write({self.preview: self.png(size=size)})
+                self.assertEqual(
+                    self.problems(),
+                    [
+                        f"{self.preview}:1: the Workshop preview is {size:,} bytes and must be smaller than 1 MiB (1,048,576 bytes)"
+                    ],
+                )
+
+    def test_both_named_images_need_a_png_container(self):
+        image = self.png()
+        for data, issue in (
+            (b"\xff\xd8\xff\xe0JFIF", "signature"),
+            (image[:24], "IHDR"),
+            (image.replace(b"IHDR", b"iHDR"), "IHDR"),
+            (self.png(width=0), "dimensions"),
+            (self.png(height=0), "dimensions"),
+            (self.png(width=2**31), "dimensions"),
+            (image[:32] + bytes([image[32] ^ 1]) + image[33:], "CRC"),
+            (image[:33] + image[-12:], "IDAT"),
+            (image[:-12], "IEND"),
+            (image + b"junk", "IEND"),
+        ):
+            with self.subTest(issue=issue):
+                self.mod(**{self.preview: data, self.icon: data})
+                problems = self.problems(paths=[self.about_path])
+                self.assertEqual(len(problems), 2, problems)
+                for name in (self.preview, self.icon):
+                    self.assertTrue(
+                        any(
+                            p.startswith(name + ":1:") and issue in p for p in problems
+                        ),
+                        problems,
+                    )
+                self.assertEqual(self.problems(paths=["Mod/About/Manifest.xml"]), [])
+
+    def test_preview_and_icon_remain_optional_until_declared(self):
+        self.mod()
+        self.assertEqual(self.problems(), [])
+        self.write({self.icon: self.png()})
+        problems = self.problems(mod="Mod", approved_files=["About/Preview.png"])
+        self.assertIn(f"{self.preview}:1: listed in mod.files but missing", problems)
+        self.assertIn(f"{self.icon}:1: not listed in mod.files", problems)
+
+    def test_png_with_valid_chunk_checksums_needs_a_complete_stream_and_rows(self):
+        compressed = zlib.compress(bytes(4))
+        for data, problem in (
+            (b"bad stream", "compressed"),
+            (compressed[:-1] + bytes([compressed[-1] ^ 1]), "compressed"),
+            (compressed[:-1], "incomplete"),
+            (zlib.compress(bytes(3)), "too short"),
+            (zlib.compress(bytes(5)), "too long"),
+            (zlib.compress(b"\x05abc"), "filter"),
+            (zlib.compress(bytes(1_000_000)), "too long"),
+        ):
+            with self.subTest(problem=problem, length=len(data)):
+                image = self.png(chunks=[data])
+                self.mod(**{self.preview: image, self.icon: image})
+                problems = self.problems(paths=[self.about_path])
+                self.assertEqual(len(problems), 2, problems)
+                for path in (self.preview, self.icon):
+                    self.assertTrue(
+                        any(
+                            p.startswith(path + ":1:") and problem in p
+                            for p in problems
+                        ),
+                        problems,
+                    )
+
+    def test_png_scanlines_can_cross_chunks_and_output_blocks(self):
+        # Each RGB row spans more than 64 KiB. Nonzero pixels expose a
+        # misplaced filter check, even across an empty image data chunk.
+        width = 22_000
+        pixels = b"\xff" * (width * 3)
+        rows = b"".join(bytes([f]) + pixels for f in range(5))
+        for last in (4, 5):
+            stream = zlib.compress(rows + bytes([last]) + pixels)
+            image = self.png(
+                width, 6, chunks=[stream[:1], b"", stream[1:-2], stream[-2:]]
+            )
+            self.mod(**{self.preview: image})
+            if last == 4:
+                self.assertEqual(self.problems(), [])
+            else:
+                self.assertIn("filter", " ".join(self.problems()))
+
+    def test_png_packed_pixels_and_interlaced_passes(self):
+        # Nine one-bit pixels need two bytes per row. In a 3 by 3
+        # interlaced image the second and third passes have no pixels.
+        for width, height, depth, color, interlace, lengths in (
+            (9, 2, 1, 0, 0, [2, 2]),
+            (3, 3, 16, 6, 1, [8, 8, 16, 8, 8, 24]),
+            (5, 5, 1, 0, 1, [1] * 11),
+        ):
+            with self.subTest(width=width):
+                rows = b"".join(b"\x04" + b"\xff" * n for n in lengths)
+                for data in (rows, rows[:-1], rows + b"\0"):
+                    image = self.png(
+                        width,
+                        height,
+                        depth=depth,
+                        color=color,
+                        interlace=interlace,
+                        chunks=[zlib.compress(data)],
+                    )
+                    self.mod(**{self.icon: image})
+                    self.assertEqual(bool(self.problems()), data != rows)
+
+    def test_png_large_dimensions_do_not_require_a_full_row_in_memory(self):
+        self.mod(**{self.icon: self.png(width=2**31 - 1, height=2**31 - 1)})
+        self.assertIn("too short", " ".join(self.problems()))
+
+    def test_png_requires_one_contiguous_stream(self):
+        stream = zlib.compress(bytes(4))
+        first = self.chunk(b"IDAT", stream[:2])
+        split = self.png(chunks=[stream[:2], stream[2:]])
+        self.mod(**{self.icon: split})
+        self.assertEqual(self.problems(), [])
+        gap = split.replace(first, first + self.chunk(b"tEXt", b"Key\0Value"))
+        self.write({self.icon: gap})
+        self.assertIn("consecutive", " ".join(self.problems()))
+        self.write({self.icon: self.png(chunks=[stream, stream])})
+        self.assertIn("extra PNG IDAT", " ".join(self.problems()))
+        self.write({self.icon: self.png(chunks=[stream + bytes(3)])})
+        self.assertEqual(self.problems(), [])
+
+    def test_icon_key_requires_a_local_texture_for_every_version(self):
+        metadata = ABOUT.replace(
+            "<description>", "<modIconPath>UI/Badge</modIconPath><description>"
+        ).replace("<li>1.7</li>", "<li>1.7</li><li>1.6</li>")
+        texture = "Mod/1.7/Textures/UI/Badge.png"
+        self.mod(
+            **{
+                self.about_path: metadata,
+                texture: self.png(),
+                "Mod/1.6/Textures/UI/badge.png": self.png(),
+                "Other/Textures/UI/Badge.png": self.png(),
+                self.icon: self.png(),
+            }
+        )
+        problems = self.problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(
+            "<modIconPath> 'UI/Badge' has no matching texture in this mod for 1.6",
+            problems[0],
+        )
+        self.write({"Mod/Common/Textures/UI/Badge.PNG": self.png()})
+        self.assertEqual(self.problems(), [])
+        self.write({texture: b"not a PNG"})
+        self.assertEqual(self.problems(), [f"{texture}:1: missing PNG signature"])
+
+    def test_icon_key_uses_unconditional_load_folders_and_the_shipping_list(self):
+        key = "<modIconPath>UI/Badge</modIconPath>"
+        target = "Art/Textures/UI/Badge.png"
+        folders = '<loadFolders><v1.7><li IfModActive="author.extra">Art</li><li>/</li></v1.7></loadFolders>'
+        self.mod(
+            **{
+                self.about_path: ABOUT.replace("<description>", key + "<description>"),
+                "Mod/LoadFolders.xml": folders,
+                "Mod/" + target: self.png(),
+            }
+        )
+        self.assertIn("no matching texture", " ".join(self.problems()))
+        self.write(
+            {"Mod/LoadFolders.xml": folders.replace(' IfModActive="author.extra"', "")}
+        )
+        self.assertEqual(self.problems(mod="Mod", approved_files=[target]), [])
+        self.assertEqual(
+            self.problems(mod="Mod", approved_files=[]),
+            [f"Mod/{target}:1: not listed in mod.files"],
+        )
+
+    def test_description_counts_utf8_bytes_after_xml_parsing(self):
+        for text in ("x" * 8000, "&#233;" * 4000, "<![CDATA[" + "x" * 8000 + "]]>"):
+            self.assertEqual(self.about("An example.", text), [])
+        self.assertIn(
+            "8,001 UTF-8 bytes",
+            " ".join(self.about("An example.", "&#233;" * 4000 + "x")),
+        )
+        self.assertIn(
+            "8,001 UTF-8 bytes",
+            " ".join(
+                self.about(
+                    "<description>",
+                    "<descriptionsByVersion><v1.7>"
+                    + "x" * 8001
+                    + "</v1.7></descriptionsByVersion><description>",
+                )
+            ),
+        )
+
+    def test_workshop_line_breaks_count_as_one_crlf_each(self):
+        # Literal line endings are normalized by the XML parser. Numeric
+        # references can also supply a carriage return or a complete pair.
+        for newline in ("\n", "\r", "\r\n", "&#13;", "&#10;", "&#13;&#10;"):
+            with self.subTest(newline=newline):
+                text = "&#233;" * 3999 + newline
+                self.assertEqual(self.about("An example.", text), [])
+                problems = self.about("An example.", text + " ")
+                self.assertIn("<description> is 8,001 UTF-8 bytes", " ".join(problems))
+        override = (
+            "<descriptionsByVersion><v1.7>"
+            + "x" * 7997
+            + "\n\n</v1.7></descriptionsByVersion>"
+        )
+        problems = self.about("<description>", override + "<description>")
+        self.assertIn("<v1.7> is 8,001 UTF-8 bytes", " ".join(problems))
+
+    def test_conditional_icons_are_checked_alongside_the_required_base(self):
+        key = "<modIconPath>UI/Badge</modIconPath>"
+        base = "Textures/UI/Badge.png"
+        replacement = "Overlay/Textures/UI/Badge.png"
+        self.mod(
+            **{
+                self.about_path: ABOUT.replace("<description>", key + "<description>"),
+                "Mod/" + base: self.png(),
+                "Mod/" + replacement: self.png(chunks=[b"bad stream"]),
+            }
+        )
+        for condition in ("IfModActive", "IfModNotActive", "IfModActiveAll"):
+            with self.subTest(condition=condition):
+                folders = f'<loadFolders><v1.7><li>/</li><li {condition}="author.extra">Overlay</li></v1.7></loadFolders>'
+                self.write({"Mod/LoadFolders.xml": folders})
+                problems = self.problems(mod="Mod", approved_files=[base, replacement])
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith("Mod/" + replacement + ":1:"))
+                self.assertIn("compressed", problems[0])
+                self.assertEqual(self.problems(paths=["Mod/LoadFolders.xml"]), problems)
+        self.write({"Mod/" + replacement: self.png()})
+        self.assertEqual(
+            self.problems(mod="Mod", approved_files=[base]),
+            [
+                f"Mod/{replacement}:1: not listed in mod.files",
+            ],
+        )
+        self.assertEqual(
+            self.problems(mod="Mod", approved_files=[base, replacement]), []
         )
 
 

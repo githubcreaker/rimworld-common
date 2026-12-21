@@ -76,6 +76,10 @@ The following checks run before a build.
   names and checks copies, including licenses, against their originals.
   An update requires the correct `About/PublishedFileId.txt`. This file
   stays out of the download.
+- The [Workshop checks](XML.md#workshop-images-and-descriptions) validate
+  the preview and icons, resolve the icon key for each supported game
+  version and count UTF-8 bytes in descriptions with CRLF line endings
+  before packaging.
 - The tool looks for English text for translation keys named in code and
   runs each configured lint command. See [translation settings](XML.md#check-translations-against-a-mod)
   for test language files, keys built at run time and local Def fields.

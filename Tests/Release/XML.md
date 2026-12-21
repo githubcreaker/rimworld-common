@@ -48,6 +48,7 @@ never load together.
 | File or directory | Checks |
 | --- | --- |
 | `About/About.xml` | Metadata root and field names, required fields, package IDs, supported versions, dependencies, load order and conflicting declarations including version overrides. |
+| `About/Preview.png` and `About/ModIcon.png` | Check the PNG structure and compressed image data of each file present. The Workshop preview must be smaller than 1 MiB. |
 | `About/Manifest.xml` | Known fields, identifier, version, lists and web addresses. |
 | `LoadFolders.xml` | Version tables and nonempty lists of valid paths within the mod. |
 | `Defs` | Root, named concrete definitions, duplicates by type and forbidden document type declarations. |
@@ -58,6 +59,35 @@ never load together.
 Version values must agree across About.xml, Manifest.xml and the supplied
 project files. The release check separately verifies the evaluated build
 version, reviewed declarations, package contents and keys named in code.
+
+### Workshop images and descriptions
+
+Run `python3 -I Tests/run.py xml` from the mod directory before staging.
+The command checks the preview and icon against `mod.files`. Mods without
+these files need no placeholder. A preview of 1,048,576 bytes or more
+fails. This size limit applies only to the preview. The checker verifies the
+PNG signature, header, dimensions, chunk boundaries, checksums and final
+chunk. It decompresses the image data in small blocks, checks the expected
+byte count for each pass and verifies each row's filter byte. This also
+covers interlaced images. Review the appearance by hand.
+
+RimWorld uses `About/ModIcon.png` when `<modIconPath>` is absent. To use
+`Textures/UI/Badge.png`, set `<modIconPath>UI/Badge</modIconPath>`.
+The key must match the case and omit the extension. For each supported
+game version, the mod must ship a matching texture in a folder that
+always loads. A conditional replacement cannot satisfy that requirement.
+Each matching replacement must also appear in `mod.files` and pass the
+same PNG checks. For other texture formats the checker verifies that
+the file exists.
+
+The [Steam Workshop description limit](https://partner.steamgames.com/doc/api/ISteamRemoteStorage#k_cchPublishedDocumentDescriptionMax)
+is 8,000 bytes. The checker counts the UTF-8 bytes of the decoded XML
+text, including surrounding whitespace, for `<description>` and each
+version override. To allow for [HTML form submissions](https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#url-encoded-form-data)
+during manual updates, it counts each line break as a single CRLF pair
+(two bytes). It leaves the original XML unchanged.
+RimWorld sends the description when it creates a Workshop item. Update
+the description on Steam by hand for an existing item.
 
 ## Check translations against a mod
 

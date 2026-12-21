@@ -26,6 +26,12 @@ import release
 
 HERE = Path(__file__).resolve().parent
 
+# One black RGB pixel.
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+    "0000000c49444154789c63606060000000040001f61738550000000049454e44ae426082"
+)
+
 CONFIG = """
 [mod]
 folder = "Example"
@@ -137,7 +143,7 @@ def mod(version="0.1.0", about=None, manifest=None):
         "1.7/Assemblies/Example.dll": b"MZ dll",
         "About/About.xml": (about or ABOUT).format(version=version).encode(),
         "About/Manifest.xml": (manifest or MANIFEST).format(version=version).encode(),
-        "About/Preview.png": b"png",
+        "About/Preview.png": PNG,
         "Languages/English/Keyed/Example.xml": ENGLISH.encode(),
         "LICENSE.txt": b"MIT License\n",
     }
@@ -919,7 +925,7 @@ class Files(unittest.TestCase):
     def test_a_name_in_another_case(self):
         files = mod()
         files["About/publishedfileid.txt"] = ("100644", b"3100000000")
-        files["About/preview.png"] = ("100644", b"png")
+        files["About/preview.png"] = ("100644", PNG)
         problems = self.problems(files)
         self.assertIn(
             "Example/About/publishedfileid.txt must be named About/PublishedFileId.txt: on macOS the game reads it as"
@@ -1226,6 +1232,29 @@ class CheckSource(unittest.TestCase):
     def test_a_good_mod(self):
         self.assertEqual(self.check(self.files), ("1.0.0", []))
 
+    def test_release_counts_crlf_for_workshop_descriptions(self):
+        path = "Example/About/About.xml"
+        self.files[path] = self.files[path].replace(
+            b"An example.", b"x" * 7998 + b"\ny"
+        )
+        _, problems = self.check(self.files)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"XML: {path}:", problems[0])
+        self.assertIn("<description> is 8,001 UTF-8 bytes", problems[0])
+
+    def test_a_renamed_jpeg_fails_source_validation(self):
+        self.settings = config(
+            MINIMAL.replace(
+                '["About/About.xml"]', '["About/About.xml", "About/Preview.png"]'
+            )
+            + DECLARATIONS
+        )
+        self.files["Example/About/Preview.png"] = b"\xff\xd8\xff\xe0"
+        _, problems = self.check(self.files)
+        self.assertEqual(
+            problems, ["XML: Example/About/Preview.png:1: missing PNG signature"]
+        )
+
     def test_source_checks_copies_against_the_original_in_the_checkout(self):
         self.settings = config(
             MINIMAL.replace('["About/About.xml"]', '["About/About.xml", "LICENSE.txt"]')
@@ -1309,7 +1338,7 @@ command = ["{python}", "build.py"]
         files = {
             **self.files,
             release.SETTINGS: settings.encode(),
-            "Example/About/Preview.png": b"png",
+            "Example/About/Preview.png": PNG,
             "Example/" + dll: b"MZ dll",
             "Example.csproj": f"<Project><PropertyGroup><Version>{version}</Version></PropertyGroup></Project>".encode(),
             "build.py": build.encode(),
@@ -2360,9 +2389,7 @@ class Publishing(unittest.TestCase):
         settings = MINIMAL.replace(
             '["About/About.xml"]', '["About/About.xml", "About/Preview.png"]'
         )
-        cls.fixture = SharedRelease(
-            temp, settings, {"Example/About/Preview.png": b"png"}
-        )
+        cls.fixture = SharedRelease(temp, settings, {"Example/About/Preview.png": PNG})
         cls.repo = cls.fixture.repo
         cls.commit = cls.fixture.commit
         cls.out = cls.fixture.out
@@ -2665,9 +2692,9 @@ class Publishing(unittest.TestCase):
     def test_verify_compares_zip_entries_to_the_inventory(self):
         out = self.candidate()
         files = release.folder_files(out / "extracted/Example")
-        files["About/Preview.png"] = b"PNG"  # Same size, different content.
+        files["About/Preview.png"] = bytes(len(PNG))  # Same size, different content.
         self.replace_zip(out, release.make_zip(files, "Example"))
-        output = self.rejected(out, "About/Preview.png in the ZIP is 3 bytes")
+        output = self.rejected(out, f"About/Preview.png in the ZIP is {len(PNG)} bytes")
         self.assertIn("FAILED: 1 problem(s)", output)
 
     def test_verify_reports_a_bad_crc_without_crashing(self):

@@ -79,7 +79,9 @@ def main(argv=None):
             if config.build:
                 options += ["--version-file", config.build.project]
             return xmlcheck.main(
-                options + args.args, translations_config=config.translations
+                options + args.args,
+                translations_config=config.translations,
+                approved_files=config.files,
             )
         import deploy
 

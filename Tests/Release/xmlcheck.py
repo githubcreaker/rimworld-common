@@ -13,7 +13,7 @@ With no PATH it checks every file git lists, committed or not, except those git 
 folder outside a git repository); with paths, the files and folders given. Every XML file must be well-formed, as must
 project files (.csproj, .props, .targets) and XSL. Each folder holding About/About.xml is a mod, and its files are
 checked by where they are, as the game reads them: About.xml, Manifest.xml, LoadFolders.xml, Keyed and DefInjected
-translations, Defs and Patches.
+translations, Defs and Patches. Check Workshop descriptions and the mod's preview and icon files too.
 
 The files a mod's Defs, Patches and translations are in count as the game loads them, for each version the mod
 supports: from the folders LoadFolders.xml lists for it, or else the version's own folder, Common and the mod's top.
@@ -27,10 +27,18 @@ import argparse
 import codecs
 import os
 import re
+import struct
 import subprocess
 import sys
 import xml.parsers.expat
+import zlib
 from pathlib import Path
+
+PREVIEW = "About/Preview.png"
+MOD_ICON = "About/ModIcon.png"
+PREVIEW_LIMIT = 1_048_576
+DESCRIPTION_MAX = 8_000
+TEXTURE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".psd", ".dds"}
 
 XML_SUFFIXES = {
     ".xml",
@@ -348,6 +356,114 @@ def is_url(value, schemes=("https://", "http://")):
     )
 
 
+def png_passes(width, height, depth, color, interlace):
+    """Yield the row size and total bytes of each nonempty pass, including filter bytes."""
+    bits = depth * {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+    # Each Adam7 pass has a starting column and row and a step in each direction.
+    adam7 = (
+        (0, 0, 8, 8),
+        (4, 0, 8, 8),
+        (0, 4, 4, 8),
+        (2, 0, 4, 4),
+        (0, 2, 2, 4),
+        (1, 0, 2, 2),
+        (0, 1, 1, 2),
+    )
+    passes = adam7 if interlace else ((0, 0, 1, 1),)
+    for x, y, dx, dy in passes:
+        columns = len(range(x, width, dx))
+        rows = len(range(y, height, dy))
+        if columns and rows:
+            stride = 1 + (columns * bits + 7) // 8
+            yield stride, rows * stride
+
+
+def png_data_problem(chunks, passes):
+    """Check one `zlib` stream across IDAT chunks without allocating a row or image."""
+    stream = zlib.decompressobj()
+    stride, remaining = next(passes)
+    block_size = 64 * 1024
+    try:
+        for chunk in chunks:
+            if stream.eof:
+                return "extra PNG IDAT chunk after the compressed stream"
+            for start in range(0, len(chunk), block_size):
+                block = chunk[start : start + block_size]
+                while block and not stream.eof:
+                    # Stop at each pass boundary. After the final row, one
+                    # more byte is enough to detect excess data.
+                    data = stream.decompress(block, min(block_size, remaining or 1))
+                    block = stream.unconsumed_tail
+                    if not data:
+                        continue
+                    if not remaining:
+                        return "PNG image data is too long for its dimensions"
+                    # The pass ends on a row boundary, so the remainder
+                    # gives the distance to the next row's filter byte.
+                    if max(data[remaining % stride :: stride], default=0) > 4:
+                        return "invalid PNG scanline filter"
+                    remaining -= len(data)
+                    if not remaining:
+                        stride, remaining = next(passes, (0, 0))
+                if stream.eof:
+                    # A final IDAT can contain unused padding after the stream.
+                    break
+    except zlib.error:
+        return "invalid compressed PNG image data"
+    if not stream.eof:
+        return "incomplete compressed PNG image data"
+    if remaining:
+        return "PNG image data is too short for its dimensions"
+    return None
+
+
+def png_problem(path, *, preview):
+    """Check the PNG container and its filtered pixel rows."""
+    if preview and (size := path.stat().st_size) >= PREVIEW_LIMIT:
+        return f"the Workshop preview is {size:,} bytes and must be smaller than 1 MiB ({PREVIEW_LIMIT:,} bytes)"
+    data = memoryview(path.read_bytes())
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return "missing PNG signature"
+    if len(data) < 33 or data[8:16] != b"\0\0\0\rIHDR":
+        return "expected a complete 13-byte PNG IHDR as the first chunk"
+    width, height, depth, color, compression, filtering, interlace = struct.unpack_from(
+        ">IIBBBBB", data, 16
+    )
+    if not (0 < width < 2**31 and 0 < height < 2**31):
+        return f"invalid PNG dimensions {width} x {height}"
+    depths = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+    if depth not in depths.get(color, ()) or compression or filtering or interlace > 1:
+        return "invalid color, bit depth, compression, filter or interlace in PNG IHDR"
+    offset = 8
+    chunks = []
+    idat_end = None
+    while offset + 12 <= len(data):
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        end = offset + 8 + size
+        if end + 4 > len(data):
+            return f"truncated PNG chunk {kind!r}"
+        if zlib.crc32(data[offset + 4 : end]) != struct.unpack_from(">I", data, end)[0]:
+            return f"bad CRC in PNG chunk {kind!r}"
+        if kind == b"IHDR" and offset != 8:
+            return "duplicate PNG IHDR"
+        if kind == b"IDAT":
+            if idat_end is not None and offset != idat_end:
+                return "PNG IDAT chunks must be consecutive"
+            idat_end = end + 4
+            if size:
+                chunks.append(data[offset + 8 : end])
+        if kind == b"IEND":
+            if size or end + 4 != len(data):
+                return "PNG must end with an empty IEND chunk"
+            if not chunks:
+                return "PNG has no IDAT image data"
+            return png_data_problem(
+                chunks, png_passes(width, height, depth, color, interlace)
+            )
+        offset = end + 4
+    return "PNG is truncated or missing its IEND chunk"
+
+
 class Checker:
     def __init__(self):
         self.problems = []
@@ -409,6 +525,74 @@ class Checker:
 
     # ----- About.xml
 
+    def description(self, path, node):
+        # Allow for CRLF in manual Workshop submissions, including line
+        # breaks supplied by XML character references.
+        size = len(re.sub(r"\r\n?|\n", "\r\n", node.raw).encode("utf-8"))
+        if size > DESCRIPTION_MAX:
+            self.add(
+                path,
+                node.line,
+                f"<{node.tag}> is {size:,} UTF-8 bytes, over the Workshop description limit of {DESCRIPTION_MAX:,} bytes",
+            )
+
+    def images(self, root, about, icon, inside, loads, approved):
+        """Check only files in this mod. A texture key never falls back to About/ModIcon.png."""
+        prefix = about[: -len("About/About.xml")]
+        images = set()
+        for relative in (PREVIEW, MOD_ICON):
+            if relative in inside:
+                images.add(relative)
+            elif approved is not None and relative in approved:
+                self.add(
+                    prefix + relative,
+                    1,
+                    "listed in mod.files but missing",
+                    also=[about],
+                )
+        if icon is not None and icon.text:
+            key = icon.raw
+            # Compare the key to file names without extensions. Never open a path supplied in XML.
+            textures = {}
+            for name in inside:
+                if Path(name).suffix.lower() in TEXTURE_EXTENSIONS:
+                    textures.setdefault(name.rpartition(".")[0], []).append(name)
+            for version, loaded in loads.items():
+                has_base = False
+                for folder, conditional in loaded:
+                    target = (folder + "/" if folder else "") + "Textures/" + key
+                    if matches := textures.get(target):
+                        images.update(matches)
+                        if not conditional:
+                            has_base = True
+                if not has_base:
+                    self.add(
+                        about,
+                        icon.line,
+                        f"<modIconPath> {key!r} has no matching texture in this mod for {version or 'the default folders'}. "
+                        "Use the exact path under Textures without its extension, or omit the field for About/ModIcon.png",
+                        also=[prefix + "LoadFolders.xml"],
+                    )
+        for relative in sorted(images):
+            name = prefix + relative
+            path = root / name
+            related = [about]
+            if relative not in (PREVIEW, MOD_ICON):
+                related.append(prefix + "LoadFolders.xml")
+            if approved is not None and relative not in approved:
+                self.add(name, 1, "not listed in mod.files", also=related)
+            try:
+                if path.is_symlink() or not path.is_file():
+                    problem = "the image must be a regular file in this mod"
+                elif path.suffix.lower() == ".png":
+                    problem = png_problem(path, preview=relative == PREVIEW)
+                else:
+                    continue
+            except OSError as exc:
+                problem = f"cannot read the image: {exc.strerror}"
+            if problem:
+                self.add(name, 1, problem, also=related)
+
     def about(self, path, root, folders):
         """Returns the mod's package ID, version and supported versions, for the checks across files."""
         if root.tag != "ModMetaData":
@@ -434,6 +618,8 @@ class Checker:
                 self.add(path, found[tag].line, f"<{tag}> holds elements, not text")
             elif not found[tag].text:
                 self.add(path, found[tag].line, f"<{tag}> is empty")
+        if "description" in found:
+            self.description(path, found["description"])
         own = found["packageId"].text if "packageId" in found else ""
         if own and not valid_package_id(own):
             self.add(
@@ -630,6 +816,7 @@ class Checker:
                 )
                 continue
             if node.tag == "descriptionsByVersion":
+                self.description(path, child)
                 if not child.text:
                     self.add(path, child.line, f"<{child.tag}> is empty")
                 values = None
@@ -1223,7 +1410,13 @@ def content_place(relative, folders):
 
 
 def check(
-    root=".", paths=None, mod=None, version_files=(), *, translations_config=None
+    root=".",
+    paths=None,
+    mod=None,
+    version_files=(),
+    *,
+    translations_config=None,
+    approved_files=None,
 ):
     """Every problem in the repository at root, as (path, line, message). paths limits the problems to those in
     these files and folders, while every file is still read, so that a mod's files are checked together."""
@@ -1384,10 +1577,19 @@ def check(
                     targets,
                 )
         # The checks across files, among those the game loads for each supported version.
-        supported = list(dict.fromkeys(supported)) or [None]
+        loads = {v: folders_for(v, top, entries) for v in supported or [None]}
+        about = abouts[folder]
+        if about in parsed:
+            checker.images(
+                root,
+                about,
+                parsed[about].find("modIconPath"),
+                inside,
+                loads,
+                approved_files if folder == mod else None,
+            )
         found = Found()
-        for version in supported:
-            loaded = folders_for(version, top, entries)
+        for version, loaded in loads.items():
             # A folder that only other mods' being active, or not, loads is checked with the folders always loaded,
             # not with another such folder, which may never load with it.
             for extra in [None] + [f for f, conditional in loaded if conditional]:
@@ -1467,7 +1669,7 @@ def check(
     return sorted(problems, key=lambda p: (p[0], p[1], p[2]))
 
 
-def main(argv=None, *, translations_config=None):
+def main(argv=None, *, translations_config=None, approved_files=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "paths",
@@ -1491,6 +1693,7 @@ def main(argv=None, *, translations_config=None):
             args.mod,
             args.version_file,
             translations_config=translations_config,
+            approved_files=approved_files,
         )
     except ValueError as e:
         print(f"xmlcheck: {e}", file=sys.stderr)
