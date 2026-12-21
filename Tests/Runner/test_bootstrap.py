@@ -1,5 +1,6 @@
 """Exercise fresh clones, offline reuse and pin changes with local Git remotes."""
 
+import ast
 import os
 import shlex
 import signal
@@ -17,32 +18,60 @@ import release
 import workshop
 from test_release import ABOUT, DECLARATIONS, MINIMAL, common_checkout, git, repository
 
+ENTRY_POINTS = (
+    "run.py",
+    "Release/bootstrap.py",
+    "Release/release.py",
+    "Release/workshop.py",
+    "Release/xmlcheck.py",
+)
+
 
 class PythonVersion(unittest.TestCase):
     def test_older_python_stops_before_loading_a_mod_or_its_pin(self):
-        probe = (
-            "import runpy, sys\n"
-            "sys.version_info = (3, 13, 0, 'final', 0)\n"
-            "runpy.run_path(sys.argv[1], run_name='__main__')"
-        )
-        for tool in (
-            "run.py",
-            "Release/bootstrap.py",
-            "Release/release.py",
-            "Release/workshop.py",
-            "Release/xmlcheck.py",
+        # Python 3.10 has no `tomllib`, so importing it before the check
+        # would end in a traceback instead of the message.
+        for version, setup in (
+            ((3, 13), ""),
+            ((3, 10), "sys.modules['tomllib'] = None\n"),
         ):
+            probe = (
+                "import runpy, sys\n"
+                f"sys.version_info = ({version[0]}, {version[1]}, 0, 'final', 0)\n"
+                f"{setup}"
+                "runpy.run_path(sys.argv[1], run_name='__main__')"
+            )
+            for tool in ENTRY_POINTS:
+                with self.subTest(version=version, tool=tool):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-c", probe, TESTS / tool, "--help"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("Python 3.14 or later", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_entry_points_parse_on_older_python(self):
+        """Python parses a whole file before it runs any of it, the version check included.
+
+        Test with 3.9, the Python that comes with macOS. With target-version
+        py314, `ruff format` turns `except (A, B):` into `except A, B:`, which
+        Python 3.13 and earlier can't parse. Keep `# fmt: skip` on those lines.
+        """
+        for tool in ENTRY_POINTS:
             with self.subTest(tool=tool):
-                result = subprocess.run(
-                    [sys.executable, "-I", "-c", probe, TESTS / tool, "--help"],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn("Python 3.14 or later", result.stderr)
-                self.assertNotIn("Traceback", result.stderr)
-                self.assertEqual(result.stdout, "")
+                path = TESTS / tool
+                try:
+                    ast.parse(
+                        path.read_text(encoding="utf-8"), path, feature_version=(3, 9)
+                    )
+                except SyntaxError as error:
+                    self.fail(
+                        f"Python 3.9 can't parse {tool}:{error.lineno}: {error.msg}"
+                    )
 
 
 class ToolSignals(unittest.TestCase):
