@@ -106,14 +106,14 @@ python3 -I Tests/run.py game --help
 | `validate` | Checks the shared runner command, profile, shipped files, test mods, recorded versions and release groups. Tries Workshop group edits in memory. |
 | `xml [paths...]` | Checks the working tree, including test mods, translations and version consistency. See [XML rules](Tests/Release/XML.md). |
 | `workshop status` | Compares installed game and Workshop files with the last successful test record. Reports missing items, changes and duplicate package IDs. |
-| `game --plan [scenarios...]` | Shows launch order, prerequisites, DLCs and active mods. |
-| `game [scenarios...]` | Builds, stages and launches the game. Use `--config` to select configurations and `--with-mod` to add folders in load order. See [runner inputs and safety](Tests/InGame/README.md). |
+| `game --plan [scenarios...]` | Shows launch order, prerequisites, DLCs and active mods. Use `--plan-json` for the process count and scenario pairs. |
+| `game [scenarios...]` | Builds, stages and launches the game. Eligible pairs share a process by default (`--batch`). Use `--standalone` for a fresh process per scenario or `--limit N` to cap starts, including fallbacks. Use `--config` to select configurations and `--with-mod` to add folders in load order. See [runner inputs and safety](Tests/InGame/README.md). |
 | `test-runner [--group NAME \| --all]` | Exercises packaging and the runner with real builds and a stand-in for the game. Close RimWorld first. Defaults to the first group. |
 | `test-deploy` | Runs the shared MSBuild deployment tests on temporary copies. |
 | `deploy [--mods DIR] [--name NAME]` | Builds Release and mirrors the mod into a single folder under `Mods`. Defaults to the installed game and the mod's package name. |
 | `release check` | Checks HEAD in a disposable clone. Use `--commit REV` for another commit or `--worktree` for a snapshot. |
 | `release check --development` | [Check work between releases](Tests/Release/RELEASE.md#between-releases) with the same source options. Allows a draft changelog entry and a tag on an earlier commit. |
-| `release qualify --out DIR` | Rebuilds and compares the DLL, creates and extracts a deterministic ZIP, then runs the configured groups against the extracted package. |
+| `release qualify --out DIR` | Rebuilds and compares the DLL, creates and extracts a deterministic ZIP, then runs the configured groups against the extracted package. The shared runner batches eligible pairs by default. Use `--standalone` for separate processes. |
 | `release verify --report FILE [--staging DIR]` | Compares a qualified report, annotated tag, source, download and optional upload folder. Publishing stays manual. |
 
 **Deploy mirrors files.** It removes stale files in the selected destination.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stand-in for the game in a temporary installation. Derive the evidence from the files it was given."""
 
+import hashlib
 import json
 import os
 import sys
@@ -80,10 +81,24 @@ def fake():
         print(prefix + ("TEST smoke PASS: ok" if alt else "PASS smoke"), file=f)
         following = args.get(tag.lower() + "next")
         suffix = f" run={run_id}" if following else ""
+        if mode == "first-fail" and following:
+            # As TestBatch ends the batch when the first scenario fails.
+            print(prefix + "FAIL smoke: broken", file=f)
+            print(prefix + f"RESULT FAIL scenario={scenario}{suffix} checks=1", file=f)
+            print(prefix + f"BATCH END run={run_id}", file=f)
+            # The game may rewrite its own config, which the next process must not inherit.
+            (savedata / "Config/ModsConfig.xml").write_text(
+                "left by the first scenario"
+            )
+            return
         print(prefix + f"RESULT PASS scenario={scenario}{suffix} checks=1", file=f)
         if following:
             if mode == "partial":
                 sys.exit(3)
+            if mode == "stall":
+                f.flush()
+                time.sleep(30)
+                return
             if mode == "slow":
                 f.flush()
                 time.sleep(1.5)
@@ -91,6 +106,20 @@ def fake():
                 print(f"{stamp} ERROR [Verse] transition failed", file=f)
             run_id += ".2"
             print(prefix + f"NEXT scenario={following} run={run_id}", file=f)
+            if path := args.get(tag.lower() + "settingsfile"):
+                settings = Path(path)
+                if mode == "restore-settings":
+                    settings.write_bytes(b"first scenario")
+                digest = (
+                    hashlib.sha256(settings.read_bytes()).hexdigest().upper()
+                    if settings.exists()
+                    else "absent"
+                )
+                print(prefix + f"SETTINGS run={run_id} sha256={digest}", file=f)
+                if mode == "restore-settings":
+                    settings.unlink()
+                elif mode == "write-settings":
+                    settings.write_bytes(b"second scenario")
             if mode == "transition":
                 f.flush()
                 time.sleep(30)
@@ -104,6 +133,10 @@ def fake():
                 prefix + f"RESULT PASS scenario={following} run={run_id} checks=1",
                 file=f,
             )
+            if mode == "stall-end":
+                f.flush()
+                time.sleep(30)
+                return
             print(prefix + f"BATCH END run={run_id}", file=f)
         if mode == "bad-exit":
             sys.exit(7)

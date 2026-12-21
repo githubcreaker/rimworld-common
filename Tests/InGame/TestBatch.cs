@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Security.Cryptography;
 using Verse;
 
 namespace RimWorldTests
@@ -44,9 +46,30 @@ namespace RimWorldTests
                 return;
             }
 
+            // Take the sample synchronously. The runner may not see NEXT until
+            // after the next scenario has written or restored its settings.
+            string settings = null;
+            if (GenCommandLine.TryGetCommandLineArg(flag + "settingsfile", out string path))
+            {
+                try
+                {
+                    settings = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+                }
+                catch (FileNotFoundException)
+                {
+                    settings = "absent";
+                }
+                catch (Exception error)
+                {
+                    settings = "unreadable";
+                    Log.Error("Failed to check test settings at handover: " + error);
+                }
+            }
             second = next;
             passed = false;
             Log.Message(prefix + "NEXT scenario=" + next + " run=" + RunId(flag));
+            if (settings != null)
+                Log.Message(prefix + "SETTINGS run=" + RunId(flag) + " sha256=" + settings);
             // Leave the component update before disposing the game. Going to the
             // menu clears queued events, so queue the callback only afterwards.
             LongEventHandler.QueueLongEvent(() =>

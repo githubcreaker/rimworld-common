@@ -77,6 +77,7 @@ NAMED_FILES = (
     "LoadFolders.xml",
 )
 REPORT = "release-report.json"
+SHARED_RUNNER = ("{python}", "-I", "{common}/run.py", "game")
 INVENTORY = "inventory.txt"
 MOD_FIELDS = ("package_id", "source", "version", "updated", "steam_version", "sha256")
 CHANGED_IN_RUN = "changed during the run"
@@ -1961,6 +1962,40 @@ def runner_command(tests, group, mods, package, inventory, work):
     return args
 
 
+def process_summary(results, mode, runs):
+    """Read actual starts, including hook splits and fallback launches."""
+    path = results / "processes.json"
+    try:
+        starts = json.loads(path.read_bytes())
+    except (OSError, ValueError) as error:
+        raise Failure(f"cannot read {path}: {error}") from None
+    if mode not in ("batch", "standalone") or not isinstance(starts, list):
+        raise Failure(f"invalid process mode or start list at {path}")
+    actual = []
+    shared = []
+    for start in starts:
+        if not isinstance(start, dict):
+            raise Failure(f"invalid launch at {path}")
+        names = start.get("scenarios")
+        if (
+            not isinstance(start.get("config"), str)
+            or not isinstance(names, list)
+            or len(names) not in (1, 2)
+            or not all(isinstance(name, str) and name for name in names)
+        ):
+            raise Failure(f"invalid launch at {path}")
+        actual.extend((start["config"], name) for name in names)
+        if len(names) == 2:
+            shared.append(start)
+    if shared and mode == "standalone":
+        raise Failure(f"shared process in standalone mode at {path}")
+    if all(row["outcome"] == "PASSED" for row in runs) and actual != [
+        (row["config"], row["scenario"]) for row in runs
+    ]:
+        raise Failure(f"processes disagree with outcomes at {path}")
+    return {"processes": len(starts), "shared": shared}
+
+
 def run_group(
     tests, source, group, mods, out, package, inventory, env, standalone=False
 ):
@@ -1968,7 +2003,7 @@ def run_group(
     work = Path(out) / "tests" / group.name
     work.mkdir(parents=True)
     args = runner_command(tests, group, mods, package, inventory, work)
-    if tests.runner == ("{python}", "-I", "{common}/run.py", "game"):
+    if tests.runner == SHARED_RUNNER:
         args += ["--release-group", group.name]
         if standalone:
             args.append("--standalone")
@@ -2203,6 +2238,8 @@ def command_qualify(args):
                 "evidence": f"tests/{group.name}",
             }
             groups_run[group.name] = entry
+            if tests.runner == SHARED_RUNNER:
+                entry["process_mode"] = "standalone" if args.standalone else "batch"
             if not found:
                 entry["exit"], results = run_group(
                     tests,
@@ -2235,6 +2272,17 @@ def command_qualify(args):
                     tests, group, results, config.package_id, dependencies(config)
                 )
                 found += more
+                if tests.runner == SHARED_RUNNER and (
+                    entry["exit"] == 0 or (results / "processes.json").exists()
+                ):
+                    try:
+                        entry.update(
+                            process_summary(
+                                results, entry["process_mode"], entry["runs"]
+                            )
+                        )
+                    except Failure as error:
+                        found.append(f"{group.name}: {error}")
                 for mod in mods:
                     if (
                         sha256(folder_inventory(mod["folder"]).encode())
@@ -2328,6 +2376,19 @@ def evidence_problems(report, config, out):
         problems.extend(found)
         if runs != entry.get("runs") or skips != entry.get("skips"):
             problems.append(f"{group.name}: archived results disagree with the report")
+        if tests.runner == SHARED_RUNNER:
+            try:
+                summary = process_summary(
+                    out / evidence / "results", entry.get("process_mode"), runs
+                )
+                if type(entry.get("processes")) is not int or any(
+                    entry.get(key) != value for key, value in summary.items()
+                ):
+                    problems.append(
+                        f"{group.name}: archived processes disagree with the report"
+                    )
+            except Failure as error:
+                problems.append(f"{group.name}: {error}")
     return problems
 
 

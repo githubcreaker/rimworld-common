@@ -1,6 +1,8 @@
 """The shared command and runner work with a fourth, made-up mod, without a game, Steam or .NET."""
 
 import contextlib
+import dataclasses
+import errno
 import fcntl
 import importlib.util
 import io
@@ -16,6 +18,8 @@ import tempfile
 import time
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 from pathlib import Path, PureWindowsPath
 from unittest.mock import Mock, patch
 
@@ -522,6 +526,7 @@ def main(args):
     results.mkdir()
     row = "core\tmain\tPASSED\t1\t0\tludeon.rimworld,someone.example\t\t\n"
     (results / "outcomes.tsv").write_text(release.OUTCOMES_HEADER + "\n" + row)
+    (results / "processes.json").write_text('[{"config":"core","scenarios":["main"]}]')
     return 0
 """,
         )
@@ -561,6 +566,9 @@ configs = ["core"]
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("manual checks", done.stdout)
         entry = data["tests"]["demo"]
+        self.assertEqual(entry["process_mode"], "batch")
+        self.assertEqual(entry["processes"], 1)
+        self.assertEqual(entry["shared"], [])
         for bad, reason in (
             ({}, "doesn't cover exactly the configured test groups"),
             ({"demo": dict(entry, exit=1)}, "demo: missing or unsuccessful group"),
@@ -569,6 +577,15 @@ configs = ["core"]
                 "demo: missing or unsuccessful group",
             ),
             ({"demo": dict(entry, runs=[])}, "demo: archived results disagree"),
+            ({"demo": dict(entry, processes=9)}, "demo: archived processes disagree"),
+            (
+                {"demo": dict(entry, processes=True)},
+                "demo: archived processes disagree",
+            ),
+            (
+                {"demo": dict(entry, shared=["main"])},
+                "demo: archived processes disagree",
+            ),
         ):
             with self.subTest(groups=bad):
                 report.write_text(json.dumps(dict(data, tests=bad)))
@@ -785,6 +802,21 @@ configs = ["core"]
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(git(self.cache / revision, "rev-parse", "HEAD"), revision)
         self.assertEqual(git(self.common, "rev-list", "--all"), self.revision)
+
+
+def paired_profile(controls="", *, alt=False, hooks=None):
+    """The demo profile with save and load declared as a pair and a one-second exit grace."""
+    profile = PROFILE.partition("[scenario.load]")[0].replace(
+        'settings = "DemoSettings"', "exit_grace = 1"
+    )
+    if alt:
+        profile = 'log_format = "test"\n' + profile
+    if hooks:
+        profile = 'hooks = "hooks.py"\n' + profile
+    return profile + (
+        '[scenario.load]\nparent = "save"\nquick = false\n[[batch]]\nscenarios = ["save", "load"]\n'
+        + controls
+    )
 
 
 class RunnerFixture(unittest.TestCase):
@@ -1026,17 +1058,26 @@ class Smoke(RunnerFixture):
             self.repo / release.SETTINGS,
             SETTINGS + '[[tests.groups]]\nname = "second"\nconfigs = ["all"]\n',
         )
-        self.report = {
+        self.report: dict | None = {
             "snapshot": True,
             "eligible": False,
             "problems": [],
-            "tests": {"demo": {"exit": 0}, "second": {"exit": 0}},
+            "tests": {
+                name: {
+                    "exit": 0,
+                    "process_mode": "batch",
+                    "processes": count,
+                    "shared": [],
+                }
+                for name, count in (("demo", 4), ("second", 2))
+            },
         }
         self.output = {
             "demo": "PASS smoke\nSummary",
             "second": "TEST smoke PASS: ok\nSummary",
         }
         self.status = 1  # Qualification always refuses to publish a snapshot.
+        self.pairs = {}  # Each group's process.json files, as (config, group, scenarios).
         self.enterContext(contextlib.chdir(self.repo))
         self.call = self.enterContext(patch.object(smoke.bootstrap, "run_tool"))
         self.call.side_effect = self.qualify
@@ -1045,7 +1086,9 @@ class Smoke(RunnerFixture):
         self.assertIn("--worktree", command)
         self.assertNotIn("--only", command)
         self.assertNotEqual(cwd, self.repo)
-        self.assertEqual((cwd / "Tests/InGame/runner.toml").read_text(), PROFILE)
+        self.assertEqual(
+            (cwd / "Tests/InGame/runner.toml").read_text(), self.profile.read_text()
+        )
         self.assertFalse((cwd / release.LOCK).exists())
         self.assertEqual(
             (cwd / release.SETTINGS).read_bytes(),
@@ -1065,7 +1108,65 @@ class Smoke(RunnerFixture):
             write(out / release.REPORT, json.dumps(self.report))
         for group, text in self.output.items():
             write(out / "tests" / group / "run.txt", text)
+        for group, pairs in self.pairs.items():
+            for i, (config, name, scenarios) in enumerate(pairs):
+                index = {
+                    "config": config,
+                    "group": name,
+                    "phases": [{"scenario": s} for s in scenarios],
+                }
+                write(
+                    out / f"tests/{group}/results/batch-{i}/process.json",
+                    json.dumps(index),
+                )
         return self.status
+
+    def test_smoke_checks_each_group_s_shared_processes(self):
+        write(self.profile, paired_profile('standalone = ["demo/core"]'))
+        settings = self.repo / release.SETTINGS
+        write(
+            settings,
+            settings.read_text().replace('without_mod = ["load"]', "without_mod = []"),
+        )
+        both = ["save", "load"]
+        right = {"demo": [("all", "demo", both)], "second": [("all", "second", both)]}
+        self.pairs = right
+        assert self.report is not None
+        for entry in self.report["tests"].values():
+            entry["processes"] -= 1
+            entry["shared"] = [{"config": "all", "scenarios": both}]
+        self.assertEqual(smoke.main(["--all"]), 0)
+        for change in (
+            {"shared": []},
+            {"processes": 4},
+            {"process_mode": "standalone"},
+        ):
+            with (
+                self.subTest(report=change),
+                patch.dict(self.report["tests"]["demo"], change),
+                self.assertRaisesRegex(
+                    release.Failure, "Fake-game qualification failed"
+                ),
+            ):
+                smoke.main(["--all"])
+        for pairs, message in (
+            ({**right, "second": []}, "Wrong scenario pairs for second"),
+            (
+                {**right, "demo": [*right["demo"], ("core", "demo", both)]},
+                "Wrong scenario pairs for demo",
+            ),
+            (
+                {**right, "demo": [("all", "demo", ["load", "save"])]},
+                "Wrong scenario pairs for demo",
+            ),
+            ({**right, "second": [("all", "demo", both)]}, "Wrong group in"),
+        ):
+            with (
+                self.subTest(pairs=pairs),
+                self.assertRaisesRegex(release.Failure, message),
+            ):
+                self.pairs = pairs
+                smoke.main(["--all"])
 
     def test_smoke_uses_the_snapshot_runner_without_rewriting_it(self):
         path = self.repo / release.SETTINGS
@@ -1955,6 +2056,43 @@ def errors(launch, text, records):
         self.assertTrue(guard.is_file(), "cleanup removed the replacement lock")
         self.assertEqual(guard.stat().st_ino, identity)
 
+    def test_work_folder_without_hard_links_locks_and_archives(self):
+        run = self.runplan
+        with (
+            patch.object(session.sys, "platform", "darwin"),
+            patch.object(workshop, "game_running", return_value=False),
+            patch.object(
+                session.os, "link", side_effect=OSError(errno.EPERM, "No hard links")
+            ),
+            session.locked(run),
+        ):
+            for name in (".mlrtest-lock", ".owtest-lock"):
+                with self.assertRaises(FileExistsError):
+                    (run.work / name).mkdir()
+            session.prepare_results(run)
+            for text in ("first", "second"):
+                write(self.launch.log, text)
+                session.prepare_results(run)
+        self.assertFalse(list(self.root.rglob(".*test-lock")))
+        (archive,) = (run.work / "history").iterdir()
+        with zipfile.ZipFile(archive) as saved:
+            self.assertEqual(saved.read(self.launch.log.name), b"first")
+
+    def test_legacy_guard_without_hard_links_does_not_replace_a_competing_lock(self):
+        guard = self.install / ".owtest-lock"
+
+        def race(source, target):
+            guard.write_bytes(b"other")
+            raise OSError(errno.EPERM, "No hard links")
+
+        with (
+            patch.object(session.os, "link", side_effect=race),
+            self.assertRaisesRegex(release.Failure, "Another runner"),
+            session.legacy_guard(guard),
+        ):
+            self.fail("replaced a concurrent guard")
+        self.assertEqual(guard.read_bytes(), b"other")
+
     def test_pending_legacy_run_blocks_staging_and_releases_the_guards(self):
         pending = self.mods / ".srl-ingame-tests.pending"
         pending.mkdir()
@@ -2643,21 +2781,14 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
                         rule["message"] in launch.log.read_text(), expected
                     )
 
-    def paired(self, *args, controls="", alt=False):
+    def paired(self, *args, controls="", alt=False, groups="", hooks=None):
         write(
             self.repo / release.SETTINGS,
-            SETTINGS.replace('without_mod = ["load"]', "without_mod = []"),
+            SETTINGS.replace('without_mod = ["load"]', "without_mod = []") + groups,
         )
-        profile = PROFILE.partition("[scenario.load]")[0].replace(
-            'settings = "DemoSettings"', "exit_grace = 1"
-        )
-        if alt:
-            profile = 'log_format = "test"\n' + profile
-        profile += (
-            '[scenario.load]\nparent = "save"\nquick = false\n[[batch]]\nscenarios = ["save", "load"]\n'
-            + controls
-        )
-        write(self.profile, profile)
+        write(self.profile, paired_profile(controls, alt=alt, hooks=hooks))
+        if hooks:
+            write(self.profile.with_name("hooks.py"), hooks)
         self.runplan = self.prepare(*args)
         self.launch = self.runplan.launches[0]
         return self.runplan
@@ -2714,11 +2845,16 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
 
     def test_default_batch_slow_second_phase_and_raw_evidence(self):
         run = self.paired("--config", "core")
+        run.exit_grace = 3  # The fake game pauses 1.5 s before NEXT.
         self.launch_game("slow", expected=0)
         results = (run.results / "outcomes.tsv").read_text().splitlines()
         self.assertEqual(len(results), 3)
         self.assertTrue(all("\tPASSED\t1\t0\t" in r for r in results[1:]))
         (folder,) = run.results.glob("batch-*")
+        self.assertEqual(
+            json.loads((run.results / "processes.json").read_text()),
+            [{"config": "core", "scenarios": ["save", "load"]}],
+        )
         self.assertEqual(
             (folder / "Player.log").read_bytes(),
             b"".join(p.log.read_bytes() for p in run.launches),
@@ -2748,7 +2884,7 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
 
     def test_batch_failures_keep_both_outcomes(self):
         for mode, problem in (
-            ("partial", "second phase did not run"),
+            ("partial", "status 3"),
             ("between", "error record"),
             ("bad-exit", "status 7"),
             ("transition", "did not start"),
@@ -2760,9 +2896,16 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
                 rows = (run.results / "outcomes.tsv").read_text().splitlines()
                 self.assertEqual(len(rows), 3)
                 self.assertTrue(any("\tFAILED\t" in row for row in rows))
+                if mode == "transition":
+                    self.assertEqual(
+                        run.starts, [{"config": "core", "scenarios": ["save"]}]
+                    )
                 if mode == "partial":
-                    self.assertIn("\tPASSED\t", rows[1])
-                    self.assertIn("status 3", rows[2])
+                    # The process ended in save, so load runs again on its own.
+                    self.assertIn("\tFAILED\t", rows[1])
+                    self.assertIn("status 3", rows[1])
+                    self.assertIn("\tPASSED\t", rows[2])
+                    self.assertIn("Running load in a separate process", output)
 
     def test_batch_each_phase_validates_its_own_evidence(self):
         run = self.paired("--batch", "--config", "core")
@@ -2794,6 +2937,626 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
             with self.subTest(bad=bad):
                 self.assertTrue(any(r.problems for r in pair.inspect(bad, "", 0, 1)))
 
+    def pair_evidence(self, **kwargs):
+        """A pair's run with the log lines of a clean shared process, in parts."""
+        run = self.paired("--batch", "--config", "core", **kwargs)
+        run.results.mkdir(parents=True)
+        pair = runner.batch.Batch(run, *run.launches, "abc")
+        one = self.text.replace("checks=3", "run=abc checks=3")
+        two = one.replace("save", "load").replace("abc", "abc.2")
+        return run, pair, one, two
+
+    def test_batch_log_checks_name_each_problem(self):
+        _, pair, one, two = self.pair_evidence()
+        step = INFO + pair.boundary + "\n"
+        end = INFO + pair.end + "\n"
+        start, result = (
+            # Keep each line's own ending: the start line ends in \r\n.
+            next(line for line in two.splitlines(keepends=True) if marker in line)
+            for marker in ("start scenario", "RESULT")
+        )
+        before = two.partition(result)[0]
+        for bad, problem in (
+            (one + step + two + step + end, "missing or invalid phase transition"),
+            (one + step + two + end + end, "missing or invalid BATCH END"),
+            (one + step + before + end + result, "missing or invalid BATCH END"),
+            (
+                one + step + before + start + result + end,
+                "duplicate or out-of-order start",
+            ),
+            (
+                one + step + before.replace(start, "") + result + start + end,
+                "duplicate or out-of-order start",
+            ),
+            (
+                one + step + two.replace("run=abc.2 checks", "run=abc checks") + end,
+                "missing or wrong result ID for load",
+            ),
+        ):
+            with self.subTest(problem=problem, bad=bad):
+                first, second = pair.inspect(bad, "", 0, 1)
+                self.assertEqual(first.problems, [])
+                self.assertIn(problem, "; ".join(second.problems))
+        first, _ = pair.inspect(
+            one.replace("run=abc checks", "checks") + step + two + end, "", 0, 1
+        )
+        self.assertIn("missing or wrong result ID for save", first.problems)
+
+    def test_batch_process_failures_and_timings_go_to_the_right_scenario(self):
+        _, pair, one, two = self.pair_evidence()
+        step = INFO + pair.boundary + "\n"
+        text = one + step + two + INFO + pair.end + "\n"
+        failed = one.replace("RESULT PASS", "RESULT FAIL")
+        self.assertEqual(pair.watch(one, 1), "")
+        self.assertEqual(pair.watch(one + step, 4), "")
+        first, second = pair.inspect(text, "", 0, 10)
+        self.assertEqual((first.seconds, second.seconds), (4, 6))
+        index = json.loads((pair.folder / "process.json").read_text())
+        self.assertEqual(index["transition_seconds_from_start"], 4)
+        self.assertEqual([p["seconds"] for p in index["phases"]], [4, 6])
+        for bad, reason, code, problem, both in (
+            (text, "stopped", 0, "stopped", False),
+            (text, "", 7, "the game exited with status 7", False),
+            (
+                failed + step + two + INFO + pair.end + "\n",
+                "stopped",
+                0,
+                "stopped",
+                True,
+            ),
+        ):
+            with self.subTest(problem=problem, both=both):
+                first, second = pair.inspect(bad, reason, code, 1)
+                self.assertEqual(problem in first.problems, both)
+                self.assertIn(problem, second.problems)
+
+    def test_batch_without_a_transition_leaves_the_second_scenario_to_its_own_process(
+        self,
+    ):
+        _, pair, one, _ = self.pair_evidence()
+        end = INFO + pair.end.replace("abc.2", "abc") + "\n"
+        failed = one.replace("RESULT PASS", "RESULT FAIL")
+        for text, reason, code, problems in (
+            (failed + end, "", 0, None),
+            (one, "stopped", 0, None),
+            (one, "", 3, None),
+            (
+                one + end,
+                "",
+                0,
+                ["the game ended the process after save without starting load"],
+            ),
+        ):
+            with self.subTest(text=text, reason=reason, code=code):
+                first, second = pair.inspect(text, reason, code, 1)
+                if problems is None:
+                    self.assertIsNone(second)
+                    self.assertTrue(first.problems)
+                    index = json.loads((pair.folder / "process.json").read_text())
+                    self.assertEqual(
+                        index["phases"][1]["problems"],
+                        ["not run in this process, as save failed"],
+                    )
+                    self.assertIsNone(index["phases"][1]["run"])
+                    self.assertIsNone(index["phases"][1]["log"])
+                    self.assertIsNone(index["phases"][1]["stdout"])
+                else:
+                    self.assertEqual(first.problems, [])
+                    self.assertEqual(second.problems, problems)
+                if reason or code:
+                    self.assertIn(reason or f"status {code}", "; ".join(first.problems))
+
+    def test_batch_settings_check_guards_what_the_second_scenario_starts_with(self):
+        run, _, one, two = self.pair_evidence()
+        boundary = runner.batch.Batch(run, *run.launches, "abc").boundary
+        run.settings = self.root / "settings.xml"
+        problem = "save changed the settings that load starts with"
+        for before, during_save, during_load, watched, expected in (
+            ("original", "original", "changed", True, False),
+            ("original", "changed", "changed", True, True),
+            ("original", "changed", "original", True, True),
+            (None, "created", "created", True, True),
+            ("original", None, None, True, True),
+            ("original", "changed", "changed", False, True),
+            ("original", "changed", "original", False, True),
+            ("original", "original", "changed", False, False),
+            ("original", "original", "original", False, False),
+            # An empty file is not the same input as no file.
+            (None, "", "", False, True),
+            ("", None, None, False, True),
+            ("", "", "changed", False, False),
+        ):
+            with self.subTest(
+                before=before, save=during_save, load=during_load, watched=watched
+            ):
+                run.settings.unlink(missing_ok=True)
+                if before is not None:
+                    write(run.settings, before)
+                pair = runner.batch.Batch(run, *run.launches, "abc")
+                run.settings.unlink(missing_ok=True)
+                if during_save is not None:
+                    write(run.settings, during_save)
+                digest = runner.batch.settings_digest(run.settings)
+                text = (
+                    one
+                    + INFO
+                    + boundary
+                    + "\n"
+                    + INFO
+                    + f"[DETEST] SETTINGS run=abc.2 sha256={digest}\n"
+                    + two
+                )
+                if watched:
+                    pair.watch(one, 1)
+                    pair.watch(text, 2)
+                run.settings.unlink(missing_ok=True)
+                if during_load is not None:
+                    write(run.settings, during_load)
+                first, second = pair.inspect(text + INFO + pair.end + "\n", "", 0, 3)
+                self.assertEqual(first.problems, [])
+                self.assertNotIn(
+                    "missing or invalid settings snapshot at NEXT", second.problems
+                )
+                self.assertEqual(problem in second.problems, expected)
+        run.settings = None
+        pair = runner.batch.Batch(run, *run.launches, "abc")
+        self.assertNotIn(
+            problem, pair.inspect(text + INFO + pair.end + "\n", "", 0, 1)[1].problems
+        )
+
+    def test_batch_requires_one_valid_settings_snapshot_at_handover(self):
+        run, _, one, two = self.pair_evidence()
+        run.settings = self.root / "missing.xml"
+        pair = runner.batch.Batch(run, *run.launches, "abc")
+        line = INFO + "[DETEST] SETTINGS run=abc.2 sha256=absent\n"
+        prefix = one + INFO + pair.boundary + "\n"
+        for body in (
+            "",
+            line * 2,
+            line.replace("abc.2", "abc"),
+            line.replace("absent", "unreadable"),
+            two + line,
+        ):
+            with self.subTest(body=body):
+                _, second = pair.inspect(
+                    prefix + body + two + INFO + pair.end + "\n", "", 0, 1
+                )
+                self.assertIn(
+                    "missing or invalid settings snapshot at NEXT", second.problems
+                )
+        # A valid snapshot doesn't excuse a second one outside the handover.
+        stray = one + line + INFO + pair.boundary + "\n" + line + two
+        _, second = pair.inspect(stray + INFO + pair.end + "\n", "", 0, 1)
+        self.assertIn("missing or invalid settings snapshot at NEXT", second.problems)
+        _, second = pair.inspect(prefix + line + two + INFO + pair.end + "\n", "", 0, 1)
+        self.assertNotIn(
+            "missing or invalid settings snapshot at NEXT", second.problems
+        )
+
+    def test_batch_settings_changed_and_restored_between_polls(self):
+        for mode, status in (("write-settings", 0), ("restore-settings", 1)):
+            with self.subTest(mode=mode):
+                run = self.paired("--config", "core")
+                run.settings = run.savedata / "Config/Mod_Demo_Settings.xml"
+                run.launches[1].scenario.parent = ""
+                output = self.launch_game(mode, expected=status)
+                self.assertEqual(len(run.starts), 1)
+                self.assertIn("PASSED core: save", output)
+                self.assertEqual(
+                    "save changed the settings that load starts with" in output,
+                    bool(status),
+                )
+
+    def test_batch_watchdog_times_each_scenario_separately(self):
+        run, pair, one, two = self.pair_evidence()
+        run.timeout, run.start_timeout, run.exit_grace = 100, 20, 5
+        step = INFO + pair.boundary + "\n"
+        head = one.partition(INFO + "[DETEST] RESULT")[0]
+        load = two.partition(INFO + "[DETEST] RESULT")[0]
+        # Only a RESULT from this launch starts the grace period for the transition.
+        stale = INFO + "[DETEST] RESULT PASS scenario=save checks=1\n"
+        self.assertEqual(pair.watch(stale, 1), "")
+        self.assertEqual(pair.watch(stale, 7), "")
+        pair = runner.batch.Batch(run, *run.launches, "abc")
+        self.assertEqual(pair.watch(head, 50), "")
+        self.assertEqual(pair.watch(one, 60), "")
+        self.assertEqual(pair.watch(one, 64.9), "")
+        self.assertEqual(
+            pair.watch(one, 65),
+            "the game neither started load nor exited within 5 s after RESULT",
+        )
+        # Each scenario gets the full timeout and start deadline from the transition.
+        pair = runner.batch.Batch(run, *run.launches, "abc")
+        self.assertEqual(pair.watch(one, 60), "")
+        self.assertEqual(pair.watch(one + step, 62), "")
+        self.assertEqual(pair.watch(one + step, 81.9), "")
+        self.assertEqual(pair.watch(one + step, 82), "load did not start within 20s")
+        pair = runner.batch.Batch(run, *run.launches, "abc")
+        pair.watch(one + step + load, 62)
+        self.assertEqual(pair.watch(one + step + load, 161), "")
+        self.assertEqual(
+            pair.watch(one + step + load, 162), "load timed out after 100s"
+        )
+        # Then the second RESULT, and BATCH END, each start a grace period of their own.
+        pair = runner.batch.Batch(run, *run.launches, "abc")
+        pair.watch(one + step, 62)
+        self.assertEqual(pair.watch(one + step + two, 70), "")
+        self.assertEqual(
+            pair.watch(one + step + two, 75),
+            "the game did not exit within 5 s after RESULT",
+        )
+        pair = runner.batch.Batch(run, *run.launches, "abc")
+        pair.watch(one + step, 62)
+        done = one + step + two + INFO + pair.end + "\n"
+        self.assertEqual(pair.watch(done, 70), "")
+        self.assertEqual(pair.watch(done, 74.9), "")
+        self.assertEqual(pair.watch(done, 75), "the game did not exit after BATCH END")
+
+    def test_batch_failures_in_the_shared_process(self):
+        for mode, rows, problem in (
+            ("first-fail", ("FAILED", "PASSED"), "RESULT FAIL"),
+            (
+                "stall",
+                ("FAILED", "PASSED"),
+                "neither started load nor exited within 1 s after RESULT",
+            ),
+            ("stall-end", ("PASSED", "FAILED"), "did not exit within 1 s after RESULT"),
+            ("no-exit", ("PASSED", "FAILED"), "did not exit after BATCH END"),
+        ):
+            with self.subTest(mode=mode):
+                run = self.paired("--config", "core")
+                calls = []
+                for hook in ("before", "after"):
+                    run.hooks[hook] = lambda run, launch, hook=hook, calls=calls: (
+                        calls.append((hook, launch.name))
+                    )
+                output = self.launch_game(mode)
+                self.assertEqual(
+                    calls,
+                    [
+                        ("before", "save"),
+                        ("before", "load"),
+                        ("after", "save"),
+                        ("after", "load"),
+                    ],
+                )
+                table = (run.results / "outcomes.tsv").read_text().splitlines()[1:]
+                self.assertEqual(
+                    [row.split("\t")[2] for row in table], list(rows), output
+                )
+                self.assertIn(problem, output)
+                again = mode in ("first-fail", "stall")
+                self.assertEqual(
+                    "Running load in a separate process, as save failed" in output,
+                    again,
+                )
+                if again:
+                    (folder,) = run.results.glob("batch-*")
+                    partner = json.loads((folder / "process.json").read_text())[
+                        "phases"
+                    ][1]
+                    self.assertIsNone(partner["log"])
+                    self.assertIsNone(partner["stdout"])
+                    self.assertEqual(
+                        [start["scenarios"] for start in run.starts],
+                        [["save"], ["load"]],
+                    )
+                    log = run.launches[1].log.read_text()
+                    self.assertIn("Command line arguments:", log)
+                    self.assertNotIn("detestnext", log)
+                    self.assertRegex(output, r"PASSED core: load in \d+\.\d\d s")
+        # The early stop on a wrong mod list applies before a shared process starts its harness.
+        self.paired("--config", "core")
+        output = self.launch_game("wrong-mods", expected=2)
+        self.assertIn("stopped early, as the game loaded", output)
+        self.assertIn(
+            "NOT RUN core: load (the harness didn't start in the first launch)", output
+        )
+        self.assertNotIn("Running load in a separate process", output)
+        self.assertEqual(len(self.runplan.starts), 1)
+
+    def test_batch_limit_covers_hook_splits_and_failed_handovers(self):
+        for mode in ("first-fail", "split"):
+            for limit in (1, 2):
+                with self.subTest(mode=mode, limit=limit):
+                    run = self.paired("--config", "core", "--limit", str(limit))
+                    if mode == "split":
+                        run.hooks["before"] = lambda run, phase: phase.args.append(
+                            "-probe=1"
+                        )
+                    output = self.launch_game(
+                        mode, expected=int(limit == 1 or mode == "first-fail")
+                    )
+                    starts = json.loads((run.results / "processes.json").read_text())
+                    self.assertEqual(
+                        [s["scenarios"] for s in starts], [["save"], ["load"]][:limit]
+                    )
+                    table = (run.results / "outcomes.tsv").read_text().splitlines()
+                    self.assertEqual(len(table), 3)
+                    self.assertEqual(
+                        table[2].split("\t")[2], "NOT RUN" if limit == 1 else "PASSED"
+                    )
+                    if limit == 1:
+                        self.assertIn("--limit 1", output)
+                    # Only a failed handover, not a hook split, is a fallback.
+                    self.assertEqual(
+                        "Running load in a separate process, as save failed" in output,
+                        mode == "first-fail" and limit == 2,
+                    )
+
+    def test_batch_limit_stops_later_planned_processes(self):
+        (self.install / "RimWorld.app/Data/Biotech").mkdir()
+        run = self.paired("--limit", "2")
+        run.hooks["before"] = lambda run, phase: phase.args.append("-probe=1")
+        output = self.launch_game("split", expected=1)
+        starts = json.loads((run.results / "processes.json").read_text())
+        self.assertEqual(
+            starts,
+            [
+                {"config": "core", "scenarios": ["save"]},
+                {"config": "core", "scenarios": ["load"]},
+            ],
+        )
+        rows = [
+            line.split("\t")[:3]
+            for line in (run.results / "outcomes.tsv").read_text().splitlines()[1:]
+        ]
+        self.assertEqual(
+            rows,
+            [
+                ["core", "save", "PASSED"],
+                ["core", "load", "PASSED"],
+                ["all", "save", "NOT RUN"],
+                ["all", "load", "NOT RUN"],
+            ],
+        )
+        self.assertIn(
+            "NOT RUN all: save (game start limit reached (--limit 2))", output
+        )
+
+    def test_limit_marks_scenarios_that_need_an_unrun_parent_not_run(self):
+        run = self.runplan  # load needs save to pass.
+        run.args.limit = 0
+        run.work.mkdir()
+        table = io.StringIO()
+        self.assertEqual(runner.launch_sequence(run, table, []), 1)
+        self.assertEqual(
+            [line.split("\t")[1:3] for line in table.getvalue().splitlines()],
+            [["save", "NOT RUN"], ["load", "NOT RUN"]],
+        )
+        self.assertIn("needs save, which did not run", table.getvalue())
+        self.assertEqual(run.starts, [])
+
+    def test_batch_limit_stops_oversized_plan_before_staging(self):
+        with self.assertRaisesRegex(release.Failure, "nonnegative"):
+            self.paired("--limit", "-1")
+        run = self.paired("--config", "core", "--limit", "0")
+        with (
+            self.assertRaisesRegex(release.Failure, "Plan needs 1 game starts"),
+            patch.object(session, "locked") as lock,
+        ):
+            runner.execute(run)
+        lock.assert_not_called()
+        # A configuration without its expansions never starts, so it doesn't count.
+        run = self.paired("--limit", "1")
+        output = self.launch_game("", expected=1)
+        self.assertIn("NOT RUN all: * (not installed: Biotech)", output)
+        self.assertEqual(len(run.starts), 1)
+        (self.install / "RimWorld.app/Data/Biotech").mkdir()
+        run = self.paired("--limit", "1")
+        with self.assertRaisesRegex(release.Failure, "Plan needs 2 game starts"):
+            runner.execute(run)
+
+    def test_plan_keeps_missing_configurations_but_counts_only_runnable_starts(self):
+        for installed in (False, True):
+            if installed:
+                (self.install / "RimWorld.app/Data/Biotech").mkdir()
+            for flags, count in (([], 1), (["--standalone"], 2)):
+                with self.subTest(installed=installed, flags=flags):
+                    run = self.paired("--plan-json", *flags)
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(runner.execute(run), 0)
+                    data = json.loads(out.getvalue())
+                    self.assertEqual(data["processes"], 2 * count)
+                    self.assertEqual(
+                        data["runnable_processes"], count * (2 if installed else 1)
+                    )
+                    self.assertEqual(
+                        [g["missing_dlcs"] for g in data["plan"]],
+                        [[]] * count + ([[]] if installed else [["Biotech"]]) * count,
+                    )
+        self.assertFalse(self.work.exists())
+
+    def test_batch_hooks_run_once_per_scenario_and_changes_split_the_pair(self):
+        def changes(name):
+            def change(launch):
+                if launch.name == name:
+                    launch.args.append(f"-probe{name}=1")
+
+            return change
+
+        def measure(launch):
+            if launch.name == "load":
+                launch.measure = True
+
+        for change, shared in (
+            (lambda launch: None, True),
+            (changes("load"), False),
+            (changes("save"), False),
+            (measure, False),
+        ):
+            with self.subTest(change=change):
+                shutil.rmtree(self.work, ignore_errors=True)
+                calls = []
+                run = self.paired("--config", "core")
+
+                def before(run, launch, change=change, calls=calls):
+                    calls.append(("before", launch.name))
+                    change(launch)
+
+                run.hooks["before"] = before
+                run.hooks["after"] = lambda run, launch, calls=calls: calls.append(
+                    ("after", launch.name)
+                )
+                output = self.launch_game("", expected=0)
+                self.assertEqual(
+                    calls,
+                    [
+                        ("before", "save"),
+                        ("before", "load"),
+                        ("after", "save"),
+                        ("after", "load"),
+                    ],
+                )
+                self.assertEqual(bool(list(run.results.glob("batch-*"))), shared)
+                self.assertEqual(
+                    "A hook changed the launch options of save or load, so each runs in a separate process"
+                    in output,
+                    not shared,
+                )
+                for phase in run.launches:
+                    line = (
+                        phase.log.read_text()
+                        .partition("Command line arguments:")[2]
+                        .partition("\n")[0]
+                    )
+                    for arg in phase.args:
+                        self.assertIn(arg, line)
+
+    def test_batch_mod_and_launch_options_turn_off_sharing(self):
+        hooks = (
+            "from pathlib import Path\n"
+            "def options(parser):\n"
+            "    parser.add_argument('--shots', type=Path)\n"
+            "    parser.add_argument('--grouped', action='store_true')\n"
+            "    parser.add_argument('--level', type=int, default=3)\n"
+            "    parser.add_argument('--typed', type=int, default='3')\n"
+            "    import argparse\n"
+            "    parser.add_argument('--optional', type=int, default=argparse.SUPPRESS)\n"
+        )
+        write(self.root / "Mod_Demo_Settings.xml", "<SettingsBlock/>")
+        write(self.root / "other.dll", "dll")
+        make_mod(self.root / "other", "someone.other")
+        (self.install / "RimWorld.app/Data/Biotech").mkdir()
+        for flags, reason in (
+            ([], ""),
+            (["--level", "3"], ""),
+            (["--typed", "3"], ""),
+            (["--typed", "4"], "custom launch options"),
+            (["--optional", "4"], "custom launch options"),
+            (["--shots", "x"], "custom launch options"),
+            (["--grouped"], "custom launch options"),
+            (["--level", "4"], "custom launch options"),
+            (
+                ["--mod-config", str(self.root / "Mod_Demo_Settings.xml")],
+                "custom launch options",
+            ),
+            (["--without-dlc", "Biotech"], "custom launch options"),
+            (["--dll", str(self.root / "other.dll")], "custom launch options"),
+            (["--with-mod", str(self.root / "other")], "custom mod list"),
+        ):
+            with self.subTest(flags=flags):
+                run = self.paired(*flags, hooks=hooks)
+                processes = list(run.processes())
+                self.assertEqual({why for _, why in processes} - {""}, {reason} - {""})
+                self.assertEqual(
+                    len(processes) < len(run.launches),
+                    not reason,
+                )
+
+    def test_batch_group_comes_from_the_release_group(self):
+        second = '[[tests.groups]]\nname = "second"\nconfigs = ["core"]\n'
+        controls = 'standalone = ["second/core"]'
+        for flags, pairs in (
+            (["--config", "core"], 0),
+            (["--config", "core", "--release-group", "demo"], 1),
+            (["--config", "core", "--release-group", "second"], 0),
+        ):
+            with self.subTest(flags=flags):
+                run = self.paired(*flags, controls=controls, groups=second)
+                self.assertEqual(
+                    sum(len(phases) == 2 for phases, _ in run.processes()), pairs
+                )
+
+    def test_batch_pairs_need_one_configuration_dlcs_and_parents(self):
+        run = self.paired("--config", "all")
+        save, load = run.launches
+        self.assertEqual(run.split_reason(save, load, "demo"), "")
+        self.assertEqual(
+            run.split_reason(save, run.launch("core", "load"), "demo"),
+            "successor not selected next",
+        )
+        self.assertEqual(
+            run.split_reason(save, dataclasses.replace(load, dlcs=()), "demo"),
+            "different inputs or dependencies",
+        )
+        different = "different inputs or dependencies"
+        settings = self.root / "settings.xml"
+        for profile_settings, first, second, other, expected in (
+            # Without settings, the second may build on the first or share its parent.
+            (None, "", "save", None, ""),
+            (None, "x", "x", None, ""),
+            (None, "", "x", None, different),
+            # With settings, nothing may build on the first, and both share a parent.
+            (settings, "", "", None, ""),
+            (settings, "", "save", None, different),
+            (settings, "", "", "save", different),
+            (settings, "", "x", None, different),
+        ):
+            with self.subTest(
+                settings=profile_settings, first=first, second=second, other=other
+            ):
+                run = self.paired("--config", "all")
+                run.settings = profile_settings
+                save, load = run.launches
+                save.scenario.parent, load.scenario.parent = first, second
+                if other:
+                    run.scenarios["other"] = dataclasses.replace(
+                        load.scenario, parent=other
+                    )
+                self.assertEqual(run.split_reason(save, load, "demo"), expected)
+
+    def test_batch_and_screenshot_declarations_are_checked(self):
+        for controls, message in (
+            ('[[batch]]\nscenarios = ["save", "load"]\n', "Invalid batch scenarios"),
+            ('[[batch]]\nscenarios = ["load", "load"]\n', "Invalid batch scenarios"),
+            ('[[batch]]\nscenarios = ["load"]\n', "Invalid batch scenarios"),
+            ('[[batch]]\nscenarios = ["load", "other"]\n', "Invalid batch scenarios"),
+        ):
+            with (
+                self.subTest(controls=controls),
+                self.assertRaisesRegex(release.Failure, message),
+            ):
+                self.paired(controls=controls)
+        for table in (
+            'other = ["shot.png"]',
+            'save = "shot.png"',
+            'save = ["shot.jpg"]',
+            'save = ["../shot.png"]',
+            "save = [1]",
+        ):
+            with (
+                self.subTest(table=table),
+                self.assertRaisesRegex(release.Failure, "Invalid screenshot list"),
+            ):
+                write(self.profile, paired_profile() + "[screenshots]\n" + table + "\n")
+                self.prepare()
+        write(self.profile, paired_profile() + '[screenshots]\nsave = ["shot-1.png"]\n')
+        self.assertEqual(self.prepare().screenshots, {"save": ["shot-1.png"]})
+
+    def test_validate_counts_shared_processes(self):
+        self.paired(controls='standalone = ["demo/core"]')
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        with (
+            contextlib.chdir(self.repo),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(validate.main([]), 0)
+        self.assertIn(
+            "Release plan: 4 results in 3 processes (saved 1)", out.getvalue()
+        )
+        self.assertIn("1 release groups, 3 launches", out.getvalue())
+
     def test_retry_keeps_earlier_screenshots_and_archives_overwrites(self):
         write(
             self.profile,
@@ -2823,6 +3586,431 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
             self.assertEqual((archive / "core" / name).read_text(), "original")
         for name in ("settings-window-load.png", "player-load.log", "stdout-load.txt"):
             self.assertEqual((folder / name).read_text(), "original")
+
+    def test_batch_retries_rotate_unpacked_evidence_without_losing_bytes(self):
+        run = self.paired("--config", "core")
+        self.launch_game("", expected=0)
+        (first,) = run.results.glob("batch-*")
+        # Include a pre-marker batch and a second run with the new layout.
+        session.marker_for(first, run.tag).unlink()
+        original = {
+            p.relative_to(run.results).as_posix(): p.read_bytes()
+            for p in run.results.rglob("*")
+            if p.is_file() and not p.name.startswith(".")
+        }
+        self.launch_game("", expected=0)
+        (second,) = run.results.glob("batch-*")
+        # Each run lists only its own starts.
+        self.assertEqual(
+            json.loads((run.results / "processes.json").read_text()),
+            [{"config": "core", "scenarios": ["save", "load"]}],
+        )
+        (previous,) = run.work.glob("previous-*")
+        self.assertEqual(
+            (previous / first.name / "Player.log").read_bytes(),
+            original[f"{first.name}/Player.log"],
+        )
+        self.launch_game("", expected=0)
+        (latest,) = run.work.glob("previous-*")
+        self.assertTrue((latest / second.name / "process.json").is_file())
+        self.assertEqual(len(list(run.results.glob("batch-*"))), 1)
+        (archive,) = (run.work / "history").glob("*.zip")
+        with zipfile.ZipFile(archive) as saved:
+            self.assertIsNone(saved.testzip())
+            for name, data in original.items():
+                self.assertEqual(saved.read(name), data)
+        self.launch_game("", expected=0)
+        self.assertEqual(len(list(run.work.glob("previous-*"))), 1)
+        self.assertEqual(len(list((run.work / "history").glob("*.zip"))), 2)
+
+    def test_partial_batch_retry_preserves_both_streams_for_both_scenarios(self):
+        run = self.paired("--config", "core")
+        self.launch_game("", expected=0)
+        (index,) = run.results.glob("batch-*/process.json")
+        phases = json.loads(index.read_text())["phases"]
+        files = {
+            phase[key]: (run.results / phase[key]).read_bytes()
+            for phase in phases
+            for key in ("log", "stdout")
+        }
+        retry = self.paired("--config", "core", "save")
+        self.launch_game("", expected=0)
+        (previous,) = retry.work.glob("previous-*")
+        self.assertTrue((previous / index.relative_to(run.results)).is_file())
+        for name, data in files.items():
+            self.assertEqual((previous / name).read_bytes(), data)
+        for key in ("log", "stdout"):
+            name = phases[1][key]
+            self.assertEqual((retry.results / name).read_bytes(), files[name])
+            (retry.results / name).write_bytes(b"later change")
+        self.launch_game("", expected=0)
+        with zipfile.ZipFile(
+            retry.work / "history" / (previous.name + ".zip")
+        ) as archive:
+            self.assertEqual(
+                json.loads(archive.read(index.relative_to(run.results).as_posix()))[
+                    "phases"
+                ],
+                phases,
+            )
+            for name, data in files.items():
+                self.assertEqual(archive.read(name), data)
+
+    def test_partial_batch_retry_refuses_index_paths_outside_results(self):
+        run = self.paired("--config", "core")
+        self.launch_game("", expected=0)
+        (index,) = run.results.glob("batch-*/process.json")
+        original = index.read_text()
+        write(self.root / "external/other.log", "outside")
+        # The parent check sees only the last folder, so the two-part limit
+        # is what keeps a deeper path from passing through a linked folder.
+        write(self.root / "external/sub/other.log", "outside")
+        (run.results / "linked").symlink_to(self.root / "external")
+        for key, path in (
+            # Check the raw path before `Path` drops the leading dot.
+            ("log", "./other.log"),
+            ("log", "name with space.log"),
+            ("log", "../other.log"),
+            ("log", "../../external/other.log"),
+            ("log", str(self.root / "external/other.log")),
+            ("log", "linked/other.log"),
+            ("log", "linked/sub/other.log"),
+            # Paths inside results that name another kind of file.
+            ("log", "outcomes.tsv"),
+            ("log", "stdout-core-load.txt"),
+            ("stdout", "core-load.log"),
+            ("stdout", "mods.tsv"),
+        ):
+            with (
+                self.subTest(key=key, path=path),
+                self.assertRaisesRegex(
+                    release.Failure, f"Unsafe {key} path|Linked results folder"
+                ),
+            ):
+                data = json.loads(original)
+                data["phases"][1][key] = path
+                index.write_text(json.dumps(data))
+                session.prepare_results(run)
+        self.assertFalse(list(run.work.glob("previous-*")))
+        self.assertTrue(index.is_file())
+        for name in ("other.log", "sub/other.log"):
+            self.assertEqual((self.root / "external" / name).read_text(), "outside")
+
+    def test_previous_results_compress_only_owned_evidence_after_verification(self):
+        run = self.runplan
+        run.work.mkdir()
+        session.prepare_results(run)
+        other = run.work / "previous-12345678"
+        write(other / "notes", "private")
+        write(run.results / "batch-12345678/notes", "private")
+        old = run.work / "previous-abcdefgh"
+        write(old / "mods.tsv", workshop.LIST_HEADER + "\n")
+        write(old / "outcomes.tsv", release.OUTCOMES_HEADER + "\n")
+        shot = old / "core/shot.png"
+        shot.parent.mkdir()
+        shot.write_bytes(b"\x89PNG\r\n\x00\xff")
+        write(self.launch.log, "current")
+        (run.work / "history").symlink_to(other)
+        with self.assertRaisesRegex(release.Failure, "Linked history"):
+            session.prepare_results(run)
+        (run.work / "history").unlink()
+        (old / "link").symlink_to(other)
+        with self.assertRaisesRegex(release.Failure, "Unsafe previous"):
+            session.prepare_results(run)
+        (old / "link").unlink()
+        with (
+            patch.object(zipfile.ZipFile, "testzip", return_value="bad"),
+            self.assertRaisesRegex(release.Failure, "verify archive"),
+        ):
+            session.prepare_results(run)
+        self.assertEqual(list((run.work / "history").iterdir()), [])
+        self.assertEqual(self.launch.log.read_text(), "current")
+        # A folder shaped like an old one, but with other first lines, isn't ours.
+        foreign = run.work / "previous-badheads"
+        write(foreign / "mods.tsv", "package\n")
+        write(foreign / "outcomes.tsv", release.OUTCOMES_HEADER + "\n")
+        data = shot.read_bytes()
+        session.prepare_results(run)
+        self.assertFalse(old.exists())
+        with zipfile.ZipFile(run.work / "history/previous-abcdefgh.zip") as archive:
+            self.assertEqual(archive.read("core/shot.png"), data)
+        self.assertEqual((other / "notes").read_text(), "private")
+        self.assertEqual((run.results / "batch-12345678/notes").read_text(), "private")
+        self.assertEqual((foreign / "mods.tsv").read_text(), "package\n")
+
+    def test_previous_results_without_tables_are_still_archived(self):
+        run = self.runplan
+        run.work.mkdir()
+        session.prepare_results(run)
+        write(self.launch.log, "first")
+        session.prepare_results(run)
+        (first,) = run.work.glob("previous-*")
+        self.assertFalse((first / "outcomes.tsv").exists())
+        write(self.launch.log, "second")
+        session.prepare_results(run)
+        self.assertFalse(first.exists())
+        with zipfile.ZipFile(run.work / "history" / f"{first.name}.zip") as archive:
+            name = self.launch.log.relative_to(run.results).as_posix()
+            self.assertEqual(archive.read(name), b"first")
+
+    def test_partial_legacy_removal_recovers_via_the_archived_headers(self):
+        run = self.runplan
+        run.work.mkdir()
+        session.prepare_results(run)
+        for number, missing in enumerate(
+            (("outcomes.tsv",), ("mods.tsv",), ("outcomes.tsv", "mods.tsv"))
+        ):
+            old = run.work / f"previous-{number:08d}"
+            write(old / "mods.tsv", workshop.LIST_HEADER + "\r\n")
+            write(old / "outcomes.tsv", release.OUTCOMES_HEADER + "\n")
+            write(old / "core/log", "evidence")
+            with (
+                patch.object(
+                    session, "remove_previous", side_effect=OSError("stopped")
+                ),
+                self.assertRaises(OSError),
+            ):
+                session.compress_previous(old)
+            archive = run.work / "history" / (old.name + ".zip")
+            original = archive.read_bytes()
+            for name in missing:
+                (old / name).unlink()
+            write(self.launch.log, "current")
+            write(old / "core/log", "different")
+            with self.assertRaisesRegex(release.Failure, "doesn't match"):
+                session.prepare_results(run)
+            self.assertEqual((old / "core/log").read_text(), "different")
+            write(old / "core/log", "evidence")
+            session.prepare_results(run)
+            self.assertFalse(old.exists())
+            self.assertEqual(archive.read_bytes(), original)
+
+    def test_previous_folders_are_all_checked_before_any_rotation(self):
+        run = self.runplan
+        run.work.mkdir()
+        session.prepare_results(run)
+        write(self.launch.log, "current")
+        first = run.work / "previous-aaaaaaaa"
+        last = run.work / "previous-zzzzzzzz"
+        for folder in (first, last):
+            write(folder / "log", "original")
+            session.marker_for(folder, run.tag).touch()
+        with (
+            patch.object(session, "remove_previous", side_effect=OSError("stopped")),
+            self.assertRaises(OSError),
+        ):
+            session.compress_previous(last)
+        write(last / "log", "changed")
+
+        def snapshot():
+            return {
+                path: path.read_bytes()
+                for path in run.work.rglob("*")
+                if path.is_file()
+            }
+
+        before = snapshot()
+        with self.assertRaisesRegex(
+            release.Failure, "previous-zzzzzzzz.zip.*doesn't match"
+        ):
+            session.prepare_results(run)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(set(run.work.glob("previous-*")), {first, last})
+
+    def test_previous_folder_without_its_marker_recovers_via_the_archive(self):
+        run = self.runplan
+        run.work.mkdir()
+        session.prepare_results(run)
+        old = run.work / "previous-abcdefgh"
+        archive = session.history_path(old)
+        for leave in ("files", "an empty folder"):
+            with self.subTest(leave=leave):
+                write(old / "core/log", "evidence")
+                session.marker_for(old, run.tag).touch()
+                with (
+                    patch.object(
+                        session, "remove_previous", side_effect=OSError("stopped")
+                    ),
+                    self.assertRaises(OSError),
+                ):
+                    session.compress_previous(old)
+                original = archive.read_bytes()
+                # Without tables, only the archived marker says whose it is.
+                session.marker_for(old, run.tag).unlink()
+                if leave == "an empty folder":
+                    shutil.rmtree(old / "core")
+                write(self.launch.log, "current")
+                session.prepare_results(run)
+                self.assertFalse(old.exists())
+                self.assertEqual(archive.read_bytes(), original)
+                archive.unlink()
+
+    def test_archive_with_other_tables_does_not_claim_a_folder(self):
+        run = self.runplan
+        run.work.mkdir()
+        session.prepare_results(run)
+        old = run.work / "previous-badarchv"
+        write(old / "outcomes.tsv", release.OUTCOMES_HEADER + "\n")
+        write(old / "notes", "private")
+        archive = session.history_path(old)
+        archive.parent.mkdir()
+        with zipfile.ZipFile(archive, "w") as saved:
+            saved.writestr("mods.tsv", "package\n")
+            saved.writestr("outcomes.tsv", release.OUTCOMES_HEADER + "\n")
+            saved.writestr("notes", "private")
+        original = archive.read_bytes()
+        write(self.launch.log, "current")
+        session.prepare_results(run)
+        self.assertEqual((old / "notes").read_text(), "private")
+        self.assertEqual(archive.read_bytes(), original)
+
+    def test_archive_verification_errors_stop_before_any_removal(self):
+        folder = self.root / "previous-abcdefgh"
+        write(folder / "player.log", "original")
+        for error in (zlib.error("bad stream"), EOFError("short")):
+            with (
+                self.subTest(error=type(error).__name__),
+                patch.object(zipfile.ZipFile, "testzip", side_effect=error),
+                self.assertRaisesRegex(
+                    release.Failure,
+                    r"Could not verify archive .*previous-abcdefgh\.zip of",
+                ),
+            ):
+                session.compress_previous(folder)
+            self.assertEqual((folder / "player.log").read_text(), "original")
+            self.assertEqual(list((self.root / "history").iterdir()), [])
+
+    def test_failed_rotation_leaves_the_results_folder_unclaimed(self):
+        run = self.runplan
+        run.work.mkdir()
+        # A legacy runner's results folder, accepted through owned save data.
+        session.reset_owned(run.savedata, run.tag)
+        write(run.results / "outcomes.tsv", "legacy rows")
+        old = run.work / "previous-zzzzzzzz"
+        write(old / "log", "original")
+        session.marker_for(old, run.tag).touch()
+        with (
+            patch.object(session, "remove_previous", side_effect=OSError("stopped")),
+            self.assertRaises(OSError),
+        ):
+            session.compress_previous(old)
+        write(old / "log", "changed")
+        before = {p: p.read_bytes() for p in run.work.rglob("*") if p.is_file()}
+        with self.assertRaisesRegex(release.Failure, "doesn't match"):
+            session.prepare_results(run)
+        self.assertEqual(
+            {p: p.read_bytes() for p in run.work.rglob("*") if p.is_file()}, before
+        )
+        marker = session.marker_for(run.results, run.tag)
+        self.assertFalse(marker.exists())
+        write(old / "log", "original")
+        session.prepare_results(run)
+        self.assertTrue(marker.is_file())
+
+    def test_damaged_deflate_stream_preserves_loose_files_and_names_both_paths(self):
+        folder = self.root / "previous-abcdefgh"
+        write(folder / "player.log", "original" * 100)
+        archive = self.root / "history/previous-abcdefgh.zip"
+        archive.parent.mkdir()
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as saved:
+            saved.write(folder / "player.log", "player.log")
+        # The first entry has an ASCII name and no extra fields. Set its
+        # DEFLATE block type to the reserved value 3.
+        data = bytearray(archive.read_bytes())
+        data[30 + len("player.log")] |= 6
+        archive.write_bytes(data)
+        with zipfile.ZipFile(archive) as saved, self.assertRaises(zlib.error):
+            saved.testzip()
+        with self.assertRaises(release.Failure) as caught:
+            session.compress_previous(folder)
+        self.assertIn(str(archive), str(caught.exception))
+        self.assertIn(f"match {folder}", str(caught.exception))
+        self.assertEqual(archive.read_bytes(), data)
+        self.assertEqual((folder / "player.log").read_text(), "original" * 100)
+
+    def test_archiving_finishes_after_an_interrupted_removal(self):
+        work = self.root / "archive"
+        old = work / "previous-abcdefgh"
+        write(old / "outcomes.tsv", "rows")
+        session.marker_for(old, "DETEST").touch()
+        write(old / "core/player-save.log", "log")
+        copy = self.root / "copy"
+        shutil.copytree(old, copy)
+        session.compress_previous(old)
+        archive = work / "history/previous-abcdefgh.zip"
+        saved = archive.read_bytes()
+        # The archive was published, then the run stopped: whole or in part.
+        for remove in ((), ("outcomes.tsv",), ("outcomes.tsv", "core/player-save.log")):
+            with self.subTest(removed=remove):
+                shutil.copytree(copy, old)
+                for name in remove:
+                    (old / name).unlink()
+                session.compress_previous(old)
+                self.assertFalse(old.exists())
+                self.assertEqual(archive.read_bytes(), saved)
+        shutil.copytree(copy, old)
+        # A matching archive elsewhere doesn't keep the evidence in this folder.
+        elsewhere = self.root / "elsewhere.zip"
+        elsewhere.write_bytes(saved)
+        archive.unlink()
+        archive.symlink_to(elsewhere)
+        with self.assertRaisesRegex(release.Failure, "already exists"):
+            session.compress_previous(old)
+        archive.unlink()
+        archive.write_bytes(saved)
+        # Nor does one that lacks a folder or holds other bytes.
+        (old / "extra").mkdir()
+        with self.assertRaisesRegex(
+            release.Failure, "already exists and doesn't match"
+        ):
+            session.compress_previous(old)
+        (old / "extra").rmdir()
+        # Check both length differences and changed bytes at the same length.
+        for text in ("log and more", "lo", "LOG", "changed"):
+            write(old / "core/player-save.log", text)
+            with self.assertRaisesRegex(
+                release.Failure, "already exists and doesn't match"
+            ):
+                session.compress_previous(old)
+            self.assertEqual((old / "core/player-save.log").read_text(), text)
+        archive.unlink()
+        # Without hard links, the archive is renamed into place instead.
+        with patch.object(
+            session.os, "link", side_effect=OSError(errno.EPERM, "Not permitted")
+        ):
+            session.compress_previous(old)
+        self.assertFalse(old.exists())
+        self.assertEqual(
+            sorted(p.name for p in archive.parent.iterdir()), [archive.name]
+        )
+        with zipfile.ZipFile(archive) as saved:
+            self.assertEqual(saved.read("core/player-save.log"), b"changed")
+
+    def test_batch_folders_move_only_with_the_logs_they_link_to(self):
+        run = self.runplan
+        run.work.mkdir()
+        session.prepare_results(run)
+
+        def batch(name, logs):
+            folder = run.results / name
+            folder.mkdir()
+            session.marker_for(folder, run.tag).touch()
+            if logs is not None:
+                phases = [{"scenario": "x", "log": log} for log in logs]
+                write(folder / "process.json", json.dumps({"phases": phases}))
+            return folder
+
+        log = self.launch.log.relative_to(run.results).as_posix()
+        mine = batch("batch-mine0000", [log, None])
+        partner = batch("batch-partner0", ["all/other.log", log])
+        other = batch("batch-other000", ["all/save.log", "all/load.log"])
+        unknown = batch("batch-unknown0", None)
+        session.prepare_results(run)
+        (previous,) = run.work.glob("previous-*")
+        for folder in (mine, partner, unknown):
+            self.assertTrue((previous / folder.name).is_dir(), folder.name)
+            self.assertFalse(folder.exists())
+        self.assertTrue((other / "process.json").is_file())
 
     def launch_game(self, mode, *, measure=False, expected=1):
         run = self.runplan

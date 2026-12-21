@@ -134,6 +134,13 @@ when the profile declares them. Each scenario still has its own outcome.
 Use `release qualify --standalone --out DIR` to start every scenario in a
 fresh game process. Custom runners keep their original command.
 
+For each group using the shared runner, `process_mode` records the requested
+mode (`batch` or `standalone`). The `processes` count and `shared` list
+come from actual launches in `tests/<group>/results/processes.json`. Each
+shared entry gives the configuration and both scenarios in order. A group
+can use batch mode and still have an empty list. Verification compares the
+report with the archived launches and scenario rows.
+
 The report `release-report.json` records the source, `common_commit`, tools, versions,
 hashes, inventory, test evidence, eligibility and reasons for rejection.
 It contains local paths and should stay private. A working-tree snapshot,

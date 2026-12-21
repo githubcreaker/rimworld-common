@@ -1,6 +1,7 @@
 """Stage an isolated game run. Roll back only changes owned by this run, even on SIGTERM."""
 
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -8,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -51,6 +54,239 @@ def reset_owned(path, tag):
         marker.touch()
 
 
+def batch_index(folder):
+    """A batch folder's process.json, or None when it is missing or not an index."""
+    path = folder / "process.json"
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        info = json.loads(path.read_bytes())
+    except ValueError:
+        return None
+    if (
+        isinstance(info, dict)
+        and isinstance(info.get("phases"), list)
+        and len(info["phases"]) == 2
+    ):
+        return info
+    return None
+
+
+def old_batch(folder, tag):
+    """Recognize pre-marker batches only by the runner's layout and index."""
+    if owned(folder, tag):
+        return True
+    if (
+        folder.is_symlink()
+        or not folder.is_dir()
+        or not re.fullmatch(r"batch-[a-z0-9_]{8}", folder.name)
+    ):
+        return False
+    files = list(folder.iterdir())
+    if {p.name for p in files} != {"Player.log", "stdout.txt", "process.json"} or any(
+        p.is_symlink() or not p.is_file() for p in files
+    ):
+        return False
+    return batch_index(folder) is not None
+
+
+def batch_files(folder, results):
+    """Read only runner log and stdout paths from an index in a reused work folder."""
+    info = batch_index(folder)
+    logs, outputs = set(), set()
+    for phase in info["phases"] if info else ():
+        if not isinstance(phase, dict):
+            continue
+        for key, pattern, paths in (
+            ("log", "*.log", logs),
+            ("stdout", "stdout-*.txt", outputs),
+        ):
+            name = phase.get(key)
+            if name is None:
+                continue
+            require(
+                isinstance(name, str)
+                and not release.path_problem(name)
+                and len(Path(name).parts) <= 2
+                and all(release.NAME.fullmatch(part) for part in Path(name).parts)
+                and Path(name).match(pattern),
+                f"Unsafe {key} path in {folder}/process.json: {name!r}",
+            )
+            paths.add(results / name)
+    return logs, logs | outputs
+
+
+TABLES = (("mods.tsv", workshop.LIST_HEADER), ("outcomes.tsv", release.OUTCOMES_HEADER))
+ZIP_ERRORS = (
+    OSError,
+    zipfile.BadZipFile,
+    EOFError,
+    RuntimeError,
+    ValueError,
+    zlib.error,
+)
+
+
+def history_path(folder):
+    return folder.parent / "history" / (folder.name + ".zip")
+
+
+def archived_owner(folder, tag):
+    """Removal can stop after deleting the marker or either legacy table."""
+    archive = history_path(folder)
+    if archive.parent.is_symlink() or archive.is_symlink() or not archive.is_file():
+        return False
+    try:
+        with zipfile.ZipFile(archive) as saved:
+            if marker_for(folder, tag).name in saved.namelist():
+                return True
+            for name, header in TABLES:
+                with saved.open(name) as source:
+                    if (
+                        source.readline(len(header) + 3).rstrip(b"\r\n")
+                        != header.encode()
+                    ):
+                        return False
+    except (KeyError, *ZIP_ERRORS):
+        return False
+    return True
+
+
+def old_results(folder, tag):
+    if owned(folder, tag):
+        return True
+    if (
+        folder.is_symlink()
+        or not folder.is_dir()
+        or not re.fullmatch(r"previous-[a-z0-9_]{8}", folder.name)
+    ):
+        return False
+    if any(not exists(folder / name) for name, _ in TABLES):
+        # This only identifies a candidate. Check every surviving byte
+        # against the archive before allowing any removal.
+        return archived_owner(folder, tag)
+    for name, header in TABLES:
+        path = folder / name
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as source:
+            if source.readline(len(header) + 3).rstrip(b"\r\n") != header.encode():
+                return False
+    return True
+
+
+def archived(archive, folder, paths):
+    """Whether a sound archive holds every remaining path of folder, files byte for byte."""
+    if archive.is_symlink() or not archive.is_file():
+        return False
+    try:
+        with zipfile.ZipFile(archive) as saved:
+            if saved.testzip() is not None:
+                return False
+            names = set(saved.namelist())
+            for path in paths:
+                name = path.relative_to(folder).as_posix()
+                if path.is_dir():
+                    if name + "/" not in names:
+                        return False
+                else:
+                    if (
+                        name not in names
+                        or saved.getinfo(name).file_size != path.stat().st_size
+                    ):
+                        return False
+                    with saved.open(name) as original, path.open("rb") as loose:
+                        while chunk := original.read(1024 * 1024):
+                            if loose.read(len(chunk)) != chunk:
+                                return False
+                        if loose.read(1):
+                            return False
+    except ZIP_ERRORS:
+        return False
+    return True
+
+
+def publish(temp, archive):
+    """Name a verified archive without ever replacing an existing file."""
+    try:
+        os.link(temp, archive)
+    except FileExistsError:
+        raise Failure(f"{archive} appeared while archiving") from None
+    except OSError:
+        # Volumes such as exFAT have no hard links. The work folder lock keeps
+        # other runners out between this check and the rename.
+        require(not exists(archive), f"{archive} appeared while archiving")
+        os.rename(temp, archive)
+
+
+def remove_previous(folder, paths):
+    for path in reversed(paths):
+        if path.is_dir():
+            path.rmdir()
+        else:
+            path.unlink()
+    folder.rmdir()
+
+
+def check_previous(folder):
+    """Check for conflicts without creating, moving or removing any files."""
+    archive = history_path(folder)
+    require(not archive.parent.is_symlink(), f"Linked history folder: {archive.parent}")
+    paths = sorted(folder.rglob("*"))
+    for path in paths:
+        require(
+            not path.is_symlink() and (path.is_file() or path.is_dir()),
+            f"Unsafe previous result: {path}",
+        )
+    published = exists(archive)
+    if published:
+        # A run stopped after publishing the archive, before removing every
+        # loose copy. Finish only if the archive still holds what is left.
+        require(
+            archived(archive, folder, paths),
+            f"{archive} already exists and doesn't match {folder}. Move one of them out of {folder.parent}",
+        )
+    return paths, published
+
+
+def compress_previous(folder):
+    """Publish a verified archive before removing any loose copies."""
+    paths, published = check_previous(folder)
+    archive = history_path(folder)
+    if published:
+        with workshop.shielded():
+            remove_previous(folder, paths)
+        say(f"Removed loose copies already in {archive}")
+        return
+    archive.parent.mkdir(exist_ok=True)
+    handle, name = tempfile.mkstemp(suffix=".part", dir=archive.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(handle, "w+b") as file:
+            with zipfile.ZipFile(
+                file, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False
+            ) as output:
+                for path in paths:
+                    output.write(path, path.relative_to(folder))
+            file.flush()
+            os.fsync(file.fileno())
+            try:
+                with zipfile.ZipFile(file) as check:
+                    require(
+                        check.testzip() is None, f"Could not verify archive of {folder}"
+                    )
+            except ZIP_ERRORS as error:
+                raise Failure(
+                    f"Could not verify archive {archive} of {folder}: {error}"
+                ) from None
+        with workshop.shielded():
+            publish(temp, archive)
+            remove_previous(folder, paths)
+    finally:
+        temp.unlink(missing_ok=True)
+    say(f"Archived results: {archive}")
+
+
 def prepare_results(run):
     """Preserve the other configurations and accept a legacy runner's work folder."""
     results = run.results
@@ -73,8 +309,11 @@ def prepare_results(run):
         results.mkdir()
     marker = marker_for(results, run.tag)
     require(not marker.is_symlink(), f"Linked marker: {marker}")
-    marker.touch()
-    targets = [results / "outcomes.tsv", results / "mods.tsv"]
+    targets = [
+        results / "outcomes.tsv",
+        results / "mods.tsv",
+        results / "processes.json",
+    ]
     for launch in run.launches:
         require(not launch.out.is_symlink(), f"Linked results folder: {launch.out}")
         targets.extend((launch.stdout, launch.log))
@@ -92,25 +331,50 @@ def prepare_results(run):
                 "settings-window*.png",
             ):
                 targets.extend(folder.glob(pattern))
-    for target in set(targets):
+    destinations = set(targets)
+    batches, companions = set(), set()
+    for folder in results.glob("batch-*"):
+        if old_batch(folder, run.tag):
+            logs, streams = batch_files(folder, results)
+            if not logs or logs & destinations:
+                batches.add(folder)
+                # A partial retry still needs the untouched partner's files
+                # both in results and beside the archived index.
+                companions.update(streams - destinations)
+    for target in destinations | companions:
+        require(
+            not target.parent.is_symlink(), f"Linked results folder: {target.parent}"
+        )
         if exists(target):
             require(
                 not target.is_symlink() and target.is_file(),
                 f"Unsafe results file: {target}",
             )
-    archive = None
-    for target in set(targets):
-        if run.screenshots and target.is_file():
-            # A retry needs empty destinations so a stale screenshot cannot
-            # satisfy a check. Preserve replaced evidence outside the new results.
-            if archive is None:
-                archive = Path(tempfile.mkdtemp(prefix="previous-", dir=run.work))
-                say(f"Previous results: {archive}")
-            saved = archive / target.relative_to(results)
+    replaced = batches | {p for p in destinations if p.is_file()}
+    if replaced:
+        older = [
+            p for p in sorted(run.work.glob("previous-*")) if old_results(p, run.tag)
+        ]
+        # Older runners could leave several folders. Find any conflict before
+        # rotating even the first one. Recheck each at the point of removal.
+        if len(older) > 1:
+            for folder in older:
+                check_previous(folder)
+        for folder in older:
+            compress_previous(folder)
+        previous = Path(tempfile.mkdtemp(prefix="previous-", dir=run.work))
+        marker_for(previous, run.tag).touch()
+        say(f"Previous results: {previous}")
+        for path in sorted(companions):
+            if path.is_file():
+                saved = previous / path.relative_to(results)
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, saved)
+        for target in sorted(replaced):
+            saved = previous / target.relative_to(results)
             saved.parent.mkdir(parents=True, exist_ok=True)
             target.replace(saved)
-        else:
-            target.unlink(missing_ok=True)
+    marker.touch()
 
 
 def harness_properties(run, referenced):
@@ -239,15 +503,20 @@ def legacy_guard(path):
     """Block the shell runners' `mkdir` under our exclusive directory lock."""
     marker = b"rimworld-common legacy guard\n"
     if not exists(path):
-        # Publish a complete file atomically. A killed common process leaves
-        # a recognizable guard, distinct from a shell runner's lock directory.
+        # Publish a complete file atomically where hard links are supported.
         with tempfile.NamedTemporaryFile(dir=path.parent) as temp:
             temp.write(marker)
             temp.flush()
             try:
                 os.link(temp.name, path)
-            except FileExistsError:
-                raise Failure(f"Another runner acquired {path}") from None
+            except OSError:
+                # The shell runner uses `mkdir` without taking our directory lock.
+                # Exclusive creation must never replace a competing lock.
+                try:
+                    with path.open("xb") as guard:
+                        guard.write(marker)
+                except FileExistsError:
+                    raise Failure(f"Another runner acquired {path}") from None
     require(
         not path.is_symlink() and path.is_file() and path.read_bytes() == marker,
         f"Unfinished run at {path}. Restore it with the original runner first",

@@ -150,6 +150,8 @@ def play(run, launch, following=None):
     pair = batch.Batch(run, launch, following, run_id) if following else None
     if pair:
         command.append(f"-{flag}next={batch.harness(following)}")
+        if run.settings:
+            command.append(f"-{flag}settingsfile={run.settings}")
     if run.args.headless and not launch.scenario.draw:
         command.append("-Headless")
     elif not run.args.window:
@@ -175,6 +177,8 @@ def play(run, launch, following=None):
                     env=env,
                     start_new_session=True,
                 )
+                scenarios = [launch.name]
+                run.starts.append({"config": launch.config, "scenarios": scenarios})
             while not wait_game(process, 0.25, measure):
                 elapsed = time.monotonic() - started
                 if result_at is None:
@@ -233,9 +237,12 @@ def play(run, launch, following=None):
         ):
             say("  " + message)
     if pair:
-        return pair.inspect(
+        results = pair.inspect(
             text, reason, process.returncode, time.monotonic() - started
         )
+        if results[1] and results[1].started:
+            scenarios.append(pair.phases[1].name)
+        return results
     result = logs.inspect(run, launch, text, run_id)
     if reason:
         result.problems.append(reason)
@@ -273,6 +280,10 @@ def write_list(path, listed, changed):
             print(*row, status, sep="\t", file=f)
 
 
+def absent_dlcs(run, launch):
+    return [d for d in launch.dlcs if not (run.place.app / "Data" / d).is_dir()]
+
+
 def package_ok(run):
     return (
         run.inventory is None
@@ -282,9 +293,14 @@ def package_ok(run):
 
 def run_launches(run, table):
     summary = []
+    run.starts.clear()
     try:
         return launch_sequence(run, table, summary)
     finally:
+        if run.starts:
+            (run.results / "processes.json").write_text(
+                json.dumps(run.starts, indent=2) + "\n", encoding="utf-8"
+            )
         say("\nSummary")
         for line in summary:
             say("  " + line)
@@ -307,7 +323,7 @@ def launch_sequence(run, table, summary):
     previous = {}
     snapshots = {}
 
-    def outcome(name, status, reason="", result=None):
+    def outcome(name, status, reason="", result=None, seconds=None):
         fields = [
             config,
             name,
@@ -324,9 +340,8 @@ def launch_sequence(run, table, summary):
             file=table,
             flush=True,
         )
-        seconds = result.seconds if result else None
-        if result and len(phases) == 1:
-            seconds = time.monotonic() - began
+        if seconds is None and result:
+            seconds = result.seconds
         duration = f" in {seconds:.2f} s" if seconds is not None else ""
         line = f"{status} {config}: {name}{duration}" + (
             f" ({reason})" if reason else ""
@@ -335,6 +350,17 @@ def launch_sequence(run, table, summary):
         summary.append(line)
         previous[name] = status
 
+    def over_limit(phases):
+        if run.args.limit is None or len(run.starts) < run.args.limit:
+            return False
+        for phase in phases:
+            outcome(
+                phase.name,
+                "NOT RUN",
+                f"game start limit reached (--limit {run.args.limit})",
+            )
+        return True
+
     for phases, _ in run.processes():
         launch = phases[0]
         if launch.config != config:
@@ -342,9 +368,7 @@ def launch_sequence(run, table, summary):
             snapshots.clear()
             previous.clear()
             session.reset_owned(run.savedata, run.tag)
-            absent = [
-                d for d in launch.dlcs if not (run.place.app / "Data" / d).is_dir()
-            ]
+            absent = absent_dlcs(run, launch)
             if absent:
                 failed = True
                 outcome("*", "NOT RUN", "not installed: " + ", ".join(absent))
@@ -352,6 +376,10 @@ def launch_sequence(run, table, summary):
             continue
         name = launch.name
         parent = launch.scenario.parent
+        if launch.scenario.need_pass and previous.get(parent) == "NOT RUN":
+            outcome(name, "NOT RUN", f"needs {parent}, which did not run")
+            failed = True
+            continue
         if launch.scenario.need_pass and previous.get(parent) != "PASSED":
             status = "SKIPPED" if previous.get(parent) == "SKIPPED" else "FAILED"
             outcome(name, status, f"needs {parent} to pass")
@@ -369,43 +397,91 @@ def launch_sequence(run, table, summary):
                 outcome(phase.name, "SKIPPED", "needs " + ", ".join(missing))
             failed |= bool(run.args.package)
             continue
+        if over_limit(phases):
+            failed = True
+            continue
         if not package_ok(run):
             outcome(name, "FAILED", "package copy changed before launch")
             return 1
         launch.out.mkdir(exist_ok=True)
         configure(run, launch, snapshots)
+        options = [(list(phase.args), phase.measure) for phase in phases]
         for phase in phases:
             run.call("before", run, phase)
-            say(f"Running {config} {phase.name}")
-        began = time.monotonic()
-        results = [play(run, launch)] if len(phases) == 1 else play(run, *phases)
-        for phase, result in zip(phases, results, strict=True):
-            name = phase.name
-            parent = phase.scenario.parent
-            run.call("after", run, phase)
-            if run.settings and run.settings.is_file():
-                snapshots[name] = run.settings.read_bytes()
-            if result.early:
-                say(
-                    f"Engine logged {result.early} early error(s). These block release qualification."
-                )
-            if result.problems and previous.get(parent) == "FAILED":
-                result.problems.append(f"it builds on {parent}, which failed")
-            if result.problems:
-                outcome(name, "FAILED", "; ".join(result.problems), result)
-                failed = True
-            elif result.skip:
-                outcome(name, "SKIPPED", result.skip, result)
-                failed |= bool(run.args.package)
+        todo = [phases]
+        fallback = False
+        if len(phases) == 2 and options != [(p.args, p.measure) for p in phases]:
+            # Only the first scenario's options reach a shared process.
+            say(
+                f"A hook changed the launch options of {launch.name} or {phases[1].name}, so each runs in a separate process"
+            )
+            todo = [phases[:1], phases[1:]]
+        while todo:
+            together = todo.pop(0)
+            if together[0] is not launch:
+                if over_limit(together):
+                    failed = True
+                    continue
+                if not package_ok(run):
+                    outcome(
+                        together[0].name, "FAILED", "package copy changed before launch"
+                    )
+                    return 1
+                configure(run, together[0], snapshots)
+                if fallback:
+                    say(
+                        f"Running {together[0].name} in a separate process, as {launch.name} failed"
+                    )
+            for phase in together:
+                say(f"Running {config} {phase.name}")
+            began = time.monotonic()
+            if len(together) == 1:
+                results = [play(run, together[0])]
             else:
-                outcome(name, "PASSED", result=result)
-                ran = True
-            started |= result.started
-        require(
-            started,
-            f"The harness didn't start in the first launch. See {launch.log}"
-            + (" (" + "; ".join(result.problems) + ")" if result.problems else ""),
-        )
+                results = play(run, *together)
+            seconds = time.monotonic() - began if len(together) == 1 else None
+            for phase, result in zip(together, results, strict=True):
+                name = phase.name
+                parent = phase.scenario.parent
+                if result is None:
+                    fallback = True
+                    todo.append([phase])
+                    continue
+                run.call("after", run, phase)
+                if run.settings and run.settings.is_file():
+                    snapshots[name] = run.settings.read_bytes()
+                if result.early:
+                    say(
+                        f"Engine logged {result.early} early error(s). These block release qualification."
+                    )
+                if result.problems and previous.get(parent) == "FAILED":
+                    result.problems.append(f"it builds on {parent}, which failed")
+                if result.problems:
+                    outcome(name, "FAILED", "; ".join(result.problems), result, seconds)
+                    failed = True
+                elif result.skip:
+                    outcome(name, "SKIPPED", result.skip, result, seconds)
+                    failed |= bool(run.args.package)
+                else:
+                    outcome(name, "PASSED", result=result, seconds=seconds)
+                    ran = True
+                started |= result.started
+            first = results[0]
+            # A missing harness on the very first launch is a setup failure.
+            # Keep the fail-fast policy, but account for the queued partner.
+            if not started:
+                for pending in todo:
+                    for phase in pending:
+                        outcome(
+                            phase.name,
+                            "NOT RUN",
+                            "the harness didn't start in the first launch",
+                        )
+            require(
+                started,
+                f"The harness didn't start in the first launch. See {together[0].log}"
+                + (" (" + "; ".join(first.problems) + ")" if first.problems else ""),
+            )
     if not package_ok(run):
         say("The package copy changed after the last launch")
         failed = True
@@ -420,6 +496,7 @@ def execute(run):
                 "config": phases[0].config,
                 "scenarios": [p.name for p in phases],
                 "reason": why or "declared pair",
+                "missing_dlcs": absent_dlcs(run, phases[0]),
             }
             for phases, why in run.processes()
         ]
@@ -428,6 +505,7 @@ def execute(run):
                 {
                     "scenarios": len(run.launches),
                     "processes": len(groups),
+                    "runnable_processes": sum(not g["missing_dlcs"] for g in groups),
                     "plan": groups,
                 }
             )
@@ -447,6 +525,15 @@ def execute(run):
     listed, exists = workshop.list_entries(run.proj, entries(run), run.place)
     if run.args.check_mods:
         return workshop.show_status(run.proj, run.place, listed, exists)
+    if run.args.limit is not None:
+        # A configuration whose expansions aren't installed never starts.
+        planned = sum(
+            1 for phases, _ in run.processes() if not absent_dlcs(run, phases[0])
+        )
+        require(
+            planned <= run.args.limit,
+            f"Plan needs {planned} game starts, exceeding --limit {run.args.limit}",
+        )
     differ = workshop.show_list(run.proj, listed, exists)
     run.digests = {line[0].lower(): line[5] for line, _ in listed}
     run.changed = set()

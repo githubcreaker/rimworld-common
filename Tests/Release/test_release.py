@@ -1279,8 +1279,10 @@ class CheckSource(unittest.TestCase):
         )
         self.assertIn("XML: Example has no About/About.xml", problems)
 
-    def qualify_build(self, *, fail=False, omit=None, version="1.0.0"):
-        repo, out = self.dir / "repo", self.dir / "candidate"
+    def qualify_build(
+        self, *, fail=False, omit=None, version="1.0.0", tests="", flags=(), name="repo"
+    ):
+        repo, out = self.dir / name, self.dir / f"{name}-candidate"
         repo.mkdir()
         dll = "1.7/Assemblies/Example.dll"
         settings = (
@@ -1295,6 +1297,7 @@ project = "Example.csproj"
 dll = "1.7/Assemblies/Example.dll"
 command = ["{python}", "build.py"]
 """
+            + tests
         )
         build = (
             "from pathlib import Path\n"
@@ -1322,7 +1325,7 @@ command = ["{python}", "build.py"]
             patch.object(release, "game_environment", return_value={}),
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
-            status = release.main(["qualify", "--out", str(out)])
+            status = release.main(["qualify", "--out", str(out), *flags])
         if omit == "Example.csproj":
             evaluate.assert_not_called()
         else:
@@ -1374,6 +1377,54 @@ command = ["{python}", "build.py"]
             self.assertEqual(
                 archive.read("Example/1.7/Assemblies/Example.dll"), b"MZ dll"
             )
+
+    def test_qualify_gives_each_group_the_pairing_mode(self):
+        tests = """
+[tests]
+runner = ["{python}", "-I", "{common}/run.py", "game"]
+scenarios = ["main"]
+[tests.configs]
+core = []
+[[tests.groups]]
+name = "first"
+configs = ["core"]
+"""
+        for flags, standalone in (((), False), (("--standalone",), True)):
+            results = self.dir / "results"
+            results.mkdir(exist_ok=True)
+            (results / "processes.json").write_text(
+                json.dumps([{"config": "core", "scenarios": ["main"]}])
+            )
+            (results / "outcomes.tsv").write_text(
+                release.OUTCOMES_HEADER
+                + "\ncore\tmain\tPASSED\t1\t0\tludeon.rimworld,someone.example\t\t\n"
+            )
+            with (
+                self.subTest(flags=flags),
+                patch.object(release, "run_group", return_value=(0, results)) as run,
+            ):
+                _, _, report = self.qualify_build(
+                    tests=tests, flags=flags, name=f"repo{len(flags)}"
+                )
+                self.assertEqual(run.call_args.args[2].name, "first")
+                self.assertIs(run.call_args.args[8], standalone)
+                entry = report["tests"]["first"]
+                self.assertEqual(
+                    entry["process_mode"], "standalone" if standalone else "batch"
+                )
+                self.assertEqual(entry["processes"], 1)
+                self.assertEqual(entry["shared"], [])
+        # A successful run must leave its list of launches behind.
+        (results / "processes.json").unlink()
+        with patch.object(release, "run_group", return_value=(0, results)):
+            _, _, report = self.qualify_build(tests=tests, name="repo-missing")
+        self.assertTrue(
+            any(
+                problem.startswith("first: cannot read")
+                for problem in report["tests"]["first"]["problems"]
+            ),
+            report["tests"]["first"]["problems"],
+        )
 
     def test_qualification_stops_on_build_failure_even_if_the_dll_matches(self):
         out, output, report = self.qualify_build(fail=True)
@@ -1629,6 +1680,50 @@ class Outcomes(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_process_report_uses_actual_launches_and_checks_the_evidence(self):
+        path = self.results / "processes.json"
+        names = ["main", "load"]
+        runs = [{"config": "core", "scenario": s, "outcome": "PASSED"} for s in names]
+        pair = {"config": "core", "scenarios": names}
+        path.write_text(json.dumps([pair]))
+        self.assertEqual(
+            release.process_summary(self.results, "batch", runs),
+            {"processes": 1, "shared": [pair]},
+        )
+        with self.assertRaisesRegex(release.Failure, "standalone"):
+            release.process_summary(self.results, "standalone", runs)
+        starts = [{"config": "core", "scenarios": [s]} for s in names]
+        path.write_text(json.dumps(starts))
+        self.assertEqual(
+            release.process_summary(self.results, "batch", runs),
+            {"processes": 2, "shared": []},
+        )
+        for invalid, message in (
+            ("broken", "cannot read"),
+            ("{}", "invalid process mode or start list"),
+            ("[null]", "invalid launch"),
+            ("[{}]", "invalid launch"),
+            (json.dumps([{"config": 1, "scenarios": names}]), "invalid launch"),
+            (
+                json.dumps([{"config": "core", "scenarios": [*names, "extra"]}]),
+                "invalid launch",
+            ),
+            (
+                json.dumps([{"config": "core", "scenarios": ["main", ""]}]),
+                "invalid launch",
+            ),
+            (json.dumps(starts[::-1]), "processes disagree with outcomes"),
+        ):
+            with (
+                self.subTest(value=invalid),
+                self.assertRaisesRegex(release.Failure, message),
+            ):
+                path.write_text(invalid)
+                release.process_summary(self.results, "batch", runs)
+        path.write_text(json.dumps(starts))
+        with self.assertRaisesRegex(release.Failure, "invalid process mode"):
+            release.process_summary(self.results, "mixed", runs)
 
     def write(self, rows, group=None):
         """Rows of (config, scenario, outcome) or (config, scenario, outcome, skipped), each with the mods a runner
@@ -1952,6 +2047,34 @@ class Outcomes(unittest.TestCase):
                 "/W/1874644848",
             ],
         )
+
+    def test_only_the_shared_runner_gets_the_group_and_pairing_mode(self):
+        shared = dataclasses.replace(
+            self.tests, runner=("{python}", "-I", "{common}/run.py", "game")
+        )
+        group = self.editor_group
+        for tests, standalone, extra in (
+            (self.tests, True, []),
+            (shared, False, ["--release-group", group.name]),
+            (shared, True, ["--release-group", group.name, "--standalone"]),
+        ):
+            with (
+                self.subTest(runner=tests.runner, standalone=standalone),
+                tempfile.TemporaryDirectory() as temp,
+                patch.object(release.bootstrap, "run_tool", return_value=0) as call,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                out = Path(temp) / "out"
+                source = release.Source(Path(temp), "", False)
+                status, _ = release.run_group(
+                    tests, source, group, [], out, "/P", "/I", {}, standalone
+                )
+                self.assertEqual(status, 0)
+                work = out / "tests" / group.name
+                self.assertEqual(
+                    call.call_args.args[0],
+                    release.runner_command(tests, group, [], "/P", "/I", work) + extra,
+                )
 
 
 class SharedRelease:

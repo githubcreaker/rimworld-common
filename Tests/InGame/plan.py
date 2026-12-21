@@ -112,6 +112,9 @@ def arguments(argv, hooks):
         help="start a fresh process for each scenario",
     )
     parser.add_argument("--release-group", help="name of the release group being run")
+    parser.add_argument(
+        "--limit", type=int, help="maximum game starts, including fallbacks"
+    )
     view = parser.add_mutually_exclusive_group()
     view.add_argument("--window", action="store_true")
     view.add_argument("--headless", action="store_true")
@@ -128,9 +131,28 @@ def arguments(argv, hooks):
     parser.add_argument(
         "scenarios", nargs="*", help="default all, in release.toml order"
     )
+    common = set(vars(parser.parse_known_args([])[0]))
     if "options" in hooks:
         hooks["options"](parser)
     args = parser.parse_args(argv)
+    require(args.limit is None or args.limit >= 0, "--limit must be nonnegative")
+    # `argparse` converts string defaults when parsing, but `get_default` returns
+    # the raw string. Compare like types, including an explicitly supplied default.
+    changed = set()
+    for option in parser._actions:
+        key = option.dest
+        if key in common or key not in vars(args):
+            continue
+        default = parser.get_default(key)
+        if (
+            default is not argparse.SUPPRESS
+            and isinstance(default, str)
+            and callable(option.type)
+        ):
+            default = option.type(default)
+        if vars(args)[key] != default:
+            changed.add(key)
+    args.hook_options = sorted(changed)
     require(
         bool(args.package) == bool(args.inventory),
         "--package and --inventory go together",
@@ -203,6 +225,7 @@ class Run:
             else {}
         )
         self.args = arguments(argv, self.hooks)
+        self.starts: list[dict] = []
         self.paths()
         known = self.mod_sources()
         self.read_scenarios(known)
@@ -450,7 +473,7 @@ class Run:
                 or args.window
                 or args.headless
                 or args.dll
-                or any(getattr(args, key, None) for key in ("preview", "shots", "perf"))
+                or args.hook_options
             ):
                 reason = "custom launch options"
         i = 0

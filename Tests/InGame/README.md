@@ -130,8 +130,20 @@ default. Pass `--standalone` to `game` or `release qualify` to start a fresh
 process for every scenario.
 
 Use `game --plan-json` to see the scenario count, process count and ordered
-plan. The plain `game --plan` output keeps one line per scenario. Explicit
+plan. The `processes` total includes every entry. Each entry lists any
+missing expansions in `missing_dlcs`. The `runnable_processes` count
+excludes configurations with missing expansions and gives the number
+used for the launch limit before staging. The plain `game --plan` output
+keeps one line per scenario. Explicit
 `--batch` still works and adds process numbers to `game --batch --plan`.
+
+Use `game --limit N` to cap RimWorld starts across all configurations.
+Before staging, the runner rejects a plan whose processes exceed the
+limit, not counting configurations whose expansions aren't installed.
+During the run it counts each actual launch, including prerequisites,
+pairs split by hooks and retries after a failed handover. At the limit,
+any remaining scenarios that need a launch get a `NOT RUN` row, as do
+scenarios that need one of them to pass, and the command fails.
 
 Declare a pair in the profile only when the harness can switch between
 the two scenarios. For example, Old Wounds keeps two independent controls.
@@ -144,9 +156,15 @@ standalone = ["baseline/core", "baseline/all"]
 
 The runner checks adjacent scenarios after selecting dependencies. It
 never adds a partner. A change of group, configuration, mod list or order,
-starting language or settings input requires a new process. Custom mod
-lists, display options, replacement DLLs and benchmarks also run separately.
-Each entry in `standalone` names a release group and configuration.
+starting language or settings input requires a new process. With
+`--with-mod`, the ordered list of extra mods must match a single release
+group for local runs to share processes. Both `--window` and `--headless`
+turn sharing off. So do `--mod-config`, `--without-dlc`, replacement DLLs
+and changes to the default values of options a hook adds, such as Old
+Wounds' `--preview`. Only the first scenario's launch options reach a shared
+process, so if a `before` hook changes either scenario's options, the two
+run separately too. Each entry in `standalone` names a release group and
+configuration.
 
 Link [TestBatch.cs](TestBatch.cs) in the test harness. Use `Scenario` and
 `RunId` for each start, include `ResultId` in the result, and call
@@ -154,15 +172,34 @@ Link [TestBatch.cs](TestBatch.cs) in the test harness. Use `Scenario` and
 first scenario can continue. The helper logs `NEXT` with the second ID
 before returning to the menu. The callback must check any surviving state
 and start a fresh colony or load the specified save. Each phase has its own
-start deadline and timeout. The exit grace period starts at `BATCH END`.
+start deadline and timeout. The exit grace period applies at each step, as
+it would to a separate process after `RESULT`. The game must log `NEXT`
+within it after the first `RESULT`, `BATCH END` after the second, and then
+exit.
 
 Both scenarios keep their own log, standard output, checks and result row.
 The first log includes startup. The second begins at the transition and
 includes shutdown. The runner checks each part separately and retains the
 complete `Player.log`, `stdout.txt` and `process.json` under
 `results/batch-*`. The index links scenario names and IDs to their files,
-times, checks, skips, problems and the shared exit status. If the process
-stops between scenarios, the second row records the failure.
+times, checks, skips, problems and the shared exit status.
+The runner records actual starts and their scenarios in
+`results/processes.json`. A failed handover leaves the partner's file
+links empty in the batch index. Its retry has a separate process entry.
+
+When the first scenario fails, or the process stops before `NEXT`, the
+first row records the failure. The second scenario then runs in a process
+of its own if the launch limit allows it. If the harness never starts
+on the first launch, the runner treats this as a setup failure. It marks
+the waiting partner `NOT RUN` and stops with exit code 2. A failure after `NEXT` goes on the
+second row, and also on the first if it has problems of its own. If a
+first scenario that passes ends the process without `NEXT`, the second row
+fails. A profile with a `settings` file also fails the second scenario if
+the first changed that file, because a separate process would start from
+the file the runner wrote. The harness captures the file's SHA-256 digest
+or its absence at handover and logs it with the second run ID in a
+`SETTINGS` line. A missing or invalid snapshot fails that check. Writes
+by the second scenario cannot change the snapshot.
 
 ### New test worlds
 
@@ -191,7 +228,7 @@ beside the profile, even when planning. Define only the functions needed.
 
 | Function | When it runs |
 | --- | --- |
-| `options(parser)` | Adds arguments before parsing. |
+| `options(parser)` | Adds arguments before parsing. Changing a value from its default runs each scenario in a process of its own. |
 | `prepare(run)` | Adjusts configuration and scenario selection before planning launches. |
 | `validate(run)` | Adds checks to the `validate` command. |
 | `before(run, launch)`, `after(run, launch)` | Run once per scenario, before the process starts and after it exits. |
@@ -247,7 +284,8 @@ by `-ingame-tests`.
 `<prefix>_TEST_TIMEOUT` overrides `timeout` (default 300 seconds) and
 `<prefix>_TEST_START_TIMEOUT` limits startup (default 120 seconds).
 The top-level `exit_grace` setting gives the game up to 15 seconds by
-default to quit after `RESULT`. Set it to a positive whole number of
+default to quit after `RESULT`, and the same for each step of a [shared
+process](#sharing-a-game-process). Set it to a positive whole number of
 seconds in `runner.toml`. A `prepare(run)` hook can set `run.exit_grace`
 for a particular mode, such as a benchmark. The overall timeout still
 applies. Old Wounds benchmarks collect peak memory even on a forced stop.
@@ -262,10 +300,27 @@ Use `--record-mods` to record tested
 versions after a successful run. `<prefix>_TESTED_MODS` selects a different
 record for the game command.
 
+When you reuse a work folder, the runner moves the tables, process list
+and files it will replace to one unpacked `previous-*` folder beside
+`results`. A batch folder moves with the scenario logs it links to, so
+the evidence for scenarios a run leaves alone stays beside their logs.
+When a retry replaces just one partner's logs, the runner copies the
+other partner's log and standard output into the previous folder too.
+The originals stay in `results` and both links work in the archived copy.
+A batch folder without an index, as from an interrupted run, moves too.
+The runner checks every older folder for conflicts before rotating any
+of them. It compresses older runs into `history/previous-*.zip` and checks
+each archive before removing the loose copies. After an interrupted
+removal, the archived marker or table headers can identify a previous
+run even when its original tables are gone. The runner removes the
+remaining files only if the archive still holds them byte for byte.
+If verification fails, the runner stops and names the archive and folder.
+Archives have no expiry. Use a separate work folder to keep a run unpacked
+indefinitely.
+
 A profile can list screenshot filenames by scenario under `[screenshots]`.
-On a retry the runner moves the previous tables and files it will replace
-to a unique `previous-*` directory under the work folder. Other logs and
-screenshots stay in place. The summary lists only the selected screenshots.
+For these profiles, logs and screenshots for other scenarios stay in place.
+The summary lists only the selected screenshots.
 
 The shared runner locks the install, Mods, logs and work directories. It
 temporarily moves matching installed mods aside, stages copies, uses separate
@@ -282,7 +337,9 @@ For compatibility with older scripts, the runner also locks the persistent
 `.srl-ingame-tests.lock` file used by Same Room Lovin' in Mods, logs and work.
 RimWorld skips regular files in Mods. The runner blocks the other two
 shell scripts with temporary `.mlrtest-lock` and `.owtest-lock` files in
-the install, logs and work directories. Kernel locks expire on exit.
+the install, logs and work directories. On drives without hard links,
+the runner creates each guard file exclusively so another runner's
+lock stays intact. Kernel locks expire on exit.
 After a hard kill, the next shared run can reclaim its own temporary files.
 Legacy lock directories and unknown files still require inspection.
 

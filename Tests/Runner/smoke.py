@@ -103,6 +103,7 @@ def main(args):
         if not (out / release.REPORT).is_file():
             raise Failure("Missing qualification report")
         report = json.loads((out / release.REPORT).read_text())
+        process_reports_ok = True
         for name in groups:
             log = out / "tests" / name / "run.txt"
             if log.is_file():
@@ -113,9 +114,10 @@ def main(args):
                     f"Missing check details in {log}",
                 )
                 group = next(g for g in proj.tests.groups if g.name == name)
+                planned = list(run.release_plan(group))
                 expected = [
                     (phases[0].config, [phase.name for phase in phases])
-                    for phases, _ in run.release_plan(group)
+                    for phases, _ in planned
                     if len(phases) == 2
                 ]
                 actual = []
@@ -129,6 +131,14 @@ def main(args):
                     sorted(actual) == sorted(expected),
                     f"Wrong scenario pairs for {name}: {actual}, expected {expected}",
                 )
+                entry = report.get("tests", {}).get(name, {})
+                process_reports_ok &= (
+                    entry.get("process_mode") == "batch"
+                    and entry.get("processes") == len(planned)
+                    and entry.get("shared")
+                    == [{"config": cfg, "scenarios": names} for cfg, names in expected]
+                )
+                say(f"{name}: {entry.get('processes')} processes, {len(actual)} shared")
             else:
                 raise Failure(f"Missing archived group output at {log}")
         require(
@@ -136,6 +146,7 @@ def main(args):
             and report["snapshot"]
             and not report["eligible"]
             and not report["problems"]
+            and process_reports_ok
             and all(
                 report.get("tests", {}).get(g, {}).get("exit") == 0 for g in groups
             ),
