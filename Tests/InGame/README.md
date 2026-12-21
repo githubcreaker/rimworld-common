@@ -1,7 +1,8 @@
 # Game runner
 
-Run the [pinned launcher](../../README.md#start-from-a-mod-checkout) from a mod root. Preview a plan
-before launching, especially when testing a save or a removal. For example,
+Run the [pinned launcher](../../README.md#start-from-a-mod-checkout) from
+a mod root with Git and Python 3.14 or newer. Preview a plan before
+launching, especially when testing a save or a removal. For example,
 in Old Wounds the load scenario depends on the save made by `main`.
 
 ```bash

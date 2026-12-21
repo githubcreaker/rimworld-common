@@ -2,7 +2,7 @@
 """Checks a release of a RimWorld mod, makes its download and tests that download in the game. RELEASE.md here says
 how, and how to use it in another mod's repository: the mod's own settings are in Tests/Release/release.toml in the mod.
 
-From the repository root, with Python 3.11 or later and nothing to install:
+From the repository root, with Python 3.14 or later and nothing to install:
 
     python3 -I Tests/run.py release check [--development] [--commit REV | --worktree]
     python3 -I Tests/run.py release qualify --out DIR [--commit REV | --worktree] [--only GROUP ...] [--no-game]
@@ -47,17 +47,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
-try:
-    import tomllib
-except ImportError:  # Python 3.10 or earlier, such as the system Python on macOS
-    sys.exit(
-        f"release.py needs Python 3.11 or later; this is {platform.python_version()}"
-    )
-
 # The pinned launcher also runs this module directly with python3 -I.
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import bootstrap
+
+bootstrap.require_python()
+import tomllib
+
 import xmlcheck
 from bootstrap import LOCK, pin_text
 
@@ -1083,7 +1080,8 @@ def evaluated_version(project, source_dir):
         found = json.loads(done.stdout)["Properties"]
         if not all(isinstance(found.get(n), str) for n in names):
             raise ValueError
-    except (ValueError, KeyError, TypeError):
+    # Keep the parentheses so older interpreters can reach the version check.
+    except (ValueError, KeyError, TypeError):  # fmt: skip
         return f"(MSBuild printed what isn't the properties asked for: {done.stdout.strip()!r})"
     return {n: found[n] for n in names}
 

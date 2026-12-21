@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 .DS_Store
+.idea/
 .ruff_cache/
 .rumdl_cache/
 /coverage-report/

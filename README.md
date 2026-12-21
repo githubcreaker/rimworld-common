@@ -10,7 +10,7 @@ release schedule.
 
 More or Less Rebuff, Old Wounds and Same Room Lovin' each keep their own
 `Tests/run.py` launcher, release settings, game profile and regression tests.
-With Git and Python 3.11 or newer, run these commands from the mod root.
+With Git and Python 3.14 or newer, run these commands from the mod root.
 They leave RimWorld closed.
 
 ```bash
@@ -18,6 +18,10 @@ python3 -I Tests/run.py validate
 python3 -I Tests/run.py xml
 python3 -I -m unittest discover -s Tests/Runner
 ```
+
+Check `python3 --version` first. If it selects an older interpreter, use
+`python3.14` in place of `python3` or put a supported Python first on
+`PATH`. Players can use the mods without Python.
 
 Each mod pins a common commit and checksums in `Tests/Release/common.sha256`.
 On first use, the launcher gets that commit from `../rimworld-common` if
@@ -84,7 +88,7 @@ python3 -I Tests/run.py --repo ../rimworld-old-wounds workshop status
 python3 -I Tests/run.py --repo ../rimworld-same-room-lovin game --plan removal-load
 ```
 
-Use Python 3.11 or newer and Git. There are no Python packages to install.
+Use Python 3.14 or newer and Git. There are no Python packages to install.
 Builds need the mod's .NET SDK, game assemblies and any dependencies such as
 Harmony. The runner targets the macOS layout of RimWorld 1.7.5031 and later.
 Release checks also run the lint commands defined by the mod.
@@ -176,8 +180,10 @@ prevents publishing. A mismatched pin fails the check. See the
 
 ## Test the framework
 
-From this checkout run `python3 -m unittest discover -s Tests`. These tests use
-temporary repositories, a simulated Steam client and stand-in processes
+From this checkout run `python3 -m unittest discover -s Tests`. GitHub
+Actions runs the suite on Ubuntu and macOS with Python 3.14 and the latest
+stable Python 3 release (`3.x`). These tests use temporary repositories,
+a simulated Steam client and stand-in processes
 for timeouts, wrong mods, exit failures and crash recovery. Run
 `validate`, `test-deploy` and `test-runner --all` against each mod for integration
 coverage. Close RimWorld first. The stand-in needs the installed game
@@ -219,7 +225,7 @@ wrapper. GitHub Actions runs these tests and both checks separately.
 
 ### Branch coverage
 
-Run `uv run --python 3.12 scripts/branch_coverage.py` from this checkout. The
+Run `uv run --python 3.14 scripts/branch_coverage.py` from this checkout. The
 script runs the same unit suite with coverage.py and writes a Markdown summary,
 `coverage.json` and an interactive `index.html` under `coverage-report/`. Open
 the HTML report and select a file to see which paths the tests missed.

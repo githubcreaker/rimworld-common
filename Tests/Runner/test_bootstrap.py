@@ -18,6 +18,33 @@ import workshop
 from test_release import ABOUT, DECLARATIONS, MINIMAL, common_checkout, git, repository
 
 
+class PythonVersion(unittest.TestCase):
+    def test_older_python_stops_before_loading_a_mod_or_its_pin(self):
+        probe = (
+            "import runpy, sys\n"
+            "sys.version_info = (3, 13, 0, 'final', 0)\n"
+            "runpy.run_path(sys.argv[1], run_name='__main__')"
+        )
+        for tool in (
+            "run.py",
+            "Release/bootstrap.py",
+            "Release/release.py",
+            "Release/workshop.py",
+            "Release/xmlcheck.py",
+        ):
+            with self.subTest(tool=tool):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-c", probe, TESTS / tool, "--help"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Python 3.14 or later", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+
 class ToolSignals(unittest.TestCase):
     def test_stop_during_spawn_is_forwarded_once_and_handlers_are_restored(self):
         before = {sig: signal.getsignal(sig) for sig in bootstrap.STOP_SIGNALS}

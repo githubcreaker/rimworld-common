@@ -3,7 +3,7 @@
 the list of the versions last tested, and the Steam subscriptions the mods come from. RELEASE.md here says how; the
 settings are release.toml's tests.groups, tests.base_mods and tests.tested_mods, plus runner.toml's [workshop].
 
-From the repository root, with Python 3.11 or later and nothing to install:
+From the repository root, with Python 3.14 or later and nothing to install:
 
     python3 -I Tests/run.py workshop status [--mod DIR ...] [--base DIR ...] [--groups]
     python3 -I Tests/run.py workshop add ITEM --group NAME [--config NAME ...]
@@ -53,7 +53,6 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -61,8 +60,11 @@ from pathlib import Path
 # Direct invocations also need the shared planner for dependency checks.
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "InGame")]
-import release
+# Load `release` before `tomllib` so older Python versions get the upgrade message.
+import release  # noqa: I001
 from release import Failure, say
+
+import tomllib
 
 APP_ID = 294100
 GAME_ID = "ludeon.rimworld"
@@ -166,7 +168,8 @@ def read_vdf(path):
     """A record of Steam's, or an empty one where it is missing or unreadable, which tells nothing."""
     try:
         return parse_vdf(Path(path).read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
+    # Keep the parentheses so older interpreters can reach the version check.
+    except (OSError, ValueError):  # fmt: skip
         return {}
 
 

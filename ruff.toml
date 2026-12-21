@@ -1,4 +1,4 @@
-target-version = "py311"
+target-version = "py314"
 
 [lint]
 extend-select = ["B", "N999", "RUF100"]

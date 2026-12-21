@@ -1,4 +1,4 @@
-"""Copy this file unchanged to a mod's Tests/run.py. Requires Python 3.11 and Git."""
+"""Copy this file unchanged to a mod's Tests/run.py. Requires Python 3.14 or later and Git."""
 
 import hashlib
 import os
@@ -13,6 +13,16 @@ REMOTE = "https://github.com/githubcreaker/rimworld-common.git"
 LOCK = "Tests/Release/common.sha256"
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 STOP_CODES = {128 + sig for sig in STOP_SIGNALS}
+
+
+def require_python():
+    """Check the interpreter before reading a pin or fetching tools."""
+    if sys.version_info < (3, 14):  # noqa: UP036 - report an unsupported interpreter
+        print(
+            f"RimWorld tools require Python 3.14 or later. Running {sys.version.split()[0]}.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
 
 def run_tool(command, *, cwd=None, env=None, log=None):
@@ -193,6 +203,7 @@ def verified_tools(root, pin, *, cached):
 
 
 def main(mod, args):
+    require_python()
     common = mod.parent / "rimworld-common"
     if not args or args[0] in ("-h", "--help"):
         print(

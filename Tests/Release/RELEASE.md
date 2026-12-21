@@ -1,9 +1,9 @@
 # Releasing a RimWorld mod
 
 Run the [shared launcher](../../README.md#start-from-a-mod-checkout) from
-the mod root. It uses the settings at `Tests/Release/release.toml` in the
-selected checkout. Keep release output in a new or empty directory outside
-the repository.
+the mod root with Git and Python 3.14 or newer. It reads
+`Tests/Release/release.toml` in the selected checkout. Keep release
+output in a new or empty directory outside the repository.
 
 ```bash
 python3 -I Tests/run.py release check

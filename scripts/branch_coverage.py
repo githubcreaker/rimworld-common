@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.14"
 # dependencies = ["coverage==7.18.0"]
 # ///
 """Measure the shared unit suite and report branch and line coverage separately."""

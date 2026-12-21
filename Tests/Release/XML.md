@@ -1,7 +1,8 @@
 # Checking a mod's XML
 
-Run the [pinned launcher](../../README.md#start-from-a-mod-checkout) from the mod root with Python 3.11
-or later. No game installation is needed. The command reads the mod folder
+Run the [pinned launcher](../../README.md#start-from-a-mod-checkout) from
+the mod root with Python 3.14 or later. The standalone checker has the same
+minimum. No game installation is needed. The command reads the mod folder
 and any version and translation settings from `Tests/Release/release.toml`.
 
 ```bash
@@ -16,7 +17,8 @@ inputs were invalid. Each diagnostic includes a path and a line number.
 The [release check](RELEASE.md#check) also runs these checks.
 
 Use the [workflow template](../CI/xml.yml) in the mod's
-`.github/workflows/xml.yml`. It checks out the exact common commit named
+`.github/workflows/xml.yml`. It runs on Ubuntu with Python 3.14 and the
+latest stable Python 3 release (`3.x`). Each job checks out the common commit named
 by `Tests/Release/common.sha256`, verifies the checksums, tests the shared
 checker and runs it in the mod checkout. It also validates the game profile
 and runs the mod's own tests in `Tests/Runner/`. Preserve any extra steps

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Check a mod's XML without the game. See XML.md for the rules.
 
-The shared dispatcher uses Python 3.11 or later and reads the mod and project
-paths from release.toml. The standalone script needs only Python 3.9 or later.
+Both commands require Python 3.14 or later. The shared dispatcher reads the
+mod and project paths from release.toml.
 
 From the repository's root:
 
@@ -1502,4 +1502,11 @@ def main(argv=None, *, translations_config=None):
 
 
 if __name__ == "__main__":
+    # This checker also runs as a single file outside the shared checkout.
+    if sys.version_info < (3, 14):  # noqa: UP036 - report an unsupported interpreter
+        print(
+            f"XML checks require Python 3.14 or later. Running {sys.version.split()[0]}.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     sys.exit(main())
