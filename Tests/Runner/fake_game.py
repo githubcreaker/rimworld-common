@@ -56,6 +56,8 @@ def fake():
             f.flush()
             time.sleep(30)
             return
+        for save in sorted(savedata.glob("Saves/*")):
+            print(prefix + f"found {save.name}: {save.read_text()}", file=f)
         print(start + f" {field}={dll}", file=f)
         if mode == "hang":
             f.flush()
@@ -81,6 +83,13 @@ def fake():
         print(prefix + ("TEST smoke PASS: ok" if alt else "PASS smoke"), file=f)
         following = args.get(tag.lower() + "next")
         suffix = f" run={run_id}" if following else ""
+        if mode == "first-skip" and following:
+            print(
+                prefix + f"RESULT SKIP scenario={scenario}{suffix} : needs a DLC",
+                file=f,
+            )
+            print(prefix + f"BATCH END run={run_id}", file=f)
+            return
         if mode == "first-fail" and following:
             # As TestBatch ends the batch when the first scenario fails.
             print(prefix + "FAIL smoke: broken", file=f)

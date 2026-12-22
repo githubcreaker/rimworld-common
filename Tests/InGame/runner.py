@@ -1,5 +1,6 @@
 """Build, stage and run a series of game launches, then record their results."""
 
+import contextlib
 import json
 import os
 import secrets
@@ -12,6 +13,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import batch
+import bootstrap
 import logs
 import release
 import session
@@ -104,15 +106,13 @@ def wait_game(process, timeout, measure):
 
 def stop(process, measure):
     if not wait_game(process, 0, measure):
-        try:
+        # macOS refuses to signal a group whose processes have all exited.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
         if not wait_game(process, 5, measure):
-            try:
+            # It may exit between the wait and the signal. Still reap it.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # Exited between the wait and the signal. Still reap it.
             require(wait_game(process, 5, measure), "RimWorld did not stop")
 
 
@@ -215,13 +215,16 @@ def play(run, launch, following=None):
                         break
         finally:
             with workshop.shielded():
-                if process is not None:
-                    stop(process, measure)
-                if pair:
-                    pair.save(log)
+                try:
+                    if process is not None:
+                        stop(process, measure)
+                finally:
+                    # Keep the log of an interrupted scenario too.
+                    if pair:
+                        pair.save(log)
+                    elif process is not None:
+                        launch.log.write_text(player_log(log), encoding="utf-8")
     text = player_log(log)
-    if not pair:
-        launch.log.write_text(text, encoding="utf-8")
     for line in text.splitlines():
         message = line.partition(f"[{run.tag}] ")[2]
         if message.startswith(
@@ -282,6 +285,53 @@ def write_list(path, listed, changed):
 
 def absent_dlcs(run, launch):
     return [d for d in launch.dlcs if not (run.place.app / "Data" / d).is_dir()]
+
+
+def saved_files(run):
+    """The files a launch starts with: each one's contents, or a link's target."""
+    return {
+        path: os.readlink(path) if path.is_symlink() else path.read_bytes()
+        for path in run.savedata.rglob("*")
+        if path.is_symlink() or path.is_file()
+    }
+
+
+def restore_files(run, files):
+    now = saved_files(run)
+    for path in now:
+        if now[path] != files.get(path):
+            path.unlink()  # never write through a link
+    for path, data in files.items():
+        if now.get(path) != data:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, str):
+                path.symlink_to(data)
+            else:
+                path.write_bytes(data)
+
+
+def prepare_pair(run, phases):
+    """Run both `before` hooks, each from the files configure() left, as in separate processes.
+
+    Return what they changed if the two can't share a process, or "".
+    """
+    options = [(list(p.args), p.measure) for p in phases]
+    start = saved_files(run)
+    files = []
+    for phase in phases:
+        restore_files(run, start)
+        run.call("before", run, phase)
+        files.append(saved_files(run))
+    restore_files(run, files[0])
+    changed = ""
+    if options != [(p.args, p.measure) for p in phases]:
+        # Only the first scenario's options reach a shared process.
+        changed = "launch options"
+    elif files[0] != files[1]:
+        changed = "save data"
+    # The hook runs again if the second gets a process of its own.
+    phases[1].args, phases[1].measure = options[1]
+    return changed
 
 
 def package_ok(run):
@@ -405,15 +455,13 @@ def launch_sequence(run, table, summary):
             return 1
         launch.out.mkdir(exist_ok=True)
         configure(run, launch, snapshots)
-        options = [(list(phase.args), phase.measure) for phase in phases]
-        for phase in phases:
-            run.call("before", run, phase)
         todo = [phases]
         fallback = False
-        if len(phases) == 2 and options != [(p.args, p.measure) for p in phases]:
-            # Only the first scenario's options reach a shared process.
+        if len(phases) == 1:
+            run.call("before", run, launch)
+        elif "before" in run.hooks and (changed := prepare_pair(run, phases)):
             say(
-                f"A hook changed the launch options of {launch.name} or {phases[1].name}, so each runs in a separate process"
+                f"A hook changed the {changed} of {launch.name} or {phases[1].name}, so each runs in a separate process"
             )
             todo = [phases[:1], phases[1:]]
         while todo:
@@ -428,9 +476,13 @@ def launch_sequence(run, table, summary):
                     )
                     return 1
                 configure(run, together[0], snapshots)
+                run.call("before", run, together[0])
                 if fallback:
+                    how = "failed"
+                    if previous[launch.name] == "SKIPPED":
+                        how = "was skipped"
                     say(
-                        f"Running {together[0].name} in a separate process, as {launch.name} failed"
+                        f"Running {together[0].name} in a separate process, as {launch.name} {how}"
                     )
             for phase in together:
                 say(f"Running {config} {phase.name}")
@@ -576,13 +628,13 @@ def execute(run):
 
 def main(argv):
     def stop_run(signum, _frame):
-        raise workshop.Stopped(signum)
+        raise bootstrap.Stopped(signum)
 
-    old = {sig: signal.signal(sig, stop_run) for sig in workshop.STOPPING}
+    old = {sig: signal.signal(sig, stop_run) for sig in bootstrap.heeded()}
     try:
         return execute(Run(workshop.project(Path.cwd()), argv))
     except KeyboardInterrupt as e:
-        return 128 + (e.args[0] if isinstance(e, workshop.Stopped) else signal.SIGINT)
+        return bootstrap.stop_code(e)
     finally:
         for sig, handler in old.items():
             signal.signal(sig, handler)

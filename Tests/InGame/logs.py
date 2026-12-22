@@ -147,26 +147,39 @@ def inspect(run, launch, text, run_id, *, startup_mods=None):
     elif not result.startswith("PASS "):
         problems.append("RESULT " + result)
     if alternate:
-        tests = re.findall(tag + r"TEST ([^\r\n]+?) (PASS|FAIL|SKIP): ", text)
-        checks = sum(status == "PASS" for _, status in tests)
-        skips = [name for name, status in tests if status == "SKIP"]
-        problems += [
-            f"failed check: {name}" for name, status in tests if status == "FAIL"
-        ]
+        checks = 0
+        skips = []
+        for line in re.findall(tag + r"TEST\b([^\r\n]*)", text):
+            test = re.match(r" (\S.*?) (PASS|FAIL|SKIP):(?: |$)", line)
+            if not test:
+                # It may be a failure, so it can't be left out of the verdict.
+                problems.append(f"unreadable check: TEST{line}")
+            elif test[2] == "FAIL":
+                problems.append(f"failed check: {test[1]}")
+            elif test[2] == "SKIP":
+                skips.append(test[1])
+            else:
+                checks += 1
+        # The reason after the totals can hold any text.
+        totals = result.partition(" : ")[0]
     else:
         count = re.search(r" checks=([0-9]+)\b", result)
         checks = int(count[1]) if count else 0
         skips = re.findall(tag + r"SKIP ([^:\r\n]+):", text)
+        totals = result
         if result.startswith("PASS "):
-            # The checks format has individual FAIL lines and optional totals.
-            # A summary must not overrule either kind of failure evidence.
+            # The checks format has individual FAIL lines.
             problems += [
                 f"failed check: {name}"
                 for name in re.findall(tag + r"FAIL ([^\r\n]+)", text)
             ]
-            for field, value in re.findall(r" (failed|errors)=(\S+)", result):
-                if value != "0":
-                    problems.append(f"RESULT PASS with {field}={value}")
+    if result.startswith("PASS "):
+        # A summary must not overrule its own totals, which are optional.
+        problems += [
+            f"RESULT PASS with {field}={value}"
+            for field, value in re.findall(r" (failed|errors)=(\S+)", totals)
+            if value != "0"
+        ]
     if result.startswith("PASS ") and not checks:
         problems.append("no checks ran")
     early, records = errors(

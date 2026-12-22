@@ -120,8 +120,10 @@ python3 -I Tests/run.py game --help
 | `release qualify --out DIR` | Rebuilds and compares the DLL, creates and extracts a deterministic ZIP, then runs the configured groups against the extracted package. The shared runner batches eligible pairs by default. Use `--standalone` for separate processes. |
 | `release verify --report FILE [--staging DIR]` | Compares a qualified report, annotated tag, source, download and optional upload folder. Publishing stays manual. |
 
-**Deploy mirrors files.** It removes stale files in the selected destination.
+**Deploy mirrors files.** It removes stale files and folders in the selected
+destination, including those whose names changed only in their capitals.
 It can copy a Workshop ID back into the mod when the destination has one.
+It refuses a destination that holds a Git checkout.
 Use `test-deploy` for a rehearsal. The shared command imports
 [RimWorld.targets](Tests/Deploy/RimWorld.targets) for its own MSBuild invocation.
 Existing IDE builds and deploy targets keep their current behavior.

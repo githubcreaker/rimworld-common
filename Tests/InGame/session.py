@@ -42,16 +42,24 @@ def owned(path, tag):
 
 
 def reset_owned(path, tag):
+    """Empty the folder, or make it. Its marker is never deleted, so the next run
+    still accepts a folder that was only partly emptied."""
+    markers = list(markers_for(path, tag))
     if exists(path):
         require(
             owned(path, tag),
             f"Refusing to replace {path}: missing ownership marker or symlink. Use another --work folder",
         )
-        shutil.rmtree(path)
-    path.mkdir()
+        for child in list(path.iterdir()):
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            elif child not in markers or child.is_symlink():
+                child.unlink()
     # Preserve compatibility when alternating between the shared and shell runners.
-    for marker in markers_for(path, tag):
-        marker.touch()
+    with workshop.shielded():
+        path.mkdir(exist_ok=True)
+        for marker in markers:
+            marker.touch()
 
 
 def batch_index(folder):
@@ -291,7 +299,11 @@ def prepare_results(run):
     """Preserve the other configurations and accept a legacy runner's work folder."""
     results = run.results
     if exists(run.savedata):
-        require(owned(run.savedata, run.tag), f"Unknown save data at {run.savedata}")
+        require(
+            owned(run.savedata, run.tag),
+            f"Unknown save data at {run.savedata}: missing ownership marker or symlink. "
+            "Delete it if it's an old run's, or use another --work folder",
+        )
     if exists(results):
         require(
             results.is_dir() and not results.is_symlink(),
@@ -434,7 +446,9 @@ def build(run):
         "Wrong mod package",
     )
     if run.args.package:
-        run.inventory = run.args.inventory.read_text(encoding="utf-8")
+        run.inventory = release.decoded(
+            run.args.inventory.read_bytes(), run.args.inventory
+        )
         release.parse_inventory(run.inventory)
         require(
             release.folder_inventory(run.args.package) == run.inventory,
@@ -447,7 +461,7 @@ def build(run):
     referenced = {
         project
         for project in projects
-        for ref in ET.parse(project).findall(".//{*}ProjectReference")
+        for ref in project_xml(project).findall(".//{*}ProjectReference")
         if (include := ref.get("Include"))
         and (project.parent / include.replace("\\", "/")).resolve()
         == (run.proj.root / config.build.project).resolve()
@@ -513,12 +527,19 @@ def legacy_guard(path):
                 # The shell runner uses `mkdir` without taking our directory lock.
                 # Exclusive creation must never replace a competing lock.
                 try:
-                    with path.open("xb") as guard:
-                        guard.write(marker)
+                    guard = path.open("xb")
                 except FileExistsError:
                     raise Failure(f"Another runner acquired {path}") from None
+                try:
+                    with guard:
+                        guard.write(marker)
+                except OSError:
+                    path.unlink()  # A full disk can stop the write.
+                    raise
+    # The shell runners create directories, so an empty file is also a stale
+    # guard, left by a full disk or a power failure.
     require(
-        not path.is_symlink() and path.is_file() and path.read_bytes() == marker,
+        not path.is_symlink() and path.is_file() and path.read_bytes() in (marker, b""),
         f"Unfinished run at {path}. Restore it with the original runner first",
     )
     owned = recovery.identity(path)
@@ -527,6 +548,17 @@ def legacy_guard(path):
     finally:
         if exists(path) and recovery.identity(path) == owned:
             path.unlink()
+
+
+def project_xml(path):
+    try:
+        return ET.parse(path)
+    except (ET.ParseError, LookupError, ValueError) as e:
+        raise Failure(f"{path} isn't valid XML: {e}") from None
+
+
+def game_closed():
+    require(not workshop.game_running(), "RimWorld is running. Quit it before testing")
 
 
 @contextmanager
@@ -573,9 +605,7 @@ def locked(run):
             require(
                 not exists(lock), f"Old runner lock at {lock}. Check its owner file"
             )
-        require(
-            not workshop.game_running(), "RimWorld is running. Quit it before testing"
-        )
+        game_closed()
         if exists(recovery.location(run)):
             say(f"Restoring interrupted run from {recovery.location(run)}")
             with workshop.shielded():
@@ -599,6 +629,8 @@ def staged(run):
     ids = {
         run.proj.config.package_id.lower(),
         *(pid.lower() for pid, _ in run.remote.values()),
+        # A harness installed for debugging would load in place of the staged one.
+        *(package_id(folder).lower() for folder in run.local.values()),
     }
     move = [
         p
@@ -626,6 +658,8 @@ def staged(run):
                 if source == folder.resolve():
                     sources[name] = parked / folder.name
     names = (*run.local, *run.copies, *run.remote)
+    # It may have started during the build. Nothing has moved yet.
+    game_closed()
     root = recovery.start(run, move, names)
     try:
         for path in move:
@@ -657,7 +691,7 @@ def staged(run):
                 (target / "Assemblies").mkdir()
                 for project in projects:
                     assembly = (
-                        ET.parse(project).findtext(".//AssemblyName") or project.stem
+                        project_xml(project).findtext(".//AssemblyName") or project.stem
                     )
                     shutil.copy2(
                         input_file(folder, f"bin/{assembly}.dll"), target / "Assemblies"

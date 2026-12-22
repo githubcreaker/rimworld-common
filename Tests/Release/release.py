@@ -5,9 +5,9 @@ how, and how to use it in another mod's repository: the mod's own settings are i
 From the repository root, with Python 3.14 or later and nothing to install:
 
     python3 -I Tests/run.py release check [--development] [--commit REV | --worktree]
-    python3 -I Tests/run.py release qualify --out DIR [--commit REV | --worktree] [--only GROUP ...] [--no-game]
-        [--workshop DIR]
-    python3 -I Tests/run.py release verify --report DIR/release-report.json
+    python3 -I Tests/run.py release qualify --out DIR [--commit REV | --worktree] [--only GROUP ...] [--standalone]
+        [--no-game] [--workshop DIR]
+    python3 -I Tests/run.py release verify --report DIR/release-report.json [--staging DIR]
     python3 -m unittest discover -s <this folder>      (this tool's own tests)
 
 check reads a commit, HEAD unless --commit names another, in a clone made for it, so edits not committed play no part:
@@ -19,19 +19,21 @@ an annotated version tag on an earlier commit in the same history.
 qualify checks the same in a clone in DIR, then builds the DLL again and compares it with the committed one, makes the
 download, <package>-<version>.zip, checks it, extracts it, and runs the mod's in-game tests on that extracted copy,
 once for each group of tests release.toml lists. DIR/release-report.json says what ran and whether the download may be
-published.
+published. With --standalone the shared runner starts each scenario in a process of its own.
 
 verify checks a qualified download again without building or testing: the tag, the report, the ZIP and its checksum,
-and the files of the tagged commit.
+and the files of the tagged commit. With --staging it also checks the folder to upload to the Steam Workshop.
 
 Nothing here tags, pushes or uploads: publishing stays a separate step, done by hand.
 """
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import io
 import json
+import ntpath
 import os
 import platform
 import re
@@ -53,6 +55,7 @@ sys.path.insert(0, str(HERE))
 import bootstrap
 
 bootstrap.require_python()
+bootstrap.leave_git_hook()
 import tomllib
 
 import xmlcheck
@@ -157,6 +160,14 @@ def say(text=""):
     print(text, flush=True)
 
 
+def decoded(data, name):
+    """A text file's contents; fails, naming the file, where it isn't UTF-8."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise Failure(f"{name}: invalid UTF-8 at byte {e.start}") from None
+
+
 def run(args, cwd, env=None, check=True):
     """Runs a command and returns what it printed, stdout and stderr together."""
     done = subprocess.run(
@@ -166,7 +177,8 @@ def run(args, cwd, env=None, check=True):
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if check and done.returncode != 0:
         raise Failure(
@@ -181,7 +193,7 @@ def git(repo, *args):
     )
     if done.returncode != 0:
         raise Failure(
-            f"git {' '.join(args)} exited with {done.returncode}: {done.stderr.decode().strip()}"
+            f"git {' '.join(args)} exited with {done.returncode}: {done.stderr.decode(errors='replace').strip()}"
         )
     return done.stdout
 
@@ -699,7 +711,7 @@ def read_config(source_dir):
         raise Failure(
             f"there is no {SETTINGS}; RELEASE.md, beside release.py, says what it holds"
         )
-    return load_config(path.read_text(encoding="utf-8"), SETTINGS)
+    return load_config(decoded(path.read_bytes(), SETTINGS), SETTINGS)
 
 
 # ----- The source
@@ -805,9 +817,14 @@ def package_files(files):
 
 
 def parse_xml(data):
-    """The root element, or None for a file that isn't well-formed: the XML check reports that."""
+    """The root element, or None for a file that isn't well-formed: the XML check reports that. The text is read as
+    the game reads it, by its byte-order mark or else as UTF-8, whatever encoding it declares: other authors' mods
+    declare some that Python's parser doesn't take, such as gb2312."""
+    codec = next(
+        (name for bom, name in xmlcheck.BOMS if data.startswith(bom)), "utf-8-sig"
+    )
     try:
-        return ET.fromstring(data)
+        return ET.fromstring(data.decode(codec, errors="replace"))
     except ET.ParseError:
         return None
 
@@ -1068,7 +1085,7 @@ def evaluated_version(project, source_dir):
     try:
         done = subprocess.run(
             ["dotnet", "msbuild", project, "-nologo", "-p:Configuration=Release", *(f"-getProperty:{n}" for n in names)],
-            check=False, cwd=source_dir, env=env, capture_output=True, text=True,
+            check=False, cwd=source_dir, env=env, capture_output=True, encoding="utf-8", errors="replace",
         )  # fmt: skip
     except FileNotFoundError:
         return "(the .NET SDK isn't installed)"
@@ -1247,41 +1264,135 @@ def workshop_problems(config, content, where):
 
 
 # Keep quoted strings intact so that, for example, a URL doesn't start a
-# comment. The literal second argument of Scribe_*.Look is a save field.
-# Keys passed to helpers, returned from switches or held in arrays still count.
-CS_TOKEN = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])*'"""
-    r'|\bScribe_\w+\s*\.\s*Look\s*\(\s*ref\s+[\w.]+\s*,\s*"[\w.]+"(?=\s*[,)])'
-    r'|@"(?P<verbatim>(?:""|[^"])*)"|"(?P<literal>(?:\\.|[^"\\])*)"',
-    re.DOTALL,
+# comment. An apostrophe in a #region's name doesn't start a character. The
+# literal second argument of Scribe_*.Look is a save field. Keys passed to
+# helpers, returned from switches or held in arrays still count.
+CS_TOKENS = (
+    r"""//[^\n]*|/\*.*?\*/|'(?:\\[^\n]|[^'\\\n])*'"""
+    r"|^[ \t]*\#[ \t]*(?:region|endregion|error|warning|pragma|line)\b[^\n]*"
+    r"|\bScribe_\w+\s*\.\s*Look\s*(?:<[\w\s.,<>?\[\]]*>\s*)?"
+    r'\(\s*ref\s+(?:[\w.]|\[[^\]"]*\])+\s*,\s*"[\w.]+"(?=\s*[,)])'
+    r'|(?P<interpolated>\$@"|@\$"|\$+"{3,}|\$")'
+    r'|@"(?P<verbatim>(?:""|[^"])*)"'
+    r'|(?P<quotes>"{3,})(?P<raw>.*?)(?P=quotes)(?!")'
+    r'|"(?P<literal>(?:\\[^\n]|[^"\\\n])*)"'
 )
+CS_CODE = re.compile(CS_TOKENS, re.DOTALL | re.MULTILINE)
+# In a hole of an interpolated string, brackets say where it ends.
+CS_HOLE = re.compile(CS_TOKENS + r"|(?P<bracket>[()\[\]{}:])", re.DOTALL | re.MULTILINE)
+
+
+def cs_strings(text, at=0, hole=0):
+    """Each string in C# code, as written, but one with holes: those are code, whose strings count instead, as in
+    $"{"Key".Translate()}: {n}". hole is the number of braces that close the hole being read, or 0 for a whole file.
+    Returns where a hole ends."""
+    depth = 0
+    while token := (CS_HOLE if hole else CS_CODE).search(text, at):
+        at, kind = token.end(), token.lastgroup
+        if kind == "interpolated":
+            at = yield from cs_interpolated(text, at, token[0])
+        elif kind == "bracket":
+            if token[0] in "([{":
+                depth += 1
+            elif not depth:
+                # The closing brace, or the colon before a format.
+                end = text.find("}" * hole, token.start())
+                return len(text) if end < 0 else end + hole
+            elif token[0] != ":":
+                depth -= 1
+        elif kind:
+            yield token[kind]
+    return len(text)
+
+
+def cs_interpolated(text, at, opening):
+    """The strings of one interpolated string, read from after its opening quotes. Returns where it ends."""
+    start, holes = at, False
+    quotes, braces = opening.count('"'), 1
+    if quotes > 1:
+        # In a raw string, a hole takes as many braces as there are dollar signs.
+        braces = opening.count("$")
+        part = re.compile(rf'(?P<hole>\{{{{{braces},}})|(?P<end>"{{{quotes},}})')
+    elif "@" in opening:
+        part = re.compile(r'""|\{\{|(?P<hole>\{)|(?P<end>")')
+    else:
+        part = re.compile(r'\\[^\n]|\{\{|(?P<hole>\{)|(?P<end>["\n])')
+    while found := part.search(text, at):
+        at = found.end()
+        if found["hole"]:
+            holes = True
+            at = yield from cs_strings(text, at, braces)
+        elif found["end"]:
+            if not holes:
+                yield text[start : found.start()]
+            return at
+    return len(text)
+
+
+def english_keys(files, version=None):
+    """The keys with English text, whatever other mods are active: those in the folders the game always loads for a
+    version, where a file in an earlier folder replaces one at the same path in a later, or with no version, in all."""
+    keyed = "Languages/English/Keyed/"
+    chosen = {}
+    if version is None:
+        chosen = {path: path for path in files if f"/{keyed}" in f"/{path}"}
+    else:
+        for folder in loaded_folders(files, version):
+            top = f"{folder}/{keyed}" if folder else keyed
+            for path in files:
+                name = path.removeprefix(top)
+                if path.startswith(top) and name not in chosen:
+                    chosen[name] = path
+    return {
+        entry.tag
+        for path in chosen.values()
+        if path.lower().endswith(".xml")
+        and (root := parse_xml(files[path][1])) is not None
+        for entry in root
+    }
 
 
 def language_problems(config, files, sources):
-    """Every key the code names, with the prefix release.toml gives, has its English text. The XML check has the
-    rest: each language file's keys, and each translation's keys and arguments against English's."""
+    """Every key the code names, with the prefix release.toml gives, has its English text, in each version of the game
+    that loads the DLL built from it. The XML check has the rest: each language file's keys, and each translation's
+    keys and arguments against English's."""
     if config.translations is None:
         return []
-    english = set()
-    for path, (_, content) in files.items():
-        if (
-            "/Languages/English/Keyed/" in "/" + path
-            and (root := parse_xml(content)) is not None
-        ):
-            english |= {entry.tag for entry in root}
     key = re.compile(
         rf"{re.escape(config.translations.key_prefix)}[A-Za-z0-9_.]*[A-Za-z0-9_]"
     )
     used = {
         value
         for text in sources.values()
-        for token in CS_TOKEN.finditer(text)
-        if (value := token["literal"] or token["verbatim"]) and key.fullmatch(value)
+        for value in cs_strings(text)
+        if key.fullmatch(value)
     }
-    return [
-        f"{found}, which the code names, has no English text"
-        for found in sorted(used - english)
-    ]
+    about = parse_xml(files.get("About/About.xml", (None, b""))[1])
+    versions = declared(about, "supportedVersions") if about is not None else []
+    if config.build:
+        # A version can keep an older DLL, of code that isn't here now.
+        dll = config.build.dll
+        versions = [
+            v
+            for v in versions
+            if any(
+                dll.startswith(f"{f}/Assemblies/" if f else "Assemblies/")
+                for f in loaded_folders(files, v)
+            )
+        ] or versions
+    english = {v: english_keys(files, v) for v in versions}
+    anywhere = english_keys(files)
+    problems = []
+    for found in sorted(used):
+        lacking = [v for v in versions if found not in english[v]]
+        if found not in anywhere:
+            problems.append(f"{found}, which the code names, has no English text")
+        elif lacking:
+            problems.append(
+                f"{found}, which the code names, has no English text in the folders the game always loads for"
+                f" {', '.join(lacking)}"
+            )
+    return problems
 
 
 def inside(base, relative):
@@ -1387,10 +1498,30 @@ def pin_problems(source):
     return []
 
 
+def skip_problems(config):
+    """The mods tests.skips names that no launch loads. A misspelled one would excuse its check in every launch.
+
+    These settings still load, since `workshop remove` can take a mod out of its last group."""
+    tests = config.tests
+    if tests is None:
+        return []
+    known = {config.package_id.lower(), *tests.runner_mods, *dependencies(config)}
+    known |= {m.package_id.lower() for m in tests.base_mods}
+    known |= {m.package_id.lower() for g in tests.groups for m in g.mods}
+    known |= {f"ludeon.rimworld.{e.lower()}" for c in tests.configs.values() for e in c}
+    return [
+        f"tests.skips.{check!r} in {config.where} names {m}, which no launch loads: correct the package ID, or list it"
+        " in tests.runner_mods if only local runs load it"
+        for check, mods in tests.mod_skips.items()
+        for m in mods
+        if m not in known
+    ]
+
+
 def check_source(config, source, root, need_tag, *, development=False):
     """Every check that needs no build and no game. Returns the version and the problems."""
     files = mod_files(source.dir, source.commit, config.folder)
-    problems = checkout_problems(config, source, files)
+    problems = checkout_problems(config, source, files) + skip_problems(config)
     # Only pass existing inputs to `xmlcheck` and MSBuild. The metadata
     # check reports a missing About.xml from the committed file list.
     version_files = []
@@ -1481,6 +1612,8 @@ def build_problems(config, source, command, log):
         done = run(command, source.dir, check=False)
     except FileNotFoundError:
         return [f"{command[0]} isn't installed, which the build needs"]
+    except OSError as e:
+        return [f"{command[0]}, which the build needs, can't be run: {e.strerror}"]
     Path(log).write_text(done.stdout, encoding="utf-8")
     if done.returncode != 0:
         problems.append(
@@ -1556,6 +1689,9 @@ def path_problem(path):
         return "a path with an empty, . or .. part"
     if any(ord(c) < 32 or ord(c) == 127 for c in path):
         return "a control character in the path"
+    if refused := [part for part in path.split("/") if ntpath.isreserved(part)]:
+        # As a?.xml, aux.xml or a name that ends in a dot or space.
+        return f"Windows can't have a file or folder named {refused[0]!r}"
     return None
 
 
@@ -1666,6 +1802,40 @@ def folder_files(folder):
 def folder_inventory(folder):
     """The inventory of a folder's files, as `inventory_text` gives it; fails on a link or anything but a file."""
     return inventory_text(folder_files(folder))
+
+
+def folder_sum(folder):
+    """A mod folder's SHA-256: of a list of its files, each with its own SHA-256, in the order of their paths, as
+    `find -L . -type f | sort | xargs shasum -a 256 | shasum -a 256` gives it. Links are followed, as the copies a
+    runner makes follow them. About/PublishedFileId.txt, which the copies leave out, and the .DS_Store files Finder adds
+    don't count."""
+    folder = os.fspath(folder)
+    paths = []
+    for top, _, names in os.walk(folder, followlinks=True):
+        for name in names:
+            full = os.path.join(top, name)
+            path = "./" + os.path.relpath(full, folder).replace(os.sep, "/")
+            if (
+                name == ".DS_Store"
+                or path == "./About/PublishedFileId.txt"
+                or not os.path.isfile(full)
+            ):
+                continue
+            paths.append((os.fsencode(path), full))
+    listing = hashlib.sha256()
+    for encoded, full in sorted(paths):
+        digest = hashlib.sha256()
+        with open(full, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        line = digest.hexdigest().encode() + b"  "
+        # `shasum` marks a name with a backslash or a line break, and escapes both.
+        if b"\\" in encoded or b"\n" in encoded:
+            line = b"\\" + line + encoded.replace(b"\\", b"\\\\").replace(b"\n", b"\\n")
+        else:
+            line += encoded
+        listing.update(line + b"\n")
+    return listing.hexdigest()
 
 
 def folder_problems(config, folder, inventory, where, workshop):
@@ -1943,7 +2113,7 @@ def group_mods(group, workshop):
         found.append(
             {"workshop_id": mod.workshop_id, "package_id": package_id, "name": (root.findtext("name") or "").strip(),
              "version": (root.findtext("modVersion") or "").strip() or None, "folder": str(folder),
-             "files_sha256": sha256(folder_inventory(folder).encode())}
+             "files_sha256": folder_sum(folder)}
         )  # fmt: skip
     return found, problems
 
@@ -2152,152 +2322,183 @@ def command_qualify(args):
             say("  " + item)
         return 0
 
-    say("\n=== Checks")
-    found = pin_problems(source)
-    version, more = check_source(config, source, root, need_tag=False)
-    found += more
-    problems += found
-    report_problems(found)
-    if problems:
-        return finish("the checks failed, so nothing was built or packaged")
-    tag = config.tag_for(version)
-    report.update(
-        version=version, tag=tag, tag_exists=tagged_commit(root, tag) is not None, workshop_id=config.workshop_id
-    )  # fmt: skip
-
-    if config.build:
-        say("\n=== Build")
-        found = build_problems(
-            config, source, build_command(config, rimworld, harmony), out / "build.txt"
+    def test_group(group, entry, package, env, stopped_in):
+        """Runs one group's tests, and notes in its entry what they did and every problem."""
+        found = entry["problems"]
+        entry["mods"], more = group_mods(group, workshop)
+        found += more
+        if stopped_in is not None:
+            found.append(
+                f"{group.name}: not run, as the test runner couldn't run {stopped_in}'s tests"
+            )
+        if found:
+            return
+        entry["exit"], results = run_group(
+            tests,
+            source,
+            group,
+            entry["mods"],
+            out,
+            package,
+            out / INVENTORY,
+            env,
+            args.standalone,
         )
-        problems += found
+        if entry["exit"] in bootstrap.STOP_CODES:
+            raise bootstrap.Stopped(entry["exit"] - 128)
+        ran.append(group.name)
+        if entry["exit"] is None:
+            found.append(
+                f"{group.name}: the test runner, {tests.runner[0]}, wasn't found"
+            )
+        elif entry["exit"] == 2:
+            found.append(
+                f"{group.name}: the test runner exited with 2, as it couldn't run the tests"
+            )
+        elif entry["exit"] != 0:
+            found.append(f"{group.name}: the test runner exited with {entry['exit']}")
+        entry["runs"], entry["skips"], more = outcome_problems(
+            tests, group, results, config.package_id, dependencies(config)
+        )
+        found += more
+        if tests.runner == SHARED_RUNNER and (
+            entry["exit"] == 0 or (results / "processes.json").exists()
+        ):
+            try:
+                entry.update(
+                    process_summary(results, entry["process_mode"], entry["runs"])
+                )
+            except Failure as error:
+                found.append(f"{group.name}: {error}")
+        for mod in entry["mods"]:
+            if folder_sum(mod["folder"]) != mod["files_sha256"]:
+                found.append(
+                    f"{group.name}: {mod['name']} changed on disk during the run, as Steam updates it"
+                )
+
+    def stages():
+        say("\n=== Checks")
+        found = pin_problems(source)
+        version, more = check_source(config, source, root, need_tag=False)
+        found += more
+        problems.extend(found)
         report_problems(found)
         if problems:
-            return finish("the build failed, so nothing was packaged")
+            return finish("the checks failed, so nothing was built or packaged")
+        tag = config.tag_for(version)
+        report.update(
+            version=version, tag=tag, tag_exists=tagged_commit(root, tag) is not None, workshop_id=config.workshop_id
+        )  # fmt: skip
 
-    say("\n=== Download")
-    files = package_files(mod_files(source.dir, source.commit, config.folder))
-    data = make_zip(files, config.package)
-    if make_zip(dict(reversed(list(files.items()))), config.package) != data:
-        problems.append("two builds of the ZIP from the same files differ")
-    inventory = inventory_text(files)
-    name = f"{config.package}-{version}.zip"
-    (out / name).write_bytes(data)
-    (out / f"{name}.sha256").write_text(f"{sha256(data)}  {name}\n", encoding="utf-8")
-    (out / INVENTORY).write_text(inventory, encoding="utf-8")
-    found = zip_problems(data, parse_inventory(inventory), config.package)
-    package = out / "extracted" / config.package
-    if not found:
-        extract(data, out / "extracted")
-        if folder_inventory(package) != inventory:
-            found.append("the files extracted from the ZIP aren't those inventoried")
-    problems += found
-    report_problems(found)
-    report["package"] = {
-        "top": config.package,
-        "zip": name,
-        "zip_sha256": sha256(data),
-        "inventory": INVENTORY,
-        "inventory_sha256": sha256(inventory.encode()),
-        "files": [
-            {"path": p, "size": len(files[p]), "sha256": sha256(files[p])}
-            for p in sorted(files)
-        ],
-    }
-    say(f"{name}: {len(data)} bytes, {sha256(data)}")
-    if problems:
-        return finish("the download failed its checks, so it wasn't tested")
-
-    groups_run = {}
-    report["tests"] = groups_run if tests else None
-    if tests is None:
-        say(f"\n=== Tests: none in {config.where}")
-    elif args.no_game:
-        say("\n=== Tests: not run (--no-game)")
-    else:
-        env = dict(
-            os.environ,
-            RIMWORLD_DIR=str(rimworld),
-            HARMONY_DIR=str(harmony),
-            WORKSHOP_DIR=str(workshop),
-        )
-        # A runner that exits 2 couldn't run the tests, as when the game doesn't load the mods: those of the groups
-        # after it would fail the same way, so they aren't run.
-        stopped_in = None
-        for group in groups:
-            mods, found = group_mods(group, workshop)
-            if stopped_in is not None:
-                found.append(
-                    f"{group.name}: not run, as the test runner couldn't run {stopped_in}'s tests"
-                )
-            entry = {
-                "configs": list(group.configs),
-                "mods": mods,
-                "evidence": f"tests/{group.name}",
-            }
-            groups_run[group.name] = entry
-            if tests.runner == SHARED_RUNNER:
-                entry["process_mode"] = "standalone" if args.standalone else "batch"
-            if not found:
-                entry["exit"], results = run_group(
-                    tests,
-                    source,
-                    group,
-                    mods,
-                    out,
-                    package,
-                    out / INVENTORY,
-                    env,
-                    args.standalone,
-                )
-                if entry["exit"] in bootstrap.STOP_CODES:
-                    say(f"Stopped during test group {group.name}.")
-                    return entry["exit"]
-                if entry["exit"] is None:
-                    found.append(
-                        f"{group.name}: the test runner, {tests.runner[0]}, wasn't found"
-                    )
-                elif entry["exit"] == 2:
-                    stopped_in = group.name
-                    found.append(
-                        f"{group.name}: the test runner exited with 2, as it couldn't run the tests"
-                    )
-                elif entry["exit"] != 0:
-                    found.append(
-                        f"{group.name}: the test runner exited with {entry['exit']}"
-                    )
-                entry["runs"], entry["skips"], more = outcome_problems(
-                    tests, group, results, config.package_id, dependencies(config)
-                )
-                found += more
-                if tests.runner == SHARED_RUNNER and (
-                    entry["exit"] == 0 or (results / "processes.json").exists()
-                ):
-                    try:
-                        entry.update(
-                            process_summary(
-                                results, entry["process_mode"], entry["runs"]
-                            )
-                        )
-                    except Failure as error:
-                        found.append(f"{group.name}: {error}")
-                for mod in mods:
-                    if (
-                        sha256(folder_inventory(mod["folder"]).encode())
-                        != mod["files_sha256"]
-                    ):
-                        found.append(
-                            f"{group.name}: {mod['name']} changed on disk during the run, as Steam updates it"
-                        )
-                ran.append(group.name)
-            entry["problems"] = found
-            problems += found
-            report_problems(found)
-        if report["environment"] != game_environment(rimworld, harmony, root):
-            problems.append(
-                "the game, Harmony or the tools changed during the run, as Steam updates them"
+        if config.build:
+            say("\n=== Build")
+            found = build_problems(
+                config,
+                source,
+                build_command(config, rimworld, harmony),
+                out / "build.txt",
             )
-    return finish()
+            problems.extend(found)
+            report_problems(found)
+            if problems:
+                return finish("the build failed, so nothing was packaged")
+
+        say("\n=== Download")
+        files = package_files(mod_files(source.dir, source.commit, config.folder))
+        data = make_zip(files, config.package)
+        if make_zip(dict(reversed(list(files.items()))), config.package) != data:
+            problems.append("two builds of the ZIP from the same files differ")
+        inventory = inventory_text(files)
+        name = f"{config.package}-{version}.zip"
+        (out / name).write_bytes(data)
+        (out / f"{name}.sha256").write_text(
+            f"{sha256(data)}  {name}\n", encoding="utf-8"
+        )
+        (out / INVENTORY).write_text(inventory, encoding="utf-8")
+        found = zip_problems(data, parse_inventory(inventory), config.package)
+        package = out / "extracted" / config.package
+        if not found:
+            extract(data, out / "extracted")
+            if folder_inventory(package) != inventory:
+                found.append(
+                    "the files extracted from the ZIP aren't those inventoried"
+                )
+        problems.extend(found)
+        report_problems(found)
+        report["package"] = {
+            "top": config.package,
+            "zip": name,
+            "zip_sha256": sha256(data),
+            "inventory": INVENTORY,
+            "inventory_sha256": sha256(inventory.encode()),
+            "files": [
+                {"path": p, "size": len(files[p]), "sha256": sha256(files[p])}
+                for p in sorted(files)
+            ],
+        }
+        say(f"{name}: {len(data)} bytes, {sha256(data)}")
+        if problems:
+            return finish("the download failed its checks, so it wasn't tested")
+
+        groups_run = {}
+        report["tests"] = groups_run if tests else None
+        if tests is None:
+            say(f"\n=== Tests: none in {config.where}")
+        elif args.no_game:
+            say("\n=== Tests: not run (--no-game)")
+        else:
+            env = dict(
+                os.environ,
+                RIMWORLD_DIR=str(rimworld),
+                HARMONY_DIR=str(harmony),
+                WORKSHOP_DIR=str(workshop),
+            )
+            # A runner that exits 2 couldn't run the tests, as when the game doesn't load the mods: those of the groups
+            # after it would fail the same way, so they aren't run.
+            stopped_in = None
+            for group in groups:
+                entry = {
+                    "configs": list(group.configs),
+                    "mods": [],
+                    "evidence": f"tests/{group.name}",
+                }
+                groups_run[group.name] = entry
+                if tests.runner == SHARED_RUNNER:
+                    entry["process_mode"] = "standalone" if args.standalone else "batch"
+                found = entry["problems"] = []
+                try:
+                    test_group(group, entry, package, env, stopped_in)
+                except (Failure, OSError) as e:
+                    found.append(f"{group.name}: {e}")
+                except KeyboardInterrupt:
+                    found.append(f"{group.name}: stopped before its tests ended")
+                    problems.extend(found)
+                    with contextlib.suppress(OSError):  # The terminal may have closed.
+                        say(f"Stopped during test group {group.name}.")
+                    raise
+                if entry.get("exit") == 2:
+                    stopped_in = group.name
+                problems.extend(found)
+                report_problems(found)
+            if report["environment"] != game_environment(rimworld, harmony, root):
+                problems.append(
+                    "the game, Harmony or the tools changed during the run, as Steam updates them"
+                )
+        return finish()
+
+    # However it ends from here on, the report says so, and that the candidate can't be published.
+    try:
+        return stages()
+    except (Failure, OSError) as e:
+        problems.append(f"the run ended early: {e}")
+        report_problems(problems[-1:])
+        finish()
+        return 2
+    except KeyboardInterrupt:
+        problems.append("the run was stopped before it ended")
+        with contextlib.suppress(OSError):  # The terminal may have closed.
+            finish()
+        raise
 
 
 def dependencies(config):
@@ -2436,7 +2637,7 @@ def command_verify(args):
     problems += tag_problems(root, tag, commit, False, True)
     try:
         config = load_config(
-            git(root, "show", f"{commit}:{SETTINGS}").decode(), SETTINGS
+            decoded(git(root, "show", f"{commit}:{SETTINGS}"), SETTINGS), SETTINGS
         )
     except Failure as e:
         raise Failure(
@@ -2611,18 +2812,20 @@ def main(argv=None, *, launcher=None):
     )
     args = parser.parse_args(argv)
     try:
-        if launcher is not None:
-            status = launcher(args, argv)
-            if status is not None:
-                return status
-        return {
-            "check": command_check,
-            "qualify": command_qualify,
-            "verify": command_verify,
-        }[args.command](args)
-    except KeyboardInterrupt:
-        return 130
-    except Failure as e:
+        # SIGTERM and SIGHUP stop it as Ctrl-C does, removing its temporary folders.
+        with bootstrap.stopping():
+            if launcher is not None:
+                status = launcher(args, argv)
+                if status is not None:
+                    return status
+            return {
+                "check": command_check,
+                "qualify": command_qualify,
+                "verify": command_verify,
+            }[args.command](args)
+    except KeyboardInterrupt as stop:
+        return bootstrap.stop_code(stop)
+    except (Failure, OSError) as e:
         say(f"FAILED: {e}")
         return 2
 

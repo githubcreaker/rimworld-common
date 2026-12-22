@@ -9,6 +9,7 @@ import io
 import json
 import os
 import py_compile
+import re
 import runpy
 import shutil
 import signal
@@ -21,7 +22,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from pathlib import Path, PureWindowsPath
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(HERE / sub) for sub in ("Release", "InGame", "Runner")]
@@ -1040,6 +1041,89 @@ except KeyboardInterrupt:
             "cleanup complete", (fixture.out / "tests/first/run.txt").read_text()
         )
         self.assertFalse((fixture.out / "tests/second").exists())
+        report = json.loads((fixture.out / release.REPORT).read_text())
+        self.assertFalse(report["eligible"])
+        self.assertEqual(
+            report["problems"],
+            [
+                "first: stopped before its tests ended",
+                "the run was stopped before it ended",
+            ],
+        )
+
+    def test_a_launcher_stopped_while_it_clones_removes_the_clone(self):
+        fixture = SharedRelease(self.root, MINIMAL, {})
+        clones, ready = self.root / "clones", self.root / "ready"
+        clones.mkdir()
+        # Git is slow only for the launcher's temporary clone.
+        slow = self.root / "bin/git"
+        write(
+            slow,
+            "#!/bin/sh\n"
+            'case "$*" in *clone*"$TMPDIR"*) mkdir -p "$TMPDIR/partial"; touch "$PROBE/ready"; exec sleep 12;; esac\n'
+            f'exec "{shutil.which("git")}" "$@"\n',
+        )
+        slow.chmod(0o755)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                ready.unlink(missing_ok=True)
+                process = subprocess.Popen(
+                    [sys.executable, "-IB", "Tests/run.py", "xml"],
+                    cwd=fixture.repo,
+                    env=dict(
+                        os.environ,
+                        PATH=f"{slow.parent}:{os.environ['PATH']}",
+                        PROBE=str(self.root),
+                        TMPDIR=str(clones),
+                        GIT_ALLOW_PROTOCOL="file",
+                        RIMWORLD_COMMON_CACHE=str(fixture.cache),
+                    ),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                deadline = time.monotonic() + 30
+                while (
+                    not ready.exists()
+                    and process.poll() is None
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.02)
+                process.send_signal(sig)
+                output, _ = process.communicate(timeout=15)
+                self.assertTrue(ready.exists(), output)
+                self.assertEqual(process.returncode, 128 + sig, output)
+                self.assertNotIn("Traceback", output)
+                (clones / "partial").rmdir()
+                self.assertEqual(list(clones.iterdir()), [])
+
+    def test_a_stopped_check_removes_its_clones(self):
+        # Python can kill the linter before it cleans up. Only the check's own
+        # folders count here.
+        lint = """
+import os, time
+from pathlib import Path
+root = Path(os.environ["PROBE"])
+(root / "restored").touch()
+(root / "ready").touch()
+time.sleep(12)
+"""
+        fixture = SharedRelease(
+            self.root,
+            MINIMAL + '\n[release]\nlint = [["{python}", "Tests/probe.py"]]\n',
+            {"Tests/probe.py": lint.encode()},
+        )
+        clones = self.root / "clones"
+        clones.mkdir()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with (
+                self.subTest(sig=sig),
+                patch.dict(os.environ, TMPDIR=str(clones)),
+            ):
+                for name in ("ready", "restored"):
+                    (self.root / name).unlink(missing_ok=True)
+                self.interrupt(fixture.repo, sig, "release", "check")
+                self.assertEqual(list(clones.iterdir()), [])
 
     def test_ctrl_c_during_qualification_waits_for_the_current_group(self):
         self.interrupt_qualification(signal.SIGINT)
@@ -1365,6 +1449,48 @@ class Runner(RunnerFixture):
             with self.assertRaisesRegex(release.Failure, "last test group"):
                 workshop.remove_from_settings(workshop.project(self.repo), "1")
         self.assertEqual(settings.read_text(), text)
+
+    def test_validate_reports_a_skip_for_a_mod_no_launch_loads(self):
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        settings = self.repo / release.SETTINGS
+        extra = '[[tests.groups]]\nname = "extra"\nconfigs = ["core"]\nmods = [\n    { workshop_id = "1", package_id = "demo.extra", name = "Extra" },\n]\n'
+        skips = '[tests.skips]\n"the extra checks" = { mods = ["Demo.Extra"] }\n'
+        text = SETTINGS.replace("[[tests.groups]]", skips + "[[tests.groups]]") + extra
+        write(settings, text)
+        with contextlib.chdir(self.repo):
+            self.assertEqual(validate.main([]), 0)
+            # The rule can stay when the only group with its mod goes.
+            _, edited, _, removed = workshop.remove_from_settings(
+                workshop.project(self.repo), "1"
+            )
+            self.assertEqual(removed, ["extra"])
+            self.assertEqual(len(release.skip_problems(edited)), 1)
+            write(settings, text.replace("Demo.Extra", "Demo.Xtra"))
+            with self.assertRaisesRegex(
+                release.Failure, "names demo.xtra, which no launch loads"
+            ):
+                validate.main([])
+
+    def test_validate_reports_launches_that_would_share_a_log_file(self):
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        text = (
+            SETTINGS.replace('["save", "load"]', '["save", "dlc-save"]')
+            .replace('without_mod = ["load"]', "without_mod = []")
+            .replace("core = []", "core = []\ndefault = []\ncore-dlc = []")
+        )
+        write(self.profile, PROFILE.partition("[scenario.load]")[0])
+        with contextlib.chdir(self.repo):
+            write(self.repo / release.SETTINGS, text)
+            self.assertEqual(validate.main([]), 0)
+            write(
+                self.repo / release.SETTINGS,
+                text.replace('["core","all"]', '["core","core-dlc"]'),
+            )
+            with self.assertRaisesRegex(
+                release.Failure,
+                "core dlc-save and core-dlc save would share the log file core-dlc-save.log",
+            ):
+                validate.main([])
 
     def test_validate_detects_a_group_edit_that_keeps_the_item(self):
         write(self.repo / "Source/Demo.csproj", "<Project/>")
@@ -1728,6 +1854,22 @@ class Runner(RunnerFixture):
             self.assertRaisesRegex(release.Failure, "DLL built here"),
         ):
             session.build(run)
+
+    def test_a_harness_project_that_isn_t_xml_is_named(self):
+        project = self.repo / "Tests/InGame/Harness/Demo.csproj"
+        for text in (
+            "<Project>",
+            '<?xml version="1.0" encoding="nonsense"?><Project/>',
+        ):
+            write(project, text)
+            with (
+                self.subTest(text=text),
+                patch.object(session.subprocess, "call", return_value=0),
+                self.assertRaisesRegex(
+                    release.Failure, r"Demo\.csproj isn't valid XML"
+                ),
+            ):
+                session.build(self.prepare())
 
     def test_installed_dlcs_and_mod_flag_are_independent(self):
         (self.runplan.place.app / "Data/Biotech").mkdir()
@@ -2094,6 +2236,36 @@ def errors(launch, text, records):
             self.fail("replaced a concurrent guard")
         self.assertEqual(guard.read_bytes(), b"other")
 
+    def test_a_full_disk_leaves_no_guard_that_blocks_the_next_run(self):
+        guard = self.install / ".owtest-lock"
+        full = OSError(errno.ENOSPC, "No space left on device")
+        real = Path.open
+
+        def opened(path, mode="r", *args, **kwargs):
+            stream = real(path, mode, *args, **kwargs)
+            if mode != "xb":
+                return stream
+            stream.close()  # The empty file exists before the write fails.
+            broken = MagicMock()
+            broken.__enter__.return_value = broken
+            broken.__exit__.return_value = False
+            broken.write.side_effect = full
+            return broken
+
+        with (
+            patch.object(session.os, "link", side_effect=full),
+            patch.object(Path, "open", opened),
+            self.assertRaises(OSError) as caught,
+            session.legacy_guard(guard),
+        ):
+            self.fail("entered without a guard")
+        self.assertIs(caught.exception, full)
+        self.assertFalse(guard.exists())
+        guard.touch()  # Left by an earlier version or a power failure.
+        with session.legacy_guard(guard):
+            self.assertTrue(guard.is_file())
+        self.assertFalse(guard.exists())
+
     def test_pending_legacy_run_blocks_staging_and_releases_the_guards(self):
         pending = self.mods / ".srl-ingame-tests.pending"
         pending.mkdir()
@@ -2133,6 +2305,20 @@ def errors(launch, text, records):
             {p.name for p in self.mods.iterdir()}, {"Other", "Linked", "Existing"}
         )
         self.assertFalse(list(self.work.iterdir()))
+
+    def test_an_installed_copy_of_the_harness_moves_aside_for_the_run(self):
+        self.work.mkdir()
+        debug = self.mods / "MyDebugHarness"
+        make_mod(debug, "Demo.Harness")
+        write(debug / "Assemblies/old.dll", "stale")
+        with session.staged(self.runplan):
+            self.assertFalse(debug.exists())
+            self.assertEqual(
+                sorted(p.name for p in self.mods.iterdir()),
+                ["DETest_Demo", "DETest_Harness"],
+            )
+        self.assertEqual((debug / "Assemblies/old.dll").read_text(), "stale")
+        self.assertEqual([p.name for p in self.mods.iterdir()], [debug.name])
 
     def test_restore_conflict_preserves_both(self):
         self.work.mkdir()
@@ -2234,6 +2420,16 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
             patch.object(runner, "play", side_effect=play),
         ):
             return runner.execute(run)
+
+    def test_an_inventory_that_isn_t_utf8_is_named(self):
+        run = self.runplan
+        run.args.package = self.repo / "Mod"
+        run.args.inventory = self.root / "inventory"
+        run.args.inventory.write_bytes(b"M\xfcller")
+        with self.assertRaisesRegex(
+            release.Failure, "inventory: invalid UTF-8 at byte 1"
+        ):
+            session.build(run)
 
     def test_game_update_blocks_a_package_and_preserves_the_tested_game_version(self):
         dll = self.runplan.place.managed / "Assembly-CSharp.dll"
@@ -2703,6 +2899,99 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
         self.assertFalse(self.inspect(passed).problems)
         self.assertTrue(self.inspect(passed.replace("Me.Demo", "wrong.mod")).problems)
 
+    def test_alternate_log_reports_every_check_it_cannot_read(self):
+        self.runplan.profile.update(log_format="test", check_mod_order=False)
+        listing = " with mods:\n  - ludeon.rimworld\n  - demo.harness\n  - me.demo\n"
+        text = listing + INFO + "[DETEST] TEST one PASS: ok\n" + self.text
+        self.assertFalse(self.inspect(text).problems)
+        for line, problem in (
+            ("TEST b FAIL: broken", "failed check: b"),
+            ("TEST b FAIL:", "failed check: b"),
+            ("TEST b FAIL", "unreadable check: TEST b FAIL"),
+            ("TEST b FAILED: broken", "unreadable check: TEST b FAILED: broken"),
+            ("TEST b fail: broken", "unreadable check: TEST b fail: broken"),
+            ("TEST FAIL: broken", "unreadable check: TEST FAIL: broken"),
+            ("TEST: b", "unreadable check: TEST: b"),
+            ("TEST", "unreadable check: TEST"),
+            ("TESTING b", ""),
+        ):
+            with self.subTest(line=line):
+                result = self.inspect(text + INFO + f"[DETEST] {line}\r\n")
+                self.assertEqual(result.problems, [problem] if problem else [])
+                self.assertEqual(result.checks, 1)
+
+    def test_alternate_log_checks_the_totals_of_a_pass(self):
+        self.runplan.profile.update(log_format="test", check_mod_order=False)
+        listing = " with mods:\n  - ludeon.rimworld\n  - demo.harness\n  - me.demo\n"
+        text = listing + INFO + "[DETEST] TEST one PASS: ok\n" + self.text
+        for totals, problems in (
+            ("tests=1 failed=0 errors=0", []),
+            ("tests=1 failed=1 errors=0", ["RESULT PASS with failed=1"]),
+            ("tests=1 failed=0 errors=2", ["RESULT PASS with errors=2"]),
+            # Free text after the totals isn't one of them.
+            ("tests=1 failed=0 : allowed errors=2", []),
+        ):
+            with self.subTest(totals=totals):
+                result = self.inspect(text.replace("checks=3", totals))
+                self.assertEqual(result.problems, problems)
+
+    def test_launches_never_share_a_log_file(self):
+        settings = (
+            SETTINGS.replace('["save", "load"]', '["save", "dlc-save"]')
+            .replace('without_mod = ["load"]', "without_mod = []")
+            .replace('all = ["Biotech"]', 'Core-DLC = ["Biotech"]')
+            .replace('["core","all"]', '["core","Core-DLC"]')
+        )
+        write(self.repo / release.SETTINGS, settings)
+        profile = PROFILE.partition("[scenario.load]")[0]
+        both = ("--config", "core", "--config", "Core-DLC")
+        for layout in ("flat", "player"):
+            write(self.profile, f'layout = "{layout}"\n' + profile)
+            with self.assertRaisesRegex(
+                release.Failure,
+                "core dlc-save and Core-DLC save would share the log file .*save.log",
+            ):
+                self.prepare(*both)
+            # Each alone is fine, as is a folder for each configuration.
+            self.assertEqual(len(self.prepare("--config", "core").launches), 2)
+            self.assertEqual(len(self.prepare(*both, "save").launches), 2)
+        write(self.profile, 'layout = "per-config"\n' + profile)
+        self.assertEqual(len({x.log for x in self.prepare(*both).launches}), 4)
+
+    def test_an_interrupted_launch_keeps_its_log(self):
+        run = self.runplan
+        run.results.mkdir(parents=True)
+
+        def started(*_args, **_kwargs):
+            write(self.logs / "Player.log", "what the game had logged")
+            return Mock()
+
+        with (
+            patch.object(runner.subprocess, "Popen", side_effect=started),
+            patch.object(runner, "stop"),
+            patch.object(runner, "wait_game", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            runner.play(run, self.launch)
+        self.assertEqual(self.launch.log.read_text(), "what the game had logged")
+
+    def test_a_game_opened_during_the_build_stops_the_run_before_staging(self):
+        make_mod(self.mods / "Installed", "me.demo")
+        opened = []
+        with (
+            patch.object(session.sys, "platform", "darwin"),
+            patch.object(workshop, "game_running", side_effect=lambda: bool(opened)),
+            patch.object(session, "build", side_effect=opened.append),
+            self.assertRaisesRegex(release.Failure, "RimWorld is running. Quit it"),
+        ):
+            runner.execute(self.runplan)
+        self.assertTrue(opened)
+        self.assertEqual(
+            [p.name for p in self.mods.iterdir() if p.is_dir()], ["Installed"]
+        )
+        self.assertFalse(recovery.location(self.runplan).exists())
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+
     def test_legacy_work_and_other_results_survive(self):
         with patch.dict(os.environ, TMPDIR=str(self.root), DE_TEST_DIR=""):
             self.assertEqual(self.prepare().work, self.root / "demo-ingame-tests")
@@ -2726,6 +3015,41 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
         self.assertFalse((run.results / "core/settings-window.png").exists())
         for name in keep:
             self.assertEqual((run.results / name).read_text(), "keep")
+
+    def test_save_data_stays_recognized_when_emptying_it_is_interrupted(self):
+        run = self.runplan
+        run.work.mkdir()
+        outside = self.root / "outside"
+        write(outside / "keep", "keep")
+        for name in ("rmtree", "unlink"):
+            session.reset_owned(run.savedata, run.tag)
+            for i in range(3):
+                write(run.savedata / f"Folder{i}/save.rws", "old")
+                write(run.savedata / f"file{i}", "old")
+            (run.savedata / "link").symlink_to(outside)
+            owner = shutil if name == "rmtree" else Path
+            real, calls = getattr(owner, name), []
+
+            def stopped(path, *args, real=real, calls=calls, **kwargs):
+                real(path, *args, **kwargs)
+                calls.append(path)
+                if len(calls) == 2:
+                    raise KeyboardInterrupt
+
+            with (
+                self.subTest(stopped_in=name),
+                patch.object(owner, name, stopped),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                session.reset_owned(run.savedata, run.tag)
+            self.assertTrue(session.owned(run.savedata, run.tag))
+            session.prepare_results(run)
+            session.reset_owned(run.savedata, run.tag)
+            self.assertEqual(
+                {p.name for p in run.savedata.iterdir()},
+                {p.name for p in session.markers_for(run.savedata, run.tag)},
+            )
+        self.assertEqual((outside / "keep").read_text(), "keep")
 
     def test_unknown_results_are_preserved(self):
         write(self.launch.log, "personal")
@@ -3212,12 +3536,14 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
                         calls.append((hook, launch.name))
                     )
                 output = self.launch_game(mode)
+                again = mode in ("first-fail", "stall")
                 self.assertEqual(
                     calls,
                     [
                         ("before", "save"),
                         ("before", "load"),
                         ("after", "save"),
+                        *([("before", "load")] if again else []),
                         ("after", "load"),
                     ],
                 )
@@ -3226,7 +3552,6 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
                     [row.split("\t")[2] for row in table], list(rows), output
                 )
                 self.assertIn(problem, output)
-                again = mode in ("first-fail", "stall")
                 self.assertEqual(
                     "Running load in a separate process, as save failed" in output,
                     again,
@@ -3368,7 +3693,7 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
                     )
         self.assertFalse(self.work.exists())
 
-    def test_batch_hooks_run_once_per_scenario_and_changes_split_the_pair(self):
+    def test_batch_hooks_run_for_each_scenario_and_changes_split_the_pair(self):
         def changes(name):
             def change(launch):
                 if launch.name == name:
@@ -3406,6 +3731,7 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
                         ("before", "save"),
                         ("before", "load"),
                         ("after", "save"),
+                        *([] if shared else [("before", "load")]),
                         ("after", "load"),
                     ],
                 )
@@ -3422,7 +3748,103 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
                         .partition("\n")[0]
                     )
                     for arg in phase.args:
-                        self.assertIn(arg, line)
+                        self.assertEqual(line.split().count(arg), 1)
+
+    def test_batch_scenarios_find_the_files_their_own_hooks_write(self):
+        fixture = self.root / "fixture.rws"
+
+        def write_save(names, text="{}"):
+            def before(run, launch):
+                if launch.name in names:
+                    write(run.savedata / "Saves/a.rws", text.format(launch.name))
+
+            return before
+
+        def link(run, launch):
+            path = run.savedata / "Saves/a.rws"
+            path.parent.mkdir(exist_ok=True)
+            path.unlink(missing_ok=True)
+            if launch.name == "save":
+                path.symlink_to(fixture)
+            else:
+                path.write_text("a copy")
+
+        def delete(run, launch):
+            # The runner's own file, which the game can do without.
+            if launch.name == "load":
+                (run.savedata / "Config/Prefs.xml").unlink()
+
+        for before, shared in (
+            (write_save(()), True),
+            (write_save(("save", "load"), "the same"), True),
+            (write_save(("save", "load")), False),
+            (write_save(("save",)), False),
+            (write_save(("load",)), False),
+            (link, False),
+            (delete, False),
+        ):
+            found = []
+            for flags in (["--standalone"], []):
+                shutil.rmtree(self.work, ignore_errors=True)
+                write(fixture, "linked")
+                run = self.paired("--config", "core", *flags)
+                run.hooks["before"] = before
+                output = self.launch_game("", expected=0)
+                found.append(
+                    [
+                        re.findall(r"found (.*)", start.log.read_text())
+                        for start in run.launches
+                    ]
+                )
+                self.assertEqual(fixture.read_text(), "linked")
+            with self.subTest(found=found[0], shared=shared):
+                self.assertEqual(len(run.starts), 1 if shared else 2)
+                self.assertEqual(
+                    "A hook changed the save data of save or load, so each runs in a separate process"
+                    in output,
+                    not shared,
+                )
+                if not shared:
+                    self.assertEqual(found[1], found[0])
+
+    def test_batch_hook_files_are_never_restored_through_a_link(self):
+        run = self.paired("--config", "core")
+        fixture = self.root / "fixture.rws"
+        write(fixture, "fixture")
+        save = run.savedata / "Saves/a.rws"
+        write(save, "original")
+        found = []
+
+        def before(run, launch):
+            found.append(save.read_text())
+            if launch.name == "save":
+                save.unlink()
+                save.symlink_to(fixture)
+
+        run.hooks["before"] = before
+        self.assertEqual(runner.prepare_pair(run, run.launches), "save data")
+        self.assertEqual(found, ["original", "original"])
+        self.assertEqual(save.readlink(), fixture)
+        self.assertEqual(fixture.read_text(), "fixture")
+
+    def test_batch_skipped_first_scenario_leaves_the_second_its_own_process(self):
+        run = self.paired("--config", "core", alt=True)
+        output = self.launch_game("first-skip", expected=0)
+        self.assertEqual(
+            [start["scenarios"] for start in run.starts], [["save"], ["load"]]
+        )
+        rows = (run.results / "outcomes.tsv").read_text().splitlines()[1:]
+        self.assertEqual(
+            [row.split("\t")[1:3] for row in rows],
+            [["save", "SKIPPED"], ["load", "PASSED"]],
+        )
+        self.assertIn("Running load in a separate process, as save was skipped", output)
+        (folder,) = run.results.glob("batch-*")
+        phases = json.loads((folder / "process.json").read_text())["phases"]
+        self.assertEqual(
+            phases[1]["problems"],
+            ["not run in this process, as save was skipped"],
+        )
 
     def test_batch_mod_and_launch_options_turn_off_sharing(self):
         hooks = (
@@ -4528,7 +4950,7 @@ with session.locked(run), session.staged(run):
         write(self.mods / "DETest_Demo/extra", "new data")
         write(self.logs / "Player.log", "newer")
         write(self.logs / "Player-prev.log", "newer too")
-        # Crash after restoring the logs but before returning the original.
+        # Crash before returning the original, which comes before the logs.
         rename = Path.rename
 
         def interrupt(path, dest):
@@ -4596,6 +5018,137 @@ with session.locked(run), session.staged(run):
         (root / "session.json").rename(root / "restoring.json")
         recovery.restore(self.runplan, interrupted=True)
         self.assertEqual(plan.package_id(original), "me.demo")
+
+    def renumber(self, path, change):
+        """Rewrite the device numbers in a recovery record, as if its volumes were mounted again since."""
+
+        def visit(value, key=None):
+            if isinstance(value, dict):
+                return {k: visit(v, k) for k, v in value.items()}
+            if isinstance(value, list) and len(value) == 2:
+                if isinstance(value[0], list):  # A parked original and its digest.
+                    return [visit(value[0], key), value[1]]
+                return [change(key, value[0]), value[1]]
+            return value
+
+        path.write_text(json.dumps(visit(json.loads(path.read_text()))))
+
+    def test_recovery_after_a_volume_gets_another_device_number(self):
+        original = self.mods / "Installed"
+        make_mod(original, "me.demo")
+        write(original / "my-file", "important")
+        self.interrupt_child("active")
+        journal = recovery.location(self.runplan) / "session.json"
+        saved = journal.read_text()
+        # Mods and logs share a volume here, so they can't have moved apart.
+        for name, problem in (
+            ("install_id", "belongs to different"),
+            ("logs_id", "belongs to different"),
+            ("Installed", "changed original"),
+            ("DETest_Demo", "Test copy replaced"),
+        ):
+            with self.subTest(name=name):
+                self.renumber(journal, lambda key, dev, n=name: dev + (key == n))
+                with self.assertRaisesRegex(release.Failure, problem):
+                    recovery.restore(self.runplan, interrupted=True)
+                self.assertFalse(original.exists())
+                journal.write_text(saved)
+        for name in ("install_id", "mods_id", "logs_id"):
+            with self.subTest(replaced=name):
+                record = json.loads(saved)
+                record[name][1] += 1  # Another folder is at the same path now.
+                journal.write_text(json.dumps(record))
+                with self.assertRaisesRegex(release.Failure, "belongs to different"):
+                    recovery.restore(self.runplan, interrupted=True)
+        journal.write_text(saved)
+        self.renumber(journal, lambda key, dev: dev + 4)
+        recovery.restore(self.runplan, interrupted=True)
+        self.assertEqual((original / "my-file").read_text(), "important")
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+        self.assertFalse(journal.parent.exists())
+
+    def test_cleanup_after_a_volume_gets_another_device_number(self):
+        for phase in ("prepare", "restored"):
+            with self.subTest(phase=phase):
+                self.interrupt_child(phase)
+                (folder,) = self.install.glob(f".rimworld-{phase}-*")
+                marker = folder / recovery.OWNER
+                saved = marker.read_text()
+                for name in ("folder_id", "session_id", "mods_id"):
+                    self.renumber(marker, lambda key, dev, n=name: dev + (key == n))
+                    recovery.cleanup(self.runplan)
+                    self.assertTrue(folder.is_dir(), name)
+                    marker.write_text(saved)
+                self.renumber(marker, lambda key, dev: dev + 4)
+                for journal in folder.glob("session/*.json"):
+                    self.renumber(journal, lambda key, dev: dev + 4)
+                recovery.cleanup(self.runplan)
+                self.assertFalse(folder.exists())
+
+    def test_a_disk_filled_by_staging_still_gets_the_originals_back(self):
+        original = self.mods / "Installed"
+        make_mod(original, "me.demo")
+        copy = self.mods / "DETest_Demo"
+        full = OSError(errno.ENOSPC, "No space left on device")
+        rename = Path.rename
+
+        def fill(source, target, **kwargs):
+            write(Path(target) / "partial", "fills the disk")
+            raise full
+
+        def limited(source, target):
+            # On a full APFS volume, a rename fails until something is deleted.
+            if (copy / "partial").exists():
+                raise full
+            return rename(source, target)
+
+        with (
+            patch.object(session.shutil, "copytree", side_effect=fill),
+            patch.object(Path, "rename", limited),
+            self.assertRaises(OSError) as caught,
+            session.staged(self.runplan),
+        ):
+            self.fail("staged on a full disk")
+        self.assertIs(caught.exception, full)
+        self.assertEqual(list(self.mods.iterdir()), [original])
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+        self.assertFalse(recovery.location(self.runplan).exists())
+
+    def test_logs_that_cannot_be_restored_do_not_keep_the_originals_away(self):
+        original = self.mods / "Installed"
+        make_mod(original, "me.demo")
+        full = OSError(errno.ENOSPC, "No space left on device")
+        real = shutil.copy2
+
+        def copy(source, target, **kwargs):
+            if "log-backup" in str(source):
+                raise full
+            return real(source, target, **kwargs)
+
+        with (
+            patch.object(recovery.shutil, "copy2", copy),
+            self.assertRaisesRegex(release.Failure, "Restore failed: .*No space left"),
+            session.staged(self.runplan),
+        ):
+            write(self.logs / "Player.log", "test log")
+        self.assertEqual(list(self.mods.iterdir()), [original])
+        self.assertEqual((self.logs / "Player.log").read_text(), "test log")
+        recovery.restore(self.runplan, interrupted=True)
+        self.assertEqual((self.logs / "Player.log").read_text(), "old log")
+        self.assertEqual(plan.package_id(original), "me.demo")
+        self.assertFalse(recovery.location(self.runplan).exists())
+
+    def test_a_copy_that_cannot_be_deleted_still_moves_aside(self):
+        original = self.mods / "Demo"
+        make_mod(original, "me.demo")
+        root = recovery.start(self.runplan, [original], ["Demo"])
+        original.rename(root / "parked-mods/Demo")
+        active = (root / "copies/Demo").rename(original)
+        write(active / "file", "test copy")
+        with patch.object(recovery.shutil, "rmtree"):
+            recovery.restore(self.runplan)
+        self.assertEqual(plan.package_id(original), "me.demo")
+        self.assertFalse((original / "file").exists())
 
     def test_recovery_does_not_remove_replacement_copy(self):
         self.interrupt_child("active")

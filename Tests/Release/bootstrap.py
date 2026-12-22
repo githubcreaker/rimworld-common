@@ -1,5 +1,6 @@
 """Copy this file unchanged to a mod's Tests/run.py. Requires Python 3.14 or later and Git."""
 
+import contextlib
 import hashlib
 import os
 import re
@@ -7,12 +8,24 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 REMOTE = "https://github.com/githubcreaker/rimworld-common.git"
 LOCK = "Tests/Release/common.sha256"
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 STOP_CODES = {128 + sig for sig in STOP_SIGNALS}
+# Git sets these for hooks and `git rebase --exec`. They override `git -C`, so
+# commands meant for a temporary clone would change the author's repository.
+GIT_LOCATION = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+)
 
 
 def require_python():
@@ -23,6 +36,49 @@ def require_python():
             file=sys.stderr,
         )
         sys.exit(2)
+
+
+def leave_git_hook():
+    """Find each repository by its folder, even when a Git hook runs this tool."""
+    for name in GIT_LOCATION:
+        os.environ.pop(name, None)
+
+
+class Stopped(KeyboardInterrupt):
+    """SIGTERM or SIGHUP, given as its argument, taken as an interruption like Ctrl-C."""
+
+
+def heeded():
+    """The stop signals to handle. `nohup` ignores SIGHUP, so that closing the terminal doesn't end the command."""
+    return [
+        sig
+        for sig in STOP_SIGNALS
+        if sig != signal.SIGHUP or signal.getsignal(sig) != signal.SIG_IGN
+    ]
+
+
+@contextlib.contextmanager
+def stopping():
+    """Raise `Stopped` for SIGTERM and SIGHUP. By default they end Python at once, leaving its temporary folders."""
+
+    def stop(signum, _frame):
+        raise Stopped(signum)
+
+    old = {}
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for sig in heeded():
+                if sig != signal.SIGINT:
+                    old[sig] = signal.signal(sig, stop)
+        yield
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+
+
+def stop_code(error):
+    """The exit code for an interruption, as a shell gives it."""
+    return 128 + (error.args[0] if isinstance(error, Stopped) else signal.SIGINT)
 
 
 def run_tool(command, *, cwd=None, env=None, log=None):
@@ -39,8 +95,10 @@ def run_tool(command, *, cwd=None, env=None, log=None):
             # calling `poll` or `send_signal` from inside that signal handler.
             try:
                 os.killpg(child.pid, requested)
-            except ProcessLookupError:
-                pass  # The child exited before the request reached it.
+            except (ProcessLookupError, PermissionError):  # fmt: skip
+                # The child exited before the request reached it. macOS refuses
+                # to signal a group whose processes have all exited.
+                pass
 
     def stop(signum, _frame):
         nonlocal requested
@@ -50,7 +108,7 @@ def run_tool(command, *, cwd=None, env=None, log=None):
 
     # Separate groups keep a terminal Ctrl-C from reaching the child twice.
     # Keep these handlers installed through the last log line and the wait.
-    old = {sig: signal.signal(sig, stop) for sig in STOP_SIGNALS}
+    old = {sig: signal.signal(sig, stop) for sig in heeded()}
     try:
         with subprocess.Popen(
             command,
@@ -67,8 +125,11 @@ def run_tool(command, *, cwd=None, env=None, log=None):
                 assert child.stdout is not None
                 for line in child.stdout:
                     log.write(line)
-                    sys.stdout.write(line)
-                    sys.stdout.flush()
+                    # The terminal may have closed. Keep reading, so that the
+                    # tool can finish undoing its changes.
+                    with contextlib.suppress(OSError):
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
             status = child.wait()
     finally:
         for sig, handler in old.items():
@@ -204,6 +265,7 @@ def verified_tools(root, pin, *, cached):
 
 def main(mod, args):
     require_python()
+    leave_git_hook()
     common = mod.parent / "rimworld-common"
     if not args or args[0] in ("-h", "--help"):
         print(
@@ -264,7 +326,10 @@ def main(mod, args):
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(Path(__file__).resolve().parents[1], sys.argv[1:]))
+        with stopping():
+            sys.exit(main(Path(__file__).resolve().parents[1], sys.argv[1:]))
+    except KeyboardInterrupt as stop:
+        sys.exit(stop_code(stop))
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"Cannot start rimworld-common: {error}", file=sys.stderr)
         sys.exit(1 if isinstance(error, ValueError) else 2)

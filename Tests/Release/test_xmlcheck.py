@@ -147,6 +147,33 @@ class Files(Base):
             ],
         )
 
+    def test_an_encoding_python_cannot_read(self):
+        # The parser stops at some encodings and at names it doesn't know. The
+        # game ignores the declaration, so the rest of the file still counts.
+        for name in ("gb2312", "shift_jis", "no-such-encoding"):
+            with self.subTest(name):
+                declared = f'<?xml version="1.0" encoding="{name}"?>\n'
+                self.mod(
+                    **{
+                        "Mod/Defs/A.xml": declared + "<Defs/>",
+                        "Mod/Defs/B.xml": declared + "<Defs><a></Defs>",
+                        "Mod/Defs/C.xml": "<Defs>",
+                    }
+                )
+                problems = self.problems()
+                self.assertIn(
+                    f"Mod/Defs/A.xml:1: the encoding is {name}, not UTF-8 as the game reads it",
+                    problems,
+                )
+                for path in ("Mod/Defs/B.xml:2", "Mod/Defs/C.xml:1"):
+                    self.assertTrue(
+                        any(
+                            p.startswith(f"{path}: not well-formed XML")
+                            for p in problems
+                        ),
+                        problems,
+                    )
+
     def test_only_the_paths_given(self):
         self.mod(**{"Docs/notes.xml": "<a>"})
         self.assertEqual(self.problems(paths=["Mod"]), [])
@@ -583,6 +610,34 @@ class WorkshopAssets(Base):
                     )
                     self.mod(**{self.icon: image})
                     self.assertEqual(bool(self.problems()), data != rows)
+
+    def test_png_indexed_colors_need_a_palette(self):
+        rows = zlib.compress(bytes(2))
+        for depth, before, problem in (
+            (1, [bytes(3)], ""),
+            (1, [bytes(6)], ""),
+            (8, [bytes(768)], ""),
+            (8, [], "no PLTE"),
+            (1, [bytes(9)], "invalid or repeated palette"),
+            (8, [bytes(771)], "invalid or repeated palette"),
+            (8, [b""], "invalid or repeated palette"),
+            (8, [bytes(4)], "invalid or repeated palette"),
+            (8, [bytes(3), bytes(3)], "invalid or repeated palette"),
+        ):
+            with self.subTest(depth=depth, palettes=[len(p) for p in before]):
+                image = self.png(depth=depth, color=3, chunks=[rows])
+                palettes = b"".join(self.chunk(b"PLTE", p) for p in before)
+                self.mod(**{self.icon: image[:33] + palettes + image[33:]})
+                problems = self.problems()
+                self.assertEqual(len(problems), bool(problem), problems)
+                self.assertIn(problem, " ".join(problems))
+        # Only indexed colors need one. After the image data it is too late.
+        self.write({self.icon: self.png().replace(self.chunk(b"IEND", b""), self.chunk(b"PLTE", b"x") + self.chunk(b"IEND", b""))})  # fmt: skip
+        self.assertEqual(self.problems(), [])
+        end = self.chunk(b"IEND", b"")
+        late = self.png(color=3, chunks=[rows]).replace(end, self.chunk(b"PLTE", bytes(3)) + end)  # fmt: skip
+        self.write({self.icon: late})
+        self.assertIn("no PLTE", " ".join(self.problems()))
 
     def test_png_large_dimensions_do_not_require_a_full_row_in_memory(self):
         self.mod(**{self.icon: self.png(width=2**31 - 1, height=2**31 - 1)})

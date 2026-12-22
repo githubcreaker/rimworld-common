@@ -1,6 +1,8 @@
 """Exercise fresh clones, offline reuse and pin changes with local Git remotes."""
 
 import ast
+import contextlib
+import io
 import os
 import shlex
 import signal
@@ -100,6 +102,59 @@ class ToolSignals(unittest.TestCase):
             send.assert_called_once_with(child.pid, signal.SIGINT)
             child.wait.assert_called_once()
         self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
+
+    def test_a_tool_that_has_just_exited(self):
+        # macOS refuses to signal a group whose processes have all exited.
+        for error in (ProcessLookupError, PermissionError):
+            with (
+                self.subTest(error=error),
+                patch.object(bootstrap.os, "killpg", side_effect=error) as send,
+                patch.object(bootstrap.subprocess, "Popen") as popen,
+            ):
+                child = popen.return_value.__enter__.return_value
+                child.wait.side_effect = lambda: signal.raise_signal(signal.SIGTERM)
+                self.assertEqual(bootstrap.run_tool(["tool"]), 143)
+                send.assert_called_once()
+
+    def test_a_closed_terminal_doesn_t_stop_the_tool_s_cleanup(self):
+        class Closed(io.StringIO):
+            def write(self, _text):
+                raise OSError(5, "Input/output error")
+
+        log = io.StringIO()
+        code = "print('undoing', flush=True); print('undone')"
+        with contextlib.redirect_stdout(Closed()):
+            status = bootstrap.run_tool([sys.executable, "-I", "-c", code], log=log)
+        self.assertEqual((status, log.getvalue()), (0, "undoing\nundone\n"))
+
+    def test_stop_signals_interrupt_a_command_and_give_its_exit_code(self):
+        before = {sig: signal.getsignal(sig) for sig in bootstrap.STOP_SIGNALS}
+        for sig in bootstrap.STOP_SIGNALS:
+            with self.subTest(sig=sig):
+                with (
+                    self.assertRaises(KeyboardInterrupt) as stop,
+                    bootstrap.stopping(),
+                ):
+                    signal.raise_signal(sig)
+                self.assertEqual(bootstrap.stop_code(stop.exception), 128 + sig)
+                self.assertEqual({s: signal.getsignal(s) for s in before}, before)
+
+    def test_nohup_keeps_a_command_running_when_the_terminal_closes(self):
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        with bootstrap.stopping():
+            signal.raise_signal(signal.SIGHUP)
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        with patch.object(bootstrap.subprocess, "Popen") as popen:
+            child = popen.return_value.__enter__.return_value
+
+            def finish():
+                signal.raise_signal(signal.SIGHUP)
+                return 0
+
+            child.wait.side_effect = finish
+            self.assertEqual(bootstrap.run_tool(["tool"]), 0)
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
 
 
 class Checkout(unittest.TestCase):
@@ -287,6 +342,50 @@ mods = [{workshop_id = "111", package_id = "some.mod", name = "Some Mod"}]
         (self.mod / release.LOCK).write_bytes(pin)
         args = ["game", "--plan", "with spaces", "--config=core"]
         self.assertIn(f"{self.mod} {args!r} 1", self.cli(*args, expected=17))
+
+    def test_release_check_in_a_git_hook_leaves_the_repository_alone(self):
+        """Git hands a hook the repository and index it is using, which `git -C` doesn't override."""
+        log = self.root / "hook.log"
+        unpinned = self.make_mod("Unpinned mod", pinned=False)
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                RIMWORLD_COMMON_CACHE=str(self.cache),
+                GIT_ALLOW_PROTOCOL="file",
+            )
+        )
+        for mod, tool in ((self.mod, "Tests/run.py"), (unpinned, self.tool)):
+            linked = self.root / f"{mod.name} linked"
+            git(mod, "worktree", "add", "-q", "-b", "other", linked)
+            hook = mod / ".git/hooks/pre-commit"
+            hook.parent.mkdir(exist_ok=True)
+            command = [sys.executable, "-I", tool, "release", "check", "--worktree"]
+            hook.write_text(
+                f"#!/bin/sh\nexec {shlex.join(map(str, command))} >{shlex.quote(str(log))} 2>&1\n"
+            )
+            hook.chmod(0o755)
+            for checkout in (linked, mod):
+                with self.subTest(tool=tool, checkout=checkout.name):
+                    (checkout / "notes.txt").write_text("private")
+                    with (checkout / "CHANGELOG.md").open("a") as f:
+                        f.write("- Second.\n")
+                    result = subprocess.run(
+                        ["git", "-C", checkout, "-c", "user.name=test",
+                         "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false",
+                         "commit", "-qam", "mine"],
+                        check=False, capture_output=True, text=True,
+                    )  # fmt: skip
+                    output = result.stderr + (log.read_text() if log.exists() else "")
+                    self.assertEqual(result.returncode, 0, output)
+                    self.assertIn("PASSED", output)
+                    self.assertEqual(
+                        git(checkout, "log", "--format=%s").splitlines(),
+                        ["mine", "first"],
+                    )
+                    self.assertEqual(
+                        git(checkout, "status", "--porcelain"), "?? notes.txt"
+                    )
+                    self.assertEqual(git(mod, "config", "core.bare"), "false")
 
     def test_release_can_select_an_older_pin_from_local_history_offline(self):
         previous = git(self.mod, "rev-parse", "HEAD")

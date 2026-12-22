@@ -118,8 +118,12 @@ names containing dots. Omit this table for translations that depend on
 inheritance, patches or other mods.
 
 The [release check](RELEASE.md#check) also scans the C# folders in `code`
-for quoted keys with the given prefix. It skips comments and literal save
-field names passed to `Scribe_*.Look`. For keys built at run time, keep
+for quoted keys with the given prefix, including those inside the
+`{...}` parts of interpolated strings. It skips comments and literal save
+field names passed to `Scribe_*.Look`. Each supported game version needs
+English text for every key in a folder that always loads for it. Text in a
+folder with `IfModActive` or for another version alone is a problem. For
+keys built at run time, keep
 the complete names in a list in the test harness and include its directory
 in `code`. Compare that list with the English keys in both directions in
 the game.

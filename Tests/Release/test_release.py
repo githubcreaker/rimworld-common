@@ -11,7 +11,9 @@ import dataclasses
 import io
 import json
 import os
+import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -191,6 +193,29 @@ def common_checkout(common):
             for name in release.common_hashes()
         },
     )
+
+
+class Usage(unittest.TestCase):
+    def test_the_usage_text_gives_every_option(self):
+        doc = release.__doc__ or ""
+        for command in ("check", "qualify", "verify"):
+            given = doc.partition(f"release {command}")[2].partition("python3 -")[0]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+                release.main([command, "--help"])
+            options = set(re.findall(r"--[a-z-]+", out.getvalue())) - {"--help"}
+            self.assertTrue(options)
+            for option in options:
+                with self.subTest(command=command, option=option):
+                    self.assertIn(option, given)
+
+    def test_the_guide_gives_the_defaults(self):
+        guide = (HERE / "RELEASE.md").read_text()
+        config = release.load_config(MINIMAL)
+        self.assertIn(
+            f"`changelog` defaults to `{config.changelog}` and `tag` to `{config.tag}`",
+            guide,
+        )
 
 
 class Settings(unittest.TestCase):
@@ -389,6 +414,44 @@ class Settings(unittest.TestCase):
         settings = config(CONFIG.replace('scenarios = ["main", "load"]', 'scenarios = ["main", "load"]\nrunner_mods = ["OWTest.Harness"]'))  # fmt: skip
         assert settings.tests is not None
         self.assertEqual(settings.tests.runner_mods, ("owtest.harness",))
+
+    def test_a_skip_for_a_mod_no_launch_loads(self):
+        skips = '{ mods = ["void.CharacterEditor", "void.charactereditr"] }'
+        settings = config(CONFIG.replace('{ mods = ["void.charactereditor"] }', skips))
+        (problem,) = release.skip_problems(settings)
+        self.assertIn(
+            "tests.skips.'the Character Editor checks' in release.toml names void.charactereditr, which no launch loads",
+            problem,
+        )
+        self.assertEqual(release.skip_problems(config(MINIMAL)), [])
+
+    def test_skips_for_any_mod_a_launch_can_load(self):
+        for package_id in (
+            "Void.CharacterEditor",  # a group's
+            "OWTest.Harness",  # the runner's
+            "Base.Mod",  # tests.base_mods
+            "Brrainz.Harmony",  # a dependency
+            "Old.Library",  # a dependency in one version
+            "Someone.Example",  # the mod, which tests.without_mod leaves out
+            "Ludeon.RimWorld.Royalty",
+        ):
+            with self.subTest(package_id=package_id):
+                text = (
+                    CONFIG.replace('["void.charactereditor"]', f'["{package_id}"]')
+                    .replace(
+                        "[tests.configs]",
+                        'runner_mods = ["owtest.harness"]\nbase_mods = [{ workshop_id = "1", package_id = "base.mod",'
+                        ' name = "Base" }]\n[tests.configs]',
+                    )
+                    .replace("[release]", '[mod.declarations."1.7"]\nmodDependencies = ["new.library or old.library"]\n\n[release]')
+                )  # fmt: skip
+                settings = config(text)
+                assert settings.tests is not None
+                self.assertEqual(
+                    settings.tests.mod_skips["the Character Editor checks"],
+                    (package_id.lower(),),
+                )
+                self.assertEqual(release.skip_problems(settings), [])
 
     def test_declarations_by_version(self):
         c = config(
@@ -878,6 +941,27 @@ class Files(unittest.TestCase):
             self.problems(files),
         )
 
+    def test_names_windows_can_t_have(self):
+        for path, name in (
+            ("Textures/What?.png", "What?.png"),
+            ("Defs/Aux.xml", "Aux.xml"),
+            ("Defs/con/Things.xml", "con"),
+            ("Defs/LPT1", "LPT1"),
+            ("Defs./Things.xml", "Defs."),
+            ("Defs/Things.xml ", "Things.xml "),
+            ('Defs/"A" <B>|*.xml', '"A" <B>|*.xml'),
+        ):
+            with self.subTest(path=path):
+                files = mod()
+                files[path] = ("100644", b"extra")
+                self.assertIn(
+                    f"Example/{path}: Windows can't have a file or folder named {name!r}",
+                    self.problems(files),
+                )
+        for path in ("Defs/Auxiliary.xml", "Defs/Console.con.xml", "Défs/日本 (1) & [2].xml", ".hidden/COM.xml"):  # fmt: skip
+            with self.subTest(path=path):
+                self.assertIsNone(release.path_problem(path))
+
     def test_translation_sources_exclude_links_outside_the_checkout(self):
         with tempfile.TemporaryDirectory() as temp:
             parent = Path(temp).resolve()
@@ -1039,6 +1123,90 @@ class Languages(unittest.TestCase):
             problems, ["Example.Missing, which the code names, has no English text"]
         )
 
+    def named(self, code):
+        """The keys `language_problems` finds in C# code, none of them in English."""
+        suffix = ", which the code names, has no English text"
+        problems = release.language_problems(config(), mod(), {"a.cs": code})
+        self.assertTrue(all(p.endswith(suffix) for p in problems), problems)
+        return [p.removesuffix(suffix).removeprefix("Example.") for p in problems]
+
+    def test_keys_in_interpolated_strings(self):
+        for code, keys in (
+            # The code in a hole counts, however it nests.
+            ('$"{"Example.A".Translate()}: {n}"', ["A"]),
+            ('$"{(on ? "Example.On" : "Example.Off").Translate()}"', ["Off", "On"]),
+            ('$"- {x.Label}: {"Example.A".Translate(x)} "; F("Example.B");', ["A", "B"]),
+            ('$"{F($"{"Example.A".Translate()}")}" + "Example.B"', ["A", "B"]),
+            ('$"{new[] { "Example.A" }[0]}" + "Example.B"', ["A", "B"]),
+            ('$@"C:\\{"Example.A".Translate()}""quoted"""; F("Example.B");', ["A", "B"]),
+            ('@$"C:\\{"Example.A".Translate()}\\"; F("Example.B");', ["A", "B"]),
+            ('$$"""{x} "{{"Example.A".Translate()}}" """; F("Example.B");', ["A", "B"]),
+            # A format, doubled braces and an escaped quote are text.
+            ('$"{n:0.00} {{"; F("Example.A"); G($"}} \\" {n,5:F1}", "Example.B");', ["A", "B"]),
+            ('$"{(a ? b : c)} {d}"; F("Example.A");', ["A"]),
+            ("$\"{(c == '}' ? 1 : 2)}\"; F(\"Example.A\");", ["A"]),
+            # As before, one without holes is a key, and one built from parts isn't.
+            ('$"Example.A"; $"Example.{x}"; $"Example.B{x}";', ["A"]),
+            ('"""Example.A"""; F("Example.B");', ["A", "B"]),
+            # What isn't finished ends the search, without an error.
+            ('F("Example.A"); $"{G(', ["A"]),
+            ('F("Example.A"); $"{n:0', ["A"]),
+            ('F("Example.A"); $"""{G()} ', ["A"]),
+        ):  # fmt: skip
+            with self.subTest(code=code):
+                self.assertEqual(self.named(code), keys)
+
+    def test_an_apostrophe_outside_code_hides_no_key(self):
+        for line in ("#region Pawn's", "  # endregion Pawn's", "#error Don't", "#warning Don't"):  # fmt: skip
+            with self.subTest(line=line):
+                code = f'{line}\nF("Example.A");\nchar c = \'c\';\nF("Example.B");\n'
+                self.assertEqual(self.named(code), ["A", "B"])
+        self.assertEqual(self.named("""F('"', "Example.A", '\\'', "Example.B")"""), ["A", "B"])  # fmt: skip
+
+    def test_save_fields_of_any_form(self):
+        for call in (
+            'Scribe_Values.Look<int>(ref option, "Example.Save")',
+            'Scribe_Collections.Look<string, List<int?>>(ref a.b, "Example.Save", LookMode.Value)',
+            'Scribe_Values.Look(ref this.options[0].on, "Example.Save", true)',
+            'Scribe_Values.Look(ref grid[i, F(j)], "Example.Save")',
+        ):  # fmt: skip
+            with self.subTest(call=call):
+                self.assertEqual(self.named(call + '; F("Example.A");'), ["A"])
+
+    def test_english_text_for_each_version(self):
+        about = ABOUT.replace("<li>1.7</li>", "<li>1.6</li><li>1.7</li>")
+        code = {"a.cs": 'F("Example.Operation");'}
+        english = ("100644", ENGLISH.encode())
+        other = (
+            "100644",
+            b"<LanguageData><Example.Other>x</Example.Other></LanguageData>",
+        )
+        path = "Languages/English/Keyed/Example.xml"
+        always = "Example.Operation, which the code names, has no English text in the folders the game always loads for "  # fmt: skip
+
+        def problems(places, dlls=("1.7",), settings=None):
+            files = mod(about=about)
+            del files[path]
+            files |= {f"{v}/Assemblies/Example.dll": ("100644", b"MZ") for v in dlls}
+            if settings:
+                files["LoadFolders.xml"] = ("100644", settings.encode())
+            return release.language_problems(config(), files | places, code)
+
+        # An older version's own folder, with its own DLL, needs no text for new code.
+        self.assertEqual(problems({f"1.7/{path}": english}, ("1.6", "1.7")), [])
+        self.assertEqual(problems({f"1.6/{path}": english}, ("1.6", "1.7")), [always + "1.7"])  # fmt: skip
+        self.assertEqual(problems({f"Common/{path}": english}), [])
+        # The game reads one file at each path, the first folder's.
+        self.assertEqual(problems({f"Common/{path}": english, f"1.7/{path}": other}), [always + "1.6, 1.7"])  # fmt: skip
+        # A DLL that both versions load needs text in both, and a folder that needs another mod isn't enough.
+        folders = (
+            "<loadFolders><v1.6><li>1.7</li><li>Old</li></v1.6>"
+            '<v1.7><li>1.7</li><li IfModActive="x.y">Extra</li></v1.7></loadFolders>'
+        )
+        self.assertEqual(problems({f"1.7/{path}": english}, settings=folders), [])
+        self.assertEqual(problems({f"Old/{path}": english}, settings=folders), [always + "1.7"])  # fmt: skip
+        self.assertEqual(problems({f"Extra/{path}": english}, settings=folders), [always + "1.6, 1.7"])  # fmt: skip
+
     def test_a_mod_without_the_setting(self):
         self.assertEqual(
             release.language_problems(
@@ -1046,6 +1214,36 @@ class Languages(unittest.TestCase):
             ),
             [],
         )
+
+
+class Text(unittest.TestCase):
+    """Text that isn't UTF-8, or that declares another encoding, as other authors' mods do."""
+
+    def test_xml_is_read_as_the_game_reads_it(self):
+        for name in ("utf-8", "gb2312", "ISO-8859-1", "no-such-encoding"):
+            text = f'<?xml version="1.0" encoding="{name}"?>\n<a>Müller 鹿</a>'
+            for data in (
+                text.encode(),
+                text.encode("utf-8-sig"),
+                text.encode("utf-16"),
+                text.encode("utf-32"),
+            ):
+                with self.subTest(name=name, start=data[:4]):
+                    root = release.parse_xml(data)
+                    self.assertEqual(root.text, "Müller 鹿")
+        # The game replaces bytes that aren't UTF-8, and goes on.
+        self.assertEqual(release.parse_xml(b"<a>M\xfcller</a>").text, "M\ufffdller")
+        self.assertIsNone(release.parse_xml(b"<a>"))
+
+    def test_settings_that_aren_t_utf8_are_named(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / release.SETTINGS
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"# M\xfcller\n" + MINIMAL.encode())
+            with self.assertRaisesRegex(
+                release.Failure, f"^{release.SETTINGS}: invalid UTF-8 at byte 3$"
+            ):
+                release.read_config(temp)
 
 
 class Lint(unittest.TestCase):
@@ -1074,6 +1272,12 @@ class Lint(unittest.TestCase):
             problems[2],
             "no-such-linter-here isn't installed, which release.toml lints with",
         )
+
+    def test_output_that_isn_t_utf8(self):
+        code = "import sys; sys.stdout.buffer.write(b'a.md:3:7: M\\xfcller\\n')"
+        problems = self.problems(("{python}", "-c", code))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("a.md:3:7: M\ufffdller", problems[0])
 
     def test_a_linter_that_can_t_be_run(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1463,6 +1667,13 @@ configs = ["core"]
         self.assertIn("the build failed, with 17", report["problems"][0])
         self.assertNotIn("package", report)
         self.assertFalse(list(out.glob("*.zip")))
+
+    def test_a_skip_for_a_mod_no_launch_loads_fails_the_check(self):
+        skips = '[tests.skips]\n"the extra checks" = { mods = ["demo.xtra"] }\n'
+        self.settings = config(MINIMAL + DECLARATIONS + TestGroups.TESTS + skips)
+        _, problems = self.check(self.files)
+        self.assertEqual(problems, release.skip_problems(self.settings))
+        self.assertEqual(len(problems), 1)
 
     def test_invalid_utf8_reports_both_files(self):
         self.settings = config(
@@ -2377,6 +2588,156 @@ configs = ["core"]
         self.assertEqual((groups["first"]["exit"], groups["second"]["exit"]), (1, 1))
         self.assertIn(
             "second: the test runner exited with 1", groups["second"]["problems"]
+        )
+
+
+class QualifyEndings(unittest.TestCase):
+    """However qualification ends, its report says so and that the candidate can't be published."""
+
+    TESTS = TestGroups.TESTS.replace(
+        'configs = ["core"]\n[[tests.groups]]\nname = "second"',
+        'configs = ["core"]\nmods = [{ workshop_id = "111", package_id = "Some.Mod", name = "Some Mod" }]\n'
+        '[[tests.groups]]\nname = "second"',
+    )
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.repo, self.out = self.root / "repo", self.root / "out"
+        self.repo.mkdir()
+        self.mod = self.root / "workshop/111"
+        (self.mod / "About").mkdir(parents=True)
+        (self.mod / "About/About.xml").write_text(
+            "<ModMetaData><name>Some Mod</name><packageId>Some.Mod</packageId></ModMetaData>"
+        )
+        repository(
+            self.repo,
+            {
+                release.SETTINGS: (MINIMAL + DECLARATIONS + self.TESTS).encode(),
+                "Example/About/About.xml": ABOUT.format(version="1.0.0").encode(),
+                "CHANGELOG.md": b"# Changelog\n\n## 1.0.0\n\n- First.\n",
+            },
+        )
+        self.enterContext(
+            patch.object(release, "repository_root", return_value=self.repo)
+        )
+        self.enterContext(patch.object(release, "game_environment", return_value={}))
+
+    def qualify(self, run_group, *, status):
+        shutil.rmtree(self.out, ignore_errors=True)
+        with (
+            patch.object(release, "run_group", side_effect=run_group),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(output),
+        ):
+            result = release.main(
+                [
+                    "qualify",
+                    "--out",
+                    str(self.out),
+                    "--workshop",
+                    str(self.root / "workshop"),
+                ]
+            )
+        self.assertEqual(result, status, output.getvalue())
+        report = json.loads((self.out / release.REPORT).read_text())
+        self.assertFalse(report["eligible"])
+        return output.getvalue(), report
+
+    def passed(self, tests, source, group, mods, out, *_):
+        """What a runner leaves for a group whose scenarios all passed."""
+        results = out / "tests" / group.name / "results"
+        results.mkdir(parents=True)
+        loaded = ["ludeon.rimworld", "someone.example"]
+        loaded += [m["package_id"].lower() for m in mods]
+        (results / "outcomes.tsv").write_text(
+            f"{release.OUTCOMES_HEADER}\ncore\tmain\tPASSED\t1\t0\t{','.join(loaded)}\t\t\n"
+        )
+        return 0, results
+
+    def test_finder_s_files_in_a_workshop_folder_don_t_count(self):
+        def opened(name):
+            def run(*args):
+                (self.mod / name).write_text("new")
+                return self.passed(*args)
+
+            return run
+
+        _, report = self.qualify(opened("About/.DS_Store"), status=1)
+        self.assertEqual(report["problems"], [])
+        self.assertEqual(
+            report["not_eligible_because"],
+            [f"the commit has no {release.LOCK} pin for rimworld-common"],
+        )
+        _, report = self.qualify(opened("About/Updated.xml"), status=1)
+        self.assertEqual(
+            report["problems"],
+            ["first: Some Mod changed on disk during the run, as Steam updates it"],
+        )
+
+    def test_an_error_in_one_group_leaves_the_others_to_run(self):
+        for error in (release.Failure("no results"), PermissionError(13, "Denied")):
+
+            def fails(tests, source, group, *rest, error=error):
+                if group.name == "first":
+                    raise error
+                return self.passed(tests, source, group, *rest)
+
+            with self.subTest(error=error):
+                output, report = self.qualify(fails, status=1)
+                self.assertEqual(report["problems"], [f"first: {error}"])
+                self.assertEqual(report["tests"]["second"]["problems"], [])
+                self.assertIn(
+                    "these test groups didn't run: first",
+                    report["not_eligible_because"],
+                )
+                self.assertNotIn("Traceback", output)
+
+    def test_an_error_between_the_stages(self):
+        for name, error in (
+            ("make_zip", release.Failure("too large")),
+            ("inventory_text", OSError(28, "No space left on device")),
+            ("check_source", release.Failure("can't read it")),
+        ):
+            with self.subTest(name), patch.object(release, name, side_effect=error):
+                output, report = self.qualify(self.passed, status=2)
+                self.assertEqual(report["problems"], [f"the run ended early: {error}"])
+                self.assertIn("NOT ELIGIBLE to publish:", output)
+
+    def test_a_stop_during_a_group(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                started = []
+
+                def stopped(tests, source, group, *_, sig=sig, started=started):
+                    started.append(group.name)
+                    signal.raise_signal(sig)
+                    self.fail("the signal didn't stop the run")
+
+                output, report = self.qualify(stopped, status=128 + sig)
+                self.assertEqual(started, ["first"])
+                self.assertIn("Stopped during test group first.", output)
+                self.assertEqual(
+                    report["problems"],
+                    [
+                        "first: stopped before its tests ended",
+                        "the run was stopped before it ended",
+                    ],
+                )
+                self.assertNotIn("second", report["tests"])
+
+    def test_a_stop_before_the_groups(self):
+        with patch.object(release, "make_zip", side_effect=KeyboardInterrupt):
+            _, report = self.qualify(self.passed, status=130)
+        self.assertEqual(report["problems"], ["the run was stopped before it ended"])
+
+    def test_a_build_command_that_can_t_be_run(self):
+        folder = self.repo / "Example"
+        build = release.Build("Example.csproj", "Example.dll", (str(folder),))
+        settings = dataclasses.replace(config(MINIMAL), build=build)
+        source = release.Source(self.repo, "HEAD", False)
+        self.assertEqual(
+            release.build_problems(settings, source, [str(folder)], self.root / "log"),
+            [f"{folder}, which the build needs, can't be run: Permission denied"],
         )
 
 

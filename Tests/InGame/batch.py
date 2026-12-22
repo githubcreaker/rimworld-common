@@ -194,8 +194,9 @@ class Batch:
             # Anything that stopped the process happened during the first scenario.
             if failure:
                 one.problems.append(failure)
-            if one.problems:
-                note = [f"not run in this process, as {first.name} failed"]
+            if one.problems or one.skip:
+                how = "failed" if one.problems else "was skipped"
+                note = [f"not run in this process, as {first.name} {how}"]
             else:
                 two = logs.Result(
                     False,

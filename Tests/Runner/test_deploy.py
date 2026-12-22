@@ -4,14 +4,19 @@ import contextlib
 import io
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE / "Release"))
+import bootstrap
+
 MOD = """
 [mod]
 folder = "Source Mod"
@@ -45,7 +50,9 @@ class Deploy(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, RIMWORLD_DIR=str(self.install)))
         self.enterContext(patch.object(sys, "path", sys.path.copy()))
         self.dispatch = runpy.run_path(str(HERE / "run.py"))["main"]
-        self.call = self.enterContext(patch.object(subprocess, "call", return_value=0))
+        self.call = self.enterContext(
+            patch.object(bootstrap, "run_tool", return_value=0)
+        )
 
     def invoke(self, *args, command="deploy", status=2):
         with (
@@ -142,3 +149,56 @@ class Deploy(unittest.TestCase):
                 str(HERE / "Deploy/RimWorld.targets"),
             ]
         )
+
+    def mirror(self, *args):
+        """The mirror command a deploy with these options runs, after a build that passes."""
+        self.call.reset_mock()
+        self.invoke(*args, status=0)
+        return self.call.call_args_list[1].args[0]
+
+    def test_characters_msbuild_reads_in_a_property_reach_it_as_text(self):
+        mods = self.root / "50%20off, a;b"
+        mirror = self.mirror("--mods", str(mods))
+        self.assertIn(
+            f"-p:RWModsDir={self.root}/50%2520off%2C a%3Bb",
+            mirror,
+        )
+        self.assertIn("-p:RWFolderName=Demo", mirror)
+
+    @unittest.skipUnless(shutil.which("dotnet"), "needs the .NET SDK")
+    def test_msbuild_reads_every_property_as_given(self):
+        odd = self.root / "50%20off, a;b's (c)"
+        self.project.write_text(
+            """<Project>
+  <Target Name="RimWorldCommonDeploy">
+    <Message Importance="high" Text="[$(RWModsDir)] [$(RWFolderName)] [$(Configuration)]" />
+  </Target>
+</Project>"""
+        )
+        run = subprocess.run(
+            [*self.mirror("--mods", str(odd)), "-verbosity:minimal"],
+            check=True,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+        self.assertIn(f"[{odd}] [Demo] [Release]", run.stdout)
+
+    def test_a_stop_ends_the_deploy_with_the_signal_s_status(self):
+        for status in (129, 130, 143):
+            for command in ("deploy", "test-deploy"):
+                with self.subTest(status=status, command=command):
+                    self.call.reset_mock()
+                    self.call.return_value = status
+                    # No deploy after a stopped build, and no error message.
+                    self.assertEqual(self.invoke(command=command, status=status), "")
+                    self.call.assert_called_once()
+
+    def test_errors_name_the_options_the_command_takes(self):
+        target = ET.parse(HERE / "Deploy/RimWorld.targets")
+        errors = [error.get("Text") or "" for error in target.iter("Error")]
+        self.assertGreater(len(errors), 5)
+        for text in errors:
+            self.assertNotIn("-p:", text)
+        self.assertTrue(any("--name" in text for text in errors))
+        self.assertTrue(any("--mods" in text for text in errors))

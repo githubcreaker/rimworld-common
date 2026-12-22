@@ -42,22 +42,39 @@ def destination(run):
     }
 
 
-def same_destination(run, recorded):
-    """Accept alternate casing on the same volume. Older records lack `install_id`."""
+def recorded_devices(run, recorded):
+    """Map each device number in a record to the current one, or return None for another destination.
+
+    macOS numbers a volume when it mounts it. A remounted drive keeps its inodes
+    but can have another number, so only require folders to share volumes as they
+    did. Accept alternate casing. Older records lack `install_id`.
+    """
     current = destination(run)
+    devices = {}
     for key in ("install", "mods", "logs"):
         name = key + "_id"
-        legacy = key == "install" and name not in recorded
-        if not legacy and recorded.get(name) != current[name]:
-            return False
+        if key != "install" or name in recorded:
+            old, new = recorded.get(name), current[name]
+            if (
+                not isinstance(old, list)
+                or len(old) != 2
+                or old[1] != new[1]
+                or devices.setdefault(old[0], new[0]) != new[0]
+            ):
+                return None
         path = Path(recorded[key])
         if (
             not path.is_absolute()
             or not path.is_dir()
             or not path.samefile(current[key])
         ):
-            return False
-    return True
+            return None
+    return devices if len(set(devices.values())) == len(devices) else None
+
+
+def same_identity(path, recorded, devices):
+    device, inode = recorded
+    return identity(path) == [devices.get(device), inode]
 
 
 def contents(folder):
@@ -136,21 +153,27 @@ def disposable(run, folder, phase):
     if not isinstance(record, dict):
         return False
     session_id = record.pop("session_id", None)
+    folder_id = record.pop("folder_id", None)
     recorded = record.pop("destination", None)
     expected = owner(run, folder, phase)
-    del expected["destination"]
+    del expected["destination"], expected["folder_id"]
     if (
-        not isinstance(session_id, list)
-        or len(session_id) != 2
+        any(not isinstance(i, list) or len(i) != 2 for i in (session_id, folder_id))
         or record != expected
         or not isinstance(recorded, dict)
-        or not same_destination(run, recorded)
     ):
+        return False
+    devices = recorded_devices(run, recorded)
+    if devices is None or not same_identity(folder, folder_id, devices):
         return False
     if not os.path.lexists(payload):
         # A crash on the empty side of the rename left only the marker.
         return True
-    if payload.is_symlink() or not payload.is_dir() or session_id != identity(payload):
+    if (
+        payload.is_symlink()
+        or not payload.is_dir()
+        or not same_identity(payload, session_id, devices)
+    ):
         return False
     if phase == "restored":
         read_record(run, payload, restored=True)
@@ -238,8 +261,9 @@ def read_record(run, root, *, restored=False, interrupted=False):
     )
     try:
         record = json.loads(path.read_text())
+        devices = recorded_devices(run, record)
         require(
-            same_destination(run, record),
+            devices is not None,
             f"Recovery at {root} belongs to different Mods or Logs folders",
         )
         copies, parked, originals = (
@@ -289,7 +313,7 @@ def read_record(run, root, *, restored=False, interrupted=False):
             in_place = interrupted and not moved and "install_id" in record
             require(
                 os.path.lexists(source)
-                and identity(source) == original
+                and same_identity(source, original, devices)
                 and (
                     in_place
                     or digest(source) == checksum
@@ -310,12 +334,12 @@ def read_record(run, root, *, restored=False, interrupted=False):
                 source = run.mods_dir / name
                 if not os.path.lexists(source):
                     continue  # A disposable copy was removed by hand.
-                if name in parked and identity(source) == parked[name][0]:
+                if name in parked and same_identity(source, parked[name][0], devices):
                     continue  # Its same-named original is already back.
                 active.append(name)
             require(
                 source.is_dir()
-                and identity(source) == expected
+                and same_identity(source, expected, devices)
                 and not source.is_symlink(),
                 f"Test copy replaced: {source}",
             )
@@ -328,10 +352,25 @@ def restore(run, *, interrupted=False):
     """Repeatable after interruption, including an interruption during restoration."""
     root = location(run)
     path, active, parked, originals = read_record(run, root, interrupted=interrupted)
+    if not interrupted:
+        # Staging may have filled the disk, and even a rename can need free space.
+        # Any copy that can't be deleted here still moves aside below.
+        for name in active:
+            shutil.rmtree(run.mods_dir / name, ignore_errors=True)
     if path.name == "session.json":
         path.rename(root / "restoring.json")
     for name in active:
-        (run.mods_dir / name).rename(root / "copies" / name)
+        if os.path.lexists(run.mods_dir / name):
+            (run.mods_dir / name).rename(root / "copies" / name)
+    # Return the originals before the logs, as copying a log also needs space.
+    for name in parked:
+        saved = root / "parked-mods" / name
+        if os.path.lexists(saved):
+            target = run.mods_dir / name
+            require(
+                not os.path.lexists(target), f"Cannot put {saved} back over {target}"
+            )
+            saved.rename(target)
     # A later invocation cannot distinguish test output from work done after
     # the crash. Keep live logs before replacing them, and retain the journal
     # with its staged copies once the parked originals have all been returned.
@@ -355,14 +394,6 @@ def restore(run, *, interrupted=False):
                 temp.unlink(missing_ok=True)
         else:
             log.unlink(missing_ok=True)
-    for name in parked:
-        saved = root / "parked-mods" / name
-        if os.path.lexists(saved):
-            target = run.mods_dir / name
-            require(
-                not os.path.lexists(target), f"Cannot put {saved} back over {target}"
-            )
-            saved.rename(target)
     if keep:
         root.rename(keep / "session")
     else:

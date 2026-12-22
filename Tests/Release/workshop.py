@@ -8,8 +8,8 @@ From the repository root, with Python 3.14 or later and nothing to install:
     python3 -I Tests/run.py workshop status [--mod DIR ...] [--base DIR ...] [--groups]
     python3 -I Tests/run.py workshop add ITEM --group NAME [--config NAME ...]
     python3 -I Tests/run.py workshop remove ITEM [--group NAME] [--keep-subscribed]
-    python3 -I Tests/run.py workshop subscribe ITEM ...
-    python3 -I Tests/run.py workshop unsubscribe ITEM ...
+    python3 -I Tests/run.py workshop subscribe ITEM ... [--timeout SECONDS]
+    python3 -I Tests/run.py workshop unsubscribe ITEM ... [--timeout SECONDS]
 
 and, for a test runner:
 
@@ -40,7 +40,7 @@ import argparse
 import contextlib
 import ctypes
 import datetime
-import hashlib
+import difflib
 import json
 import os
 import re
@@ -62,7 +62,8 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "InGame")]
 # Load `release` before `tomllib` so older Python versions get the upgrade message.
 import release  # noqa: I001
-from release import Failure, say
+import bootstrap
+from release import Failure, folder_sum, say
 
 import tomllib
 
@@ -218,40 +219,6 @@ def utc_time(seconds):
 # ----- The lines of the lists
 
 
-def folder_sum(folder):
-    """A mod folder's SHA-256: of a list of its files, each with its own SHA-256, in the order of their paths, as
-    `find -L . -type f | sort | xargs shasum -a 256 | shasum -a 256` gives it. Links are followed, as the copies a
-    runner makes follow them. About/PublishedFileId.txt, which the copies leave out, and the .DS_Store files Finder adds
-    don't count."""
-    folder = os.fspath(folder)
-    paths = []
-    for top, _, names in os.walk(folder, followlinks=True):
-        for name in names:
-            full = os.path.join(top, name)
-            path = "./" + os.path.relpath(full, folder).replace(os.sep, "/")
-            if (
-                name == ".DS_Store"
-                or path == "./About/PublishedFileId.txt"
-                or not os.path.isfile(full)
-            ):
-                continue
-            paths.append((os.fsencode(path), full))
-    listing = hashlib.sha256()
-    for encoded, full in sorted(paths):
-        digest = hashlib.sha256()
-        with open(full, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                digest.update(chunk)
-        line = digest.hexdigest().encode() + b"  "
-        # `shasum` marks a name with a backslash or a line break, and escapes both.
-        if b"\\" in encoded or b"\n" in encoded:
-            line = b"\\" + line + encoded.replace(b"\\", b"\\\\").replace(b"\n", b"\\n")
-        else:
-            line += encoded
-        listing.update(line + b"\n")
-    return listing.hexdigest()
-
-
 def about(folder):
     """A mod's About.xml, or None where it is missing or isn't a mod's."""
     try:
@@ -334,7 +301,7 @@ def mod_line(places, package_id, folder, record=None):
 def read_text(path):
     """A file's text, or None where it is missing."""
     try:
-        return Path(path).read_bytes().decode("utf-8")
+        return release.decoded(Path(path).read_bytes(), path)
     except FileNotFoundError:
         return None
 
@@ -455,7 +422,7 @@ class Project:
                 raise Failure(f"missing {path} for the shared runner")
             return {}
         try:
-            return tomllib.loads(path.read_text(encoding="utf-8"))
+            return tomllib.loads(release.decoded(path.read_bytes(), path))
         except tomllib.TOMLDecodeError as e:
             raise Failure(f"{path}: {e}") from None
 
@@ -507,7 +474,7 @@ def project(root=None):
     relative = release.SETTINGS
     path = root / relative
     try:
-        text = path.read_bytes().decode("utf-8")
+        text = release.decoded(path.read_bytes(), relative)
     except FileNotFoundError:
         raise Failure(
             f"there is no {relative}; RELEASE.md, beside workshop.py, says what it holds"
@@ -784,7 +751,13 @@ def record(rows, listed, loaded):
             added.append(package_id)
         elif tuple(tested) != line:
             updated.append(package_id)
-    kept = [tuple(r) for r in rows or () if (r[0].lower(), r[1]) not in keys]
+    # A Workshop item is one mod: once recorded, its line under an earlier package ID goes.
+    items = {source for _, source in keys if source.startswith("workshop ")}
+    kept = [
+        tuple(r)
+        for r in rows or ()
+        if (r[0].lower(), r[1]) not in keys and r[1] not in items
+    ]
     return (
         sorted(new + kept, key=order_key),
         recorded,
@@ -823,6 +796,12 @@ def record_results(proj, results):
         say(f"  New there: {', '.join(added)}.")
     if updated:
         say(f"  At another version than before: {', '.join(updated)}.")
+    present = {(line[0].lower(), line[1]) for line in lines}
+    renamed = [r[0] for r in rows or () if (r[0].lower(), r[1]) not in present]
+    if renamed:
+        say(
+            f"  Taken out, as their Workshop items have other package IDs now: {', '.join(renamed)}."
+        )
     if left_out:
         say(f"  Left out, as they changed during the run: {', '.join(left_out)}.")
     if ambiguous:
@@ -878,8 +857,10 @@ def steam_library(place, environ=None):
 def silenced():
     """Sends what Steam's library prints nowhere: as it starts, it names the Steam account signed in, which stays
     private. Its C buffers are emptied before the output goes back, so nothing it printed comes out later."""
-    sys.stdout.flush()
-    sys.stderr.flush()
+    for stream in (sys.stdout, sys.stderr):
+        # Steam still has to shut down after the terminal closes.
+        with contextlib.suppress(OSError):
+            stream.flush()
     libc = ctypes.CDLL(None)
     saved = [os.dup(1), os.dup(2)]
     null = os.open(os.devnull, os.O_WRONLY)
@@ -895,11 +876,9 @@ def silenced():
             os.close(fd)
 
 
-class Stopped(KeyboardInterrupt):
-    """SIGTERM or SIGHUP, taken as an interruption, so that workshop.py puts back what it changed as for Ctrl-C."""
-
-
-STOPPING = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# SIGTERM or SIGHUP, taken as an interruption, so that workshop.py puts back what it changed as for Ctrl-C.
+Stopped = bootstrap.Stopped
+STOPPING = bootstrap.STOP_SIGNALS
 
 
 @contextlib.contextmanager
@@ -1017,6 +996,7 @@ class Steam:
         self.throttles = 0  # results 84 in a row, until a change is done
         self.carried = set()  # items whose state in Steam showed a request carried out
         self.stop_undoing = False  # whether Steam answered a request putting back a change with result 84
+        self.restoring = False  # whether restore() has begun
 
     def __enter__(self):
         if game_running():
@@ -1088,6 +1068,14 @@ class Steam:
         self.pending.clear()
         self.carried.clear()
 
+    def say(self, text):
+        """Prints a message. Once restore() has begun, a closed terminal or pipe no longer stops it."""
+        try:
+            say(text)
+        except OSError:
+            if not self.restoring:
+                raise
+
     def restore(self, settle=30):
         """Puts back each subscription changed since its item was noted. First it waits up to settle seconds for each
         request still outstanding, to know what Steam did with it and any pause Steam asked for. Then it takes the
@@ -1095,6 +1083,7 @@ class Steam:
         set_subscribed() does with undo; an item whose request is still outstanding has one more turn at the end, and
         is left alone if it still is. Last, with Steam's answers taken in once more, it names those it couldn't put
         back or can't tell about, with Steam's last answer and how to put each back."""
+        self.restoring = True
         items, failed, undos, settled, stopped = list(self.before.items()), {}, {}, False, False  # fmt: skip
 
         def as_it_was(was):
@@ -1118,7 +1107,7 @@ class Steam:
                             queue.append((item, was))
                         continue
                     if self.set_subscribed(item, was, undo=True):
-                        say(
+                        self.say(
                             f"Put Workshop item {item} back as it was: {as_it_was(was)}."
                         )
                 except (Failure, OSError) as e:
@@ -1145,7 +1134,7 @@ class Steam:
                     why = f"Steam hadn't finished {doing_to(request.wanted)} it {waited}, and may yet"
                 elif self.subscribed(item) == was:
                     if item in failed:
-                        say(
+                        self.say(
                             f"Workshop item {item} is back as it was after all: {as_it_was(was)}."
                         )
                     continue
@@ -1159,9 +1148,9 @@ class Steam:
                     why = f"Steam finished {doing_to(not was)} it only after its turn to be put back"
                 left.append(f"  {item}, {'subscribed' if was else 'not subscribed'} before: {why}. {self.how_to_put_back(item, was)}")  # fmt: skip
         if left:
-            say("WARNING: couldn't put back these subscriptions as they were: check them in Steam.")  # fmt: skip
+            self.say("WARNING: couldn't put back these subscriptions as they were: check them in Steam.")  # fmt: skip
             for line in left:
-                say(line)
+                self.say(line)
 
     def how_to_put_back(self, item, was):
         """What puts an item's subscription back as it was, for a message: unsubscribing on its Workshop page when
@@ -1184,7 +1173,7 @@ class Steam:
             if now >= target:
                 return
             if target - now > SPACING and target != said:
-                say(f"  waiting {target - now:.0f} s, as Steam answered with too many requests")  # fmt: skip
+                self.say(f"  waiting {target - now:.0f} s, as Steam answered with too many requests")  # fmt: skip
                 said = target
             self.sleep(min(self.wait, target - now) if self.wait > 0 else target - now)
             self.api.SteamAPI_RunCallbacks()
@@ -1235,7 +1224,7 @@ class Steam:
         if request is None:
             return True
         doing = doing_to(request.wanted)
-        say(f"Waiting up to {timeout:g} s for Steam to finish {doing} Workshop item {item}...")  # fmt: skip
+        self.say(f"Waiting up to {timeout:g} s for Steam to finish {doing} Workshop item {item}...")  # fmt: skip
         try:
             self.until(lambda: self.close(item, request), f"{doing} Workshop item {item}", timeout)  # fmt: skip
         except Failure:
@@ -1524,8 +1513,8 @@ def group_blocks(lines):
     return blocks
 
 
-def checked_edit(proj, new_text, want):
-    """The edited settings, once they read as want, the settings' data as they should be, and release.py takes them."""
+def check_layout(proj, new_text, want):
+    """Fails unless the edited settings read as want, the settings' data as they should be."""
     try:
         read = tomllib.loads(new_text)
     except tomllib.TOMLDecodeError:
@@ -1535,11 +1524,26 @@ def checked_edit(proj, new_text, want):
             f"couldn't edit {proj.settings_path} as needed, as its [[tests.groups]] aren't laid out as workshop.py"
             " edits them: one table a line in each group's mods = [ ... ]. Make the change by hand"
         )
+
+
+def checked_edit(proj, new_text, want):
+    """The edited settings, once they read as want and release.py takes them."""
+    check_layout(proj, new_text, want)
     return release.load_config(new_text, proj.settings_path)
 
 
 def add_to_settings(proj, group, configs, mods):
     """release.toml with mods added to a group, at its end, or in a new group after the last one."""
+    new_text, want = added_text(proj, group, configs, mods)
+    return new_text, checked_edit(proj, new_text, want)
+
+
+# A line that ends an inline table, up to its brace, then the rest, a comment at most: no comma follows the table.
+LAST_ENTRY = re.compile(r"""((?:[^"'#]|"(?:\\.|[^"\\])*"|'[^']*')*\})(\s*(?:#.*)?)""")
+
+
+def added_text(proj, group, configs, mods):
+    """release.toml's text with the mods added, and the data it should then hold."""
     lines = proj.text.replace("\r\n", "\n").split("\n")
     data = tomllib.loads(proj.text)
     entries = [
@@ -1556,6 +1560,11 @@ def add_to_settings(proj, group, configs, mods):
                 f"couldn't find group {group} in {proj.settings_path}: add the mods by hand"
             )
         _, header, end = blocks[index]
+        for i in range(header, end):
+            if empty := re.fullmatch(r"(\s*mods\s*=\s*\[)\s*\](\s*(?:#.*)?)", lines[i]):
+                lines[i : i + 1] = [empty[1] + empty[2], "]"]
+                end += 1
+                break
         opening = next(
             (
                 i
@@ -1581,6 +1590,11 @@ def add_to_settings(proj, group, configs, mods):
                 )
             first = lines[opening + 1] if closing > opening + 1 else "    "
             indent = first[: len(first) - len(first.lstrip())] or "    "
+            for i in range(closing - 1, opening, -1):
+                if lines[i].strip() and not lines[i].lstrip().startswith("#"):
+                    if entry := LAST_ENTRY.fullmatch(lines[i]):
+                        lines[i] = f"{entry[1]},{entry[2]}"
+                    break
             lines[closing:closing] = [mod_entry(m, indent) for m in mods]
     else:
         data["tests"]["groups"].append(
@@ -1597,8 +1611,7 @@ def add_to_settings(proj, group, configs, mods):
             + [mod_entry(m) for m in mods]
             + ["]"]
         )
-    new_text = "\n".join(lines)
-    return new_text, checked_edit(proj, new_text, data)
+    return "\n".join(lines), data
 
 
 def remove_from_settings(proj, item, group=None):
@@ -1644,9 +1657,10 @@ def remove_from_settings(proj, item, group=None):
             del data["tests"]["groups"][index]
             if index == 0:
                 # The comment above the first group can be the section's own: it stays, right above the next group.
+                # So do any notes between the two.
                 start = header
-                if len(blocks) > 1:
-                    end = blocks[1][0]
+                while end < len(lines) and not lines[end].strip():
+                    end += 1
             elif start > 0 and not lines[start - 1].strip():
                 start -= 1  # the blank line before the group
             del lines[start:end]
@@ -1657,6 +1671,27 @@ def remove_from_settings(proj, item, group=None):
             "Removing this item would delete the last test group. Add a baseline group first."
         )
     return new_text, checked_edit(proj, new_text, data), left[::-1], removed[::-1]
+
+
+def with_line_endings(old, new):
+    """The new text with the old one's line endings: a line that stays keeps its own, and a new one has the commonest."""
+    if old is None or new is None or "\r\n" not in old:
+        return new
+    before = old.split("\n")
+    plain = [line.removesuffix("\r") for line in before[:-1]]  # each ended by a newline
+    after = new.replace("\r\n", "\n").split("\n")
+    crlf = [was != line for was, line in zip(before, plain, strict=False)]
+    ends = [2 * sum(crlf) >= len(crlf)] * (len(after) - 1)
+    matcher = difflib.SequenceMatcher(None, plain, after[:-1], autojunk=False)
+    for i, j, size in matcher.get_matching_blocks():
+        ends[j : j + size] = crlf[i : i + size]
+    return (
+        "".join(
+            line + ("\r\n" if end else "\n")
+            for line, end in zip(after, ends, strict=False)
+        )
+        + after[-1]
+    )
 
 
 def staged(path, text):
@@ -1700,16 +1735,7 @@ def replace_files(changes):
     stops it, those signals included, it puts back the files it replaced, but for one edited since, which it leaves
     and names. A SIGKILL or a crash can still leave some replaced."""
     # Compare and roll back exact bytes, including the original line endings.
-    changes = [
-        (
-            path,
-            old,
-            new.replace("\r\n", "\n").replace("\n", "\r\n")
-            if old and "\r\n" in old and new
-            else new,
-        )
-        for path, old, new in changes
-    ]
+    changes = [(path, old, with_line_endings(old, new)) for path, old, new in changes]
     check_unchanged(changes)
     temps, done = [], []
     try:
@@ -1941,6 +1967,7 @@ class Planner:
         )
         self.resolving = []  # (item, package ID lower-cased) of each mod whose dependencies are being worked out
         self.names = {}
+        self.subscribed = []  # the items this run subscribed to
         self.installed = None
 
     def check_installed(self):
@@ -2038,6 +2065,7 @@ class Planner:
         if item not in self.folders:
             subscribed, self.folders[item] = self.steam.subscribe(item)
             if subscribed:
+                self.subscribed.append(item)
                 say(f"Subscribed to Workshop item {item}, in {self.folders[item]}")
         folder = self.folders[item]
         root = about(folder)
@@ -2131,6 +2159,11 @@ class Planner:
             self.installed = installed_items(self.place)
         return self.installed
 
+    def unused(self):
+        """The items it subscribed to for a plan it then dropped, as another mod met the dependency."""
+        planned = {m.workshop_id for m in self.planned}
+        return [item for item in self.subscribed if item not in planned]
+
     def check_unique(self):
         """Fails when two of the group's mods, as planned, have one package ID."""
         seen = {}
@@ -2165,11 +2198,16 @@ def command_add(args):
         return 0
     game = game_release(place)
     settings = proj.root / proj.settings_path
+    # Settings it can't edit are refused before Steam downloads anything.
+    check_layout(proj, *added_text(proj, args.group, configs, [release.Mod(item, "a.mod", "A mod")]))  # fmt: skip
     # If anything stops it, leaving the with block puts back the subscriptions it changed.
     with Steam(steam_library(place)) as steam:
         planner = Planner(proj, steam, place, group_mods, configs, game)
         planner.add(item)
         planner.check_unique()
+        for extra in planner.unused():
+            steam.unsubscribe(extra)
+            say(f"Unsubscribed from Workshop item {extra} again, as the group doesn't need it")  # fmt: skip
         text, config = add_to_settings(proj, args.group, configs, planner.planned)
         # Written and kept as one: an interruption either puts back the subscriptions and the file, or neither.
         with shielded():
@@ -2194,7 +2232,7 @@ def mentions(proj, terms):
     patterns = [arg for term in terms for arg in ("-e", term)]
     done = subprocess.run(
         ["git", "-C", str(proj.root), "grep", "-n", "-I", "-F", "-i", *patterns, "--", ".", *skip],
-        check=False, capture_output=True, text=True,
+        check=False, capture_output=True, encoding="utf-8", errors="replace",
     )  # fmt: skip
     return [line[:200] for line in done.stdout.splitlines()]
 
@@ -2398,35 +2436,28 @@ def main(argv=None):
     )
     commands.add_parser("game")
     args = parser.parse_args(argv)
-
-    def stop(signum, _):
-        raise Stopped(signum)
-
-    # SIGTERM and SIGHUP stop it as Ctrl-C does, putting back what it changed.
-    main_thread = threading.current_thread() is threading.main_thread()
-    old = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGHUP)} if main_thread else {}  # fmt: skip
     try:
-        return {
-            "status": command_status,
-            "list": command_list,
-            "add": command_add,
-            "remove": command_remove,
-            "subscribe": command_subscribe,
-            "unsubscribe": command_unsubscribe,
-            "record": command_record,
-            "sum": command_sum,
-            "differ": command_differ,
-            "game": command_game,
-        }[args.command](args)
+        # SIGTERM and SIGHUP stop it as Ctrl-C does, putting back what it changed.
+        with bootstrap.stopping():
+            return {
+                "status": command_status,
+                "list": command_list,
+                "add": command_add,
+                "remove": command_remove,
+                "subscribe": command_subscribe,
+                "unsubscribe": command_unsubscribe,
+                "record": command_record,
+                "sum": command_sum,
+                "differ": command_differ,
+                "game": command_game,
+            }[args.command](args)
     except Failure as e:
         say(f"FAILED: {e}")
         return 2
     except KeyboardInterrupt as e:
-        say("Stopped.")
-        return 128 + (e.args[0] if isinstance(e, Stopped) else signal.SIGINT)
-    finally:
-        for signum, handler in old.items():
-            signal.signal(signum, handler)
+        with contextlib.suppress(OSError):  # The terminal may have closed.
+            say("Stopped.")
+        return bootstrap.stop_code(e)
 
 
 if __name__ == "__main__":

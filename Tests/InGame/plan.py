@@ -536,6 +536,18 @@ class Run:
                 f"Unknown configuration or DLC in {config}",
             )
         self.launches = [self.launch(c, n) for c in self.selected for n in self.names]
+        self.check_logs(self.launches)
+
+    def check_logs(self, launches):
+        """`core` with `dlc-save` and `core-dlc` with `save` would both give `core-dlc-save.log`."""
+        logs = {}
+        for launch in launches:
+            other = logs.setdefault(str(launch.log).lower(), launch)
+            require(
+                other is launch,
+                f"{other.config} {other.name} and {launch.config} {launch.name} would share the log file"
+                f' {launch.log.name}. Rename one, or set layout = "per-config"',
+            )
 
     def destinations(self):
         proj, a = self.proj, self.args

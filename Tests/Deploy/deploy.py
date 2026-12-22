@@ -2,14 +2,27 @@
 
 import argparse
 import os
-import subprocess
 from pathlib import Path
 
+import bootstrap
 import release
 import workshop
 
 HERE = Path(__file__).resolve().parent
 TARGETS = HERE / "RimWorld.targets"
+
+
+def call(command):
+    """Run a command to its end. A stop signal goes to it first, so that it can remove its temporary folders."""
+    status = bootstrap.run_tool(command)
+    if status in bootstrap.STOP_CODES:
+        raise bootstrap.Stopped(status - 128)
+    return status
+
+
+def escaped(value):
+    """A property's value for MSBuild, which reads %20 as a space, and a comma or semicolon as the next property."""
+    return str(value).replace("%", "%25").replace(";", "%3B").replace(",", "%2C")
 
 
 def main(config, argv, test=False):
@@ -32,7 +45,7 @@ def main(config, argv, test=False):
         raise release.Failure(f"{source} doesn't have package ID {config.package_id}")
     if test:
         release.folder_files(source)  # No links to the real checkout in a scratch copy
-        return subprocess.call(
+        return call(
             [
                 "bash",
                 str(HERE / "run.sh"),
@@ -48,10 +61,19 @@ def main(config, argv, test=False):
         os.environ.get("HARMONY_DIR") or place.workshop / "2009463077"
     ).resolve()
     command = release.build_command(config, place.rimworld, harmony)
-    if subprocess.call(command):
+    if call(command):
         raise release.Failure("Release build failed")
     release.folder_files(source)  # reject links and special files
-    return subprocess.call(
+    properties = {
+        "DeployToRimWorld": "false",
+        "Configuration": "Release",
+        "CustomAfterMicrosoftCommonTargets": TARGETS,
+        "RWSource": source,
+        "RWDll": config.build.dll,
+        "RWFolderName": args.name,
+        "RWModsDir": args.mods.resolve(),
+    }
+    return call(
         [
             "dotnet",
             "msbuild",
@@ -59,12 +81,6 @@ def main(config, argv, test=False):
             "-nologo",
             "-nodeReuse:false",
             "-t:RimWorldCommonDeploy",
-            "-p:DeployToRimWorld=false",
-            "-p:Configuration=Release",
-            f"-p:CustomAfterMicrosoftCommonTargets={TARGETS}",
-            f"-p:RWSource={source}",
-            f"-p:RWDll={config.build.dll}",
-            f"-p:RWFolderName={args.name}",
-            f"-p:RWModsDir={args.mods.resolve()}",
+            *(f"-p:{name}={escaped(value)}" for name, value in properties.items()),
         ]
     )

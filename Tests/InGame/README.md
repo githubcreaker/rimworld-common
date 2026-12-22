@@ -78,6 +78,8 @@ remove = { parent = "main", mods = ["$extras", "someone.mymodtests"] }
   `language` to select a language, and `args` for additional flags with
   `{mods}` and `{out}` substitutions.
 - Top-level `layout` selects `flat`, `player` or `per-config` log names.
+  No two launches may share a log file, as `core` with `dlc-save` and
+  `core-dlc` with `save` would. Rename one or use `per-config`.
   `installed_dlcs = true` defaults to installed expansions for local runs.
   This option and `--without-dlc` also make each expansion name available
   as an individual configuration. Select it with `--config` on a separate
@@ -115,10 +117,20 @@ absolute DLL path. Use `none` for a launch without the mod.
 
 Use `[MMTEST] SKIP <check name>: <reason>` for individual skipped checks.
 An explicit `FAIL` or a nonzero `failed=` or `errors=` total invalidates
-a passing summary in the default format.
+a passing summary.
 The alternate `log_format = "test"` reads the game's active mod list and
-counts individual `TEST` lines, as in Same Room Lovin'. It accepts
-`RESULT SKIP scenario=<name> : <reason>` for a skipped launch. Skipped
+counts individual `TEST` lines, as in Same Room Lovin'.
+
+```text
+[MMTEST] TEST <check name> PASS: <details>
+[MMTEST] TEST <check name> FAIL: <details>
+[MMTEST] TEST <check name> SKIP: <reason>
+```
+
+Keep the colon even without details. Any other line that starts with
+`TEST` fails the launch, because it could be a failure the runner can't
+read. This format also accepts `RESULT SKIP scenario=<name> : <reason>`
+for a skipped launch. Skipped
 launches block release qualification. Each scenario needs one
 result. Multiple results would make the verdict ambiguous. A pass needs
 at least one check. A changed package stops the group immediately because
@@ -164,8 +176,9 @@ turn sharing off. So do `--mod-config`, `--without-dlc`, replacement DLLs
 and changes to the default values of options a hook adds, such as Old
 Wounds' `--preview`. Only the first scenario's launch options reach a shared
 process, so if a `before` hook changes either scenario's options, the two
-run separately too. Each entry in `standalone` names a release group and
-configuration.
+run separately too. They also do if their hooks leave different files in
+`run.savedata`, so that each scenario finds only its own. Each entry in
+`standalone` names a release group and configuration.
 
 Link [TestBatch.cs](TestBatch.cs) in the test harness. Use `Scenario` and
 `RunId` for each start, include `ResultId` in the result, and call
@@ -190,7 +203,8 @@ links empty in the batch index. Its retry has a separate process entry.
 
 When the first scenario fails, or the process stops before `NEXT`, the
 first row records the failure. The second scenario then runs in a process
-of its own if the launch limit allows it. If the harness never starts
+of its own if the launch limit allows it, as it does after a first scenario
+that reports `RESULT SKIP`. If the harness never starts
 on the first launch, the runner treats this as a setup failure. It marks
 the waiting partner `NOT RUN` and stops with exit code 2. A failure after `NEXT` goes on the
 second row, and also on the first if it has problems of its own. If a
@@ -232,7 +246,7 @@ beside the profile, even when planning. Define only the functions needed.
 | `options(parser)` | Adds arguments before parsing. Changing a value from its default runs each scenario in a process of its own. |
 | `prepare(run)` | Adjusts configuration and scenario selection before planning launches. |
 | `validate(run)` | Adds checks to the `validate` command. |
-| `before(run, launch)`, `after(run, launch)` | Run once per scenario, before the process starts and after it exits. |
+| `before(run, launch)`, `after(run, launch)` | Run for each scenario, before its process starts and after it exits. For a pair, both `before` calls precede the shared process. If the second scenario needs a process of its own after all, `before` runs again for it, with its original options and freshly written settings. |
 | `errors(launch, text, records)` | Receives log text and pairs of character offset and message lines. The first `records.early` entries precede the game's command line. Returns the list of problems in place of the default error check. |
 | `finish(run)` | Produces reports after the launch loop. |
 
@@ -281,7 +295,8 @@ Harmony mod folder, and `LOG_DIR` to the game's logs directory if they differ
 from the macOS defaults. Use `--work DIR` or `<prefix>_TEST_DIR` for scratch
 space. The default is `$TMPDIR/<work>` or `/tmp/<work>`. When the profile
 omits `work`, the folder name is the lowercased package name followed
-by `-ingame-tests`.
+by `-ingame-tests`. macOS clears files left unused for three days from
+`$TMPDIR`, so choose another folder for results you want to keep.
 `<prefix>_TEST_TIMEOUT` overrides `timeout` (default 300 seconds) and
 `<prefix>_TEST_START_TIMEOUT` limits startup (default 120 seconds).
 The top-level `exit_grace` setting gives the game up to 15 seconds by
@@ -316,21 +331,26 @@ removal, the archived marker or table headers can identify a previous
 run even when its original tables are gone. The runner removes the
 remaining files only if the archive still holds them byte for byte.
 If verification fails, the runner stops and names the archive and folder.
-Archives have no expiry. Use a separate work folder to keep a run unpacked
-indefinitely.
+The runner never deletes archives, but macOS clears old files from the
+default work folder. To keep a run or its archives, choose a work folder
+elsewhere with `--work` or `<prefix>_TEST_DIR`. Use a separate one for each
+run you want to keep unpacked.
 
 A profile can list screenshot filenames by scenario under `[screenshots]`.
 For these profiles, logs and screenshots for other scenarios stay in place.
 The summary lists only the selected screenshots.
 
 The shared runner locks the install, Mods, logs and work directories. It
-temporarily moves matching installed mods aside, stages copies, uses separate
-save data, and restores the originals and both player logs on exit or a
-handled interruption. Keep other runners and the normal game closed.
+temporarily moves matching installed mods aside, including an installed copy
+of the harness, stages copies, uses separate save data, and restores the
+originals and both player logs on exit or a handled interruption. Keep other
+runners and the normal game closed. The runner checks for a running game before
+the build and again before it moves any mods.
 
 Press Ctrl-C once and wait for the command to return. The mod launcher
 forwards the first interrupt, `SIGTERM` or `SIGHUP` and waits for cleanup
-before removing its temporary checkout. During qualification, the current
+before removing its temporary checkout. The log of the interrupted
+scenario stays in the results. During qualification, the current
 group finishes cleanup and the remaining groups do not start. A forced
 kill can still leave a session for the next run to recover.
 
@@ -351,6 +371,13 @@ before continuing with its own build, even with another work folder.
 The recovery folder
 `.rimworld-common-recovery` lives under the install directory or beside
 `Mods` when that directory is on another volume.
+
+A remounted drive can get a different device number. Recovery accepts the
+new number if the folders are otherwise the same.
+
+If a run fills the disk, the runner deletes its staged copies, returns the
+original mods and then restores the logs. If a log still can't be restored,
+free some space and run again.
 
 Recovery keeps the current player logs and remaining staged copies under
 `.rimworld-recovered-*` beside the recovery folder. The console prints the

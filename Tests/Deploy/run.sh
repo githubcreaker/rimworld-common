@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Tests the shared RimWorldCommonDeploy target, which mirrors the mod into a folder in RimWorld's Mods folder and deletes
 # anything else in that folder. It checks that a deploy copies exactly the mod's files and leaves the rest of Mods alone,
-# and that it stops, having changed nothing, when the folder isn't the mod's own, is a link or holds one, or reaches
-# the mod folder through a link in a parent folder, or when the build writes the DLL elsewhere. Each case runs only the deploy target, on a copy of the project file
-# and the mod folder, into a throwaway Mods folder. So it touches neither this repository nor the game, needs only the
-# .NET 10 SDK, and takes under a minute. It prints PASSED or FAILED for each case, with the
-# build's output for a failure, and exits 1 if any failed.
+# and that it stops, having changed nothing, when the folder isn't the mod's own, holds a Git checkout, is a link or
+# holds one, or reaches the mod folder through a link in a parent folder, or when the build writes the DLL elsewhere.
+# Each case runs only the deploy target, on a copy of the project file and the mod folder, into a throwaway Mods folder.
+# So it touches neither this repository nor the game, needs only the .NET 10 SDK, and takes under a minute. It prints
+# PASSED or FAILED for each case, with the build's output for a failure, and exits 1 if any failed.
 #   python3 ../rimworld-common/Tests/run.py test-deploy
 set -euo pipefail
 
@@ -16,6 +16,9 @@ up=$(python3 -c 'import os,sys; print(os.path.relpath(".", os.path.dirname(sys.a
 assemblies=$(dirname "$dll")
 other_case="$(dirname "$assemblies")/assemblies"
 project_dir=$(dirname "$project")
+# The mod folder can be in another, as mods/MyMod.
+mod_name=$(basename "$folder")
+parent=$(dirname "$folder")
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/rimworld-deploy-tests.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
@@ -41,7 +44,8 @@ setup() {
     [ "$dir" != . ] || break
     dir=$(dirname "$dir")
   done
-  cp -R "$ROOT/$folder" "$area/repo/"
+  mkdir -p "$area/repo/$folder"
+  cp -R "$ROOT/$folder/." "$area/repo/$folder/"
   # The deploy leaves .DS_Store out, so the mod folder always has one here, as a clean clone has none.
   echo finder >"$area/repo/$folder/.DS_Store"
   rm -f "$area/repo/$folder/About/PublishedFileId.txt"
@@ -151,23 +155,46 @@ finish default-mods-folder
 # Another folder name, with spaces and parentheses, and a Mods folder given relative to the project's folder. A second
 # deploy deletes what was added to the copy and restores what was changed.
 setup update-copy
-copy="$mods/$folder (Copy)"
-deploy "-p:RWModsDir=$up/../Mods" "-p:RWFolderName=$folder (Copy)" ||
+copy="$mods/$mod_name (Copy)"
+deploy "-p:RWModsDir=$up/../Mods" "-p:RWFolderName=$mod_name (Copy)" ||
   problems+=("the first deploy failed")
 if [ -d "$copy" ]; then
   echo stale >"$copy/stale.txt"
   echo stale >"$copy/About/Old.xml"
   echo finder >"$copy/.DS_Store"
   echo '<!-- changed -->' >>"$copy/About/About.xml"
-  before=$(snapshot "./Mods/$folder (Copy)")
-  deploy "-p:RWModsDir=$up/../Mods" "-p:RWFolderName=$folder (Copy)" ||
+  before=$(snapshot "./Mods/$mod_name (Copy)")
+  deploy "-p:RWModsDir=$up/../Mods" "-p:RWFolderName=$mod_name (Copy)" ||
     problems+=("the second deploy failed")
   is_mirror "$copy" || problems+=("the copy isn't exactly the mod's files")
-  [ "$(snapshot "./Mods/$folder (Copy)")" = "$before" ] || problems+=("files outside the copy changed")
+  [ "$(snapshot "./Mods/$mod_name (Copy)")" = "$before" ] || problems+=("files outside the copy changed")
 else
   problems+=("no copy was made")
 fi
 finish update-copy
+
+# A folder and a file whose names change only in their capitals, and a folder taken away. macOS keeps the old name of
+# what is copied over, and the check of the copy compares capitals.
+setup renamed-in-case
+mkdir -p "$area/repo/$folder/Extra/Inner" "$area/repo/$folder/Gone/Inner"
+echo inner >"$area/repo/$folder/Extra/Inner/Kept.txt"
+echo file >"$area/repo/$folder/Extra/File.txt"
+echo gone >"$area/repo/$folder/Gone/Inner/old.txt"
+deploy -p:RWModsDir="$mods" || problems+=("the first deploy failed")
+is_mirror "$copy" || problems+=("the first copy isn't exactly the mod's files")
+mv "$area/repo/$folder/Extra" "$area/repo/$folder/renaming"
+mv "$area/repo/$folder/renaming" "$area/repo/$folder/extra"
+mv "$area/repo/$folder/extra/File.txt" "$area/repo/$folder/extra/renaming"
+mv "$area/repo/$folder/extra/renaming" "$area/repo/$folder/extra/file.txt"
+rm -r "$area/repo/$folder/Gone"
+deploy -p:RWModsDir="$mods" || problems+=("the second deploy failed")
+is_mirror "$copy" || problems+=("the copy isn't exactly the mod's files")
+# Then a file alone.
+mv "$area/repo/$folder/extra/file.txt" "$area/repo/$folder/extra/renaming"
+mv "$area/repo/$folder/extra/renaming" "$area/repo/$folder/extra/FILE.txt"
+deploy -p:RWModsDir="$mods" || problems+=("the third deploy failed")
+is_mirror "$copy" || problems+=("the copy isn't exactly the mod's files after a file's name changed")
+finish renamed-in-case
 
 # An existing folder that is empty but for .DS_Store is taken, and its .DS_Store deleted.
 setup empty-folder
@@ -251,7 +278,7 @@ not_ours="isn't a copy of this mod"
 refused other-mod "$not_ours" "-p:RWModsDir=$up/../Mods" -p:RWFolderName=Other
 refused other-files "$not_ours" "-p:RWModsDir=$up/../Mods" -p:RWFolderName=Loose
 overlaps="overlaps the mod folder"
-refused mod-folder-itself "$overlaps" "-p:RWModsDir=$up" "-p:RWFolderName=$folder"
+refused mod-folder-itself "$overlaps" "-p:RWModsDir=$up/$parent" "-p:RWFolderName=$mod_name"
 refused inside-mod-folder "$overlaps" "-p:RWModsDir=$up/$folder" -p:RWFolderName=Copy
 refused around-mod-folder "$overlaps" "-p:RWModsDir=$up/.." -p:RWFolderName=repo
 
@@ -274,6 +301,14 @@ copy_links_to_other() { ln -s Other "$copy"; }
 copy_links_nowhere() { ln -s Nowhere "$copy"; }
 # shellcheck disable=SC2329
 copy_is_file() { echo file >"$copy"; }
+# A clone of this mod in Mods, and a linked worktree or submodule, whose `.git` is a file.
+# shellcheck disable=SC2329
+git_clone_there() { first_deploy && mkdir "$copy/.git" && echo mine >"$copy/.git/HEAD" && echo mine >"$copy/notes.txt"; }
+# shellcheck disable=SC2329
+git_file_inside() { first_deploy && mkdir "$copy/Source" && echo "gitdir: elsewhere" >"$copy/Source/.git"; }
+checkout="holds a Git checkout"
+refused_after git_clone_there git-clone "$checkout" "-p:RWModsDir=$up/../Mods"
+refused_after git_file_inside git-file-inside "$checkout" "-p:RWModsDir=$up/../Mods"
 links="holds links"
 refused_after link_folder_inside link-to-folder-inside "$links" "-p:RWModsDir=$up/../Mods"
 refused_after link_file_inside link-to-file-inside "$links" "-p:RWModsDir=$up/../Mods"
@@ -298,16 +333,16 @@ link_through_link() { ln -s repo "$area/RepoLink" && ln -s "$area/RepoLink" "$ar
 # One that links up from a link: Via/.. is the parent of Via's target, repo/Source, so the repository.
 # shellcheck disable=SC2329
 link_up_from_link() { ln -s repo/Source "$area/Via" && ln -s Via/.. "$area/Up"; }
-refused_after link_to_repository parent-links-to-repository "$overlaps" "-p:RWModsDir=$up/../RepoLink" \
-  "-p:RWFolderName=$folder"
+refused_after link_to_repository parent-links-to-repository "$overlaps" "-p:RWModsDir=$up/../RepoLink/$parent" \
+  "-p:RWFolderName=$mod_name"
 refused_after link_into_mod_folder parent-links-into-mod-folder "$overlaps" "-p:RWModsDir=$up/../ModLink" \
   -p:RWFolderName=Copy
 refused_after link_around_repository parent-links-around-mod-folder "$overlaps" "-p:RWModsDir=$up/../AreaLink" \
   -p:RWFolderName=repo
-refused_after link_through_link parent-links-through-link "$overlaps" "-p:RWModsDir=$up/../Chain" \
-  "-p:RWFolderName=$folder"
-refused_after link_up_from_link parent-links-up-from-link "$overlaps" "-p:RWModsDir=$up/../Up" \
-  "-p:RWFolderName=$folder"
+refused_after link_through_link parent-links-through-link "$overlaps" "-p:RWModsDir=$up/../Chain/$parent" \
+  "-p:RWFolderName=$mod_name"
+refused_after link_up_from_link parent-links-up-from-link "$overlaps" "-p:RWModsDir=$up/../Up/$parent" \
+  "-p:RWFolderName=$mod_name"
 
 echo
 if [ "$failed" -eq 0 ]; then

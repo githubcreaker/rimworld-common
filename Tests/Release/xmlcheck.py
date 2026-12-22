@@ -184,9 +184,10 @@ class Malformed(Exception):
         self.line = line
 
 
-def parse(data):
-    """The document's root element; raises Malformed with the line where it isn't well-formed XML."""
-    parser = xml.parsers.expat.ParserCreate()
+def parse(data, encoding=None):
+    """The document's root element; raises Malformed with the line where it isn't well-formed XML. encoding replaces
+    the one the document declares."""
+    parser = xml.parsers.expat.ParserCreate(encoding)
     stack, top, doctype = [], [], []
 
     def start(tag, attrs):
@@ -209,6 +210,11 @@ def parse(data):
             e.lineno,
             f"not well-formed XML: {xml.parsers.expat.ErrorString(e.code)}, column {e.offset + 1}",
         ) from None
+    # Keep the parentheses so older interpreters can reach the version check.
+    except (LookupError, ValueError):  # fmt: skip
+        # The parser knows few encodings, and not gb2312 or a misspelled one. The
+        # game reads the file as UTF-8 whatever it declares.
+        return parse(data.decode("utf-8", errors="replace").encode(), "utf-8")
     top[0].doctype = doctype[0] if doctype else None
     return top[0]
 
@@ -437,6 +443,7 @@ def png_problem(path, *, preview):
     offset = 8
     chunks = []
     idat_end = None
+    palette = color != 3
     while offset + 12 <= len(data):
         size, kind = struct.unpack_from(">I4s", data, offset)
         end = offset + 8 + size
@@ -446,7 +453,13 @@ def png_problem(path, *, preview):
             return f"bad CRC in PNG chunk {kind!r}"
         if kind == b"IHDR" and offset != 8:
             return "duplicate PNG IHDR"
+        if kind == b"PLTE" and color == 3:
+            if palette or size % 3 or not 0 < size // 3 <= 2**depth:
+                return "invalid or repeated palette in PNG PLTE"
+            palette = True
         if kind == b"IDAT":
+            if not palette:
+                return "indexed PNG has no PLTE palette before its image data"
             if idat_end is not None and offset != idat_end:
                 return "PNG IDAT chunks must be consecutive"
             idat_end = end + 4

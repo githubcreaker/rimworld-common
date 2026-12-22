@@ -20,8 +20,11 @@ in the shared cache or in the adjacent common checkout's Git history.
 
 Exit status 0 means success, 1 means a failed check or ineligible candidate,
 and 2 means the command could not run, for example when a pinned commit
-cannot be fetched or verification is given a snapshot. These commands leave tagging,
-pushing and uploading to the maintainer.
+cannot be fetched or verification is given a snapshot. A stopped command
+removes its temporary clones and exits with 130 after Ctrl-C, 143 after
+`SIGTERM` or 129 after `SIGHUP`, as when its terminal closes. Under `nohup`
+it keeps running. These commands leave tagging, pushing and uploading to
+the maintainer.
 
 ## check
 
@@ -30,6 +33,10 @@ The default source is a clone of HEAD. Select another revision with
 would add, excluding nested repositories. By default a snapshot fails if
 the version already has a tag. Use [development mode](#between-releases)
 to check fixes while keeping the published version.
+
+A Git hook can run the check, including in a linked worktree. The tools
+ignore `GIT_DIR`, `GIT_INDEX_FILE` and Git's other location variables and
+find the repository from the current folder.
 
 The first line of `Tests/Release/common.sha256` is `# commit <full SHA>`.
 The remaining lines are SHA-256 checksums relative to the shared `Tests`
@@ -73,15 +80,17 @@ The following checks run before a build.
   must be annotated and point to the selected commit.
 - The mod folder must match `mod.files` exactly, with regular non-executable
   files. Checkout bytes must agree with Git. The check rejects ambiguous
-  names and checks copies, including licenses, against their originals.
+  names and names Windows can't create, such as `aux.xml` or `a?.xml`. It
+  checks copies, including licenses, against their originals.
   An update requires the correct `About/PublishedFileId.txt`. This file
   stays out of the download.
 - The [Workshop checks](XML.md#workshop-images-and-descriptions) validate
   the preview and icons, resolve the icon key for each supported game
   version and count UTF-8 bytes in descriptions with CRLF line endings
   before packaging.
-- The tool looks for English text for translation keys named in code and
-  runs each configured lint command. See [translation settings](XML.md#check-translations-against-a-mod)
+- The tool looks for English text for translation keys named in code. Each
+  supported game version needs the text in a folder that always loads for
+  it. The tool also runs each configured lint command. See [translation settings](XML.md#check-translations-against-a-mod)
   for test language files, keys built at run time and local Def fields.
 
 ### Between releases
@@ -153,8 +162,14 @@ It contains local paths and should stay private. A working-tree snapshot,
 the remaining groups. Changes to the tools or checked dependencies during
 qualification can invalidate the candidate. Changes detected during
 staging or a packaged run block qualification, including dependencies
-chosen by individual scenarios. A difference from an older tested version
-is still a warning.
+chosen by individual scenarios. Finder's `.DS_Store` files don't count.
+A difference from an older tested version is still a warning.
+
+Once the checks start, a run that stops early also writes the report. An
+error in one group goes on that group's record and the next group still
+runs. Any other error ends the run with status 2. After an error, Ctrl-C or
+another stop signal, the report names the reason and the candidate is
+ineligible.
 
 ## verify
 
@@ -263,7 +278,9 @@ mods = [
   package folder, configuration, scenario and group names. Start with a
   letter or digit.
 - Omit `workshop_id` before the first upload. Afterward, record the ID the
-  game wrote. `tag` must include `{version}` and expand to a valid tag.
+  game wrote.
+- `changelog` defaults to `CHANGELOG.md` and `tag` to `v{version}`. `tag`
+  must include `{version}` and expand to a valid tag.
 - `declarations` records the effective supported versions, dependencies,
   incompatibilities and load order. Use version subtables for differences.
   Express dependency alternatives as `"first.id or second.id"`.
@@ -279,7 +296,12 @@ mods = [
   `runner_mods` allows additional package IDs for fixtures and scenario
   items. The [runner profile](../InGame/README.md) selects the actual set.
 - A named skip is expected only when its expansion is absent or none of
-  its listed mods loaded. Unexpected skips fail qualification.
+  its listed mods loaded. Unexpected skips fail qualification. Each ID in
+  `mods` must belong to the mod, a group, `base_mods`, `runner_mods`, a
+  declared dependency or an expansion in `tests.configs`. The check and
+  `validate` report any other ID, because a misspelled one would excuse the
+  skip in every launch. If only local runs load a mod, list its ID in
+  `runner_mods`.
 - `tested_mods` defaults to `Tests/InGame/tested-mods.tsv`.
 
 ## The test runner
@@ -345,7 +367,9 @@ python3 -I Tests/run.py workshop unsubscribe ITEM
   dependency, the planner looks for an ordinary Workshop alternative
   before blocking the edit. A dependency's Workshop link identifies its
   primary package only. Other alternatives must be installed or listed in
-  another group. A custom runner without a profile guarantees group extras
+  another group. If another mod ends up meeting a dependency, `add`
+  unsubscribes from the item it no longer needs, unless you were subscribed
+  before. A custom runner without a profile guarantees group extras
   in every launch. It guarantees the tested mod and its base mods only
   during launches with the tested mod.
 - `remove` edits the specified group or all groups. It checks remaining
@@ -361,11 +385,14 @@ python3 -I Tests/run.py workshop unsubscribe ITEM
   select a Steam library file when the game's copy cannot be used.
 
 For automatic group edits use one `[[tests.groups]]` table per group and
-one item per line between `mods = [` and `]`. The client checks the proposed
-text before replacement and refuses concurrent edits. It spaces requests
-and backs off on Steam result 84. On failure or interruption it attempts
-to restore changed subscriptions and files and reports unresolved changes.
-After a crash, check both Git status and Steam. Run one client at a time.
+one item per line between `mods = [` and `]`. An empty `mods = []` or a last
+item with no comma after it also works. `add` refuses any other layout before
+it asks Steam for anything. The client checks the proposed text before
+replacement, keeps each line's own line ending and refuses concurrent edits.
+It spaces requests and backs off on Steam result 84. On failure or
+interruption it attempts to restore changed subscriptions and files and
+reports unresolved changes. After a crash, check both Git status and Steam.
+Run one client at a time.
 
 ### The list of the versions tested
 
@@ -379,6 +406,7 @@ Local folders are listed but have no Steam version to record.
 The shared runner writes `results/mods.tsv` with an extra `status` column.
 Use `game --record-mods` to update the baseline following a passing run.
 Only loaded Steam items with unambiguous, unchanged sources are recorded.
+When an item's package ID has changed, its new row replaces the old one.
 Other projects and untested groups keep their records. For a custom runner,
 `workshop list --out FILE`, `differ FILE`, `sum DIR`, `game` and
 `record --results DIR` expose the same operations under the `workshop` command.

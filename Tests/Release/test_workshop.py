@@ -3,6 +3,7 @@ for them. From the repository root: `python3 -m unittest discover -s Tests/Relea
 
 import contextlib
 import ctypes
+import errno
 import io
 import itertools
 import os
@@ -324,6 +325,25 @@ class Lines(Steamless):
         (self.dir / "link").symlink_to(self.workshop / "111")
         line, _ = workshop.mod_line(self.place, "Some.Mod", self.dir / "link")
         self.assertEqual(line[1], "workshop 111")
+
+    def test_a_mod_that_declares_an_encoding_python_can_t_read(self):
+        xml = about("Local.Mod", "0.1")
+        write(
+            self.dir / "local/mod/About/About.xml",
+            '<?xml version="1.0" encoding="gb2312"?>\n'
+            + xml[xml.index("<ModMetaData>") :],
+        )
+        line, _ = workshop.mod_line(self.place, "Local.Mod", self.dir / "local/mod")
+        self.assertEqual(line[2], "0.1")
+
+    def test_lists_that_aren_t_utf8_are_named(self):
+        path = self.dir / "tested-mods.tsv"
+        path.write_bytes(workshop.MOD_HEADER.encode() + b"\nM\xfcller\n")
+        start = len(workshop.MOD_HEADER) + 2
+        with self.assertRaisesRegex(
+            Failure, f"tested-mods.tsv: invalid UTF-8 at byte {start}$"
+        ):
+            workshop.read_rows(path, workshop.MOD_HEADER)
 
     def test_a_folder_elsewhere(self):
         write(self.dir / "local/mod/About/About.xml", about("Local.Mod", "0.1\t"))
@@ -728,6 +748,33 @@ class Recording(Steamless):
         )
         self.assertEqual(recorded, ["Port.Mod"])
 
+    def test_an_item_whose_package_id_changed(self):
+        """Its new line takes the place of the old one, but another item's line of the old package ID stays."""
+        results = self.dir / "results"
+        digest = "a" * 64
+        kept = f"Old.Name\tworkshop 444\t1\t\t7\t{digest}\n"
+        row = f"New.Name\tworkshop 111\t2\t\t43\t{digest}"
+        tested = write(
+            self.proj.tested_path,
+            workshop.MOD_HEADER
+            + f"\nOld.Name\tworkshop 111\t1\t\t42\t{digest}\n"
+            + kept,
+        )
+        write(results / "mods.tsv", f"{workshop.LIST_HEADER}\n{row}\tnew: not in ...\n")
+        write(
+            results / "outcomes.tsv",
+            release.OUTCOMES_HEADER + "\ncore\tmain\tPASSED\t3\t0\tnew.name\t\t\n",
+        )
+        status, output = self.output(workshop.record_results, self.proj, results)
+        self.assertEqual(status, 0, output)
+        self.assertIn(
+            "Taken out, as their Workshop items have other package IDs now: Old.Name.",
+            output,
+        )
+        self.assertEqual(tested.read_text(), f"{workshop.MOD_HEADER}\n{row}\n{kept}")
+        _, output = self.output(workshop.record_results, self.proj, results)
+        self.assertNotIn("Taken out", output)
+
     def test_the_command(self):
         results = self.dir / "results"
         tested = self.root / "Tests/tested-mods.tsv"
@@ -814,6 +861,21 @@ class Settings(Steamless):
                 write(profile, "[workshop]\n" + mapping)
                 workshop.project(self.root).group_items()
 
+    def test_edits_keep_each_line_s_own_ending(self):
+        path = self.dir / "mixed.txt"
+        for old, new, want in (
+            ("a\nb\r\nc\nd\n", "a\nc\nnew\nd\n", "a\nc\nnew\nd\n"),
+            ("a\nb\r\nc\nd\n", "a\nb\nd\n", "a\nb\r\nd\n"),
+            ("a\r\nb\nc\r\nd\r\n", "a\nb\nnew\nd\n", "a\r\nb\nnew\r\nd\r\n"),
+            ("a\r\nb", "a\nb\nc", "a\r\nb\r\nc"),
+            ("a\nb\n", "a\nc\n", "a\nc\n"),
+            ("a\r\n", "", ""),
+        ):
+            with self.subTest(old=old, new=new):
+                path.write_bytes(old.encode())
+                workshop.replace_files([(path, old, new)])
+                self.assertEqual(path.read_bytes(), want.encode())
+
     def test_workshop_edits_preserve_crlf_settings_and_version_records(self):
         path = self.root / self.proj.settings_path
         path.write_bytes(SETTINGS.replace("\n", "\r\n").encode())
@@ -854,6 +916,48 @@ class Settings(Steamless):
         self.assertIn(
             'configs = ["core", "Royalty"]\nmods = [\n    { workshop_id = "444"', text
         )
+
+    def test_adding_after_an_entry_with_no_comma(self):
+        last = '{ workshop_id = "333", package_id = "Last.Mod", name = "Last Mod" }'
+        for before, after in (
+            ("", ","),
+            ("  # needs {some} mod", ",  # needs {some} mod"),
+            ("\n\n    # A note.", ",\n\n    # A note."),
+            (",  # a comma already", ",  # a comma already"),
+        ):
+            with self.subTest(before=before):
+                old = SETTINGS.replace(last + ",", last + before)
+                text, config = workshop.add_to_settings(
+                    self.project(old), "last", (), [release.Mod("444", "New.Mod", "N")]
+                )
+                self.assertEqual(self.groups(config)["last"], ["333", "444"])
+                entry = (
+                    '    { workshop_id = "444", package_id = "New.Mod", name = "N" },\n'
+                )
+                self.assertEqual(
+                    text, SETTINGS.replace(last + ",\n", last + after + "\n" + entry)
+                )
+
+    def test_adding_to_an_empty_list(self):
+        configs = 'configs = ["core", "Royalty"]\n'
+        entry = '    { workshop_id = "444", package_id = "New.Mod", name = "N" },\n'
+        for empty, opening in (
+            ("mods = []", "mods = ["),
+            ("mods=[ ]  # none yet", "mods=[  # none yet"),
+        ):
+            with self.subTest(empty=empty):
+                old = SETTINGS.replace(configs, configs + empty + "\n")
+                text, config = workshop.add_to_settings(
+                    self.project(old),
+                    "baseline",
+                    (),
+                    [release.Mod("444", "New.Mod", "N")],
+                )
+                self.assertEqual(self.groups(config)["baseline"], ["444"])
+                self.assertEqual(
+                    text,
+                    SETTINGS.replace(configs, f"{configs}{opening}\n{entry}]\n"),
+                )
 
     def test_a_new_group(self):
         mods = [
@@ -903,6 +1007,24 @@ class Settings(Steamless):
         )
         self.assertIn(
             '\n# Two mods, one needing the other.\n[[tests.groups]]\nname = "pair"',
+            text,
+        )
+        self.assertEqual(list(self.groups(config)), ["baseline", "pair", "last"])
+
+    def test_the_first_group_leaves_the_notes_below_it(self):
+        notes = "# Every release also needs these.\n# Keep their order.\n\n# The game alone.\n"
+        proj = self.project(
+            SETTINGS.replace(
+                '[[tests.groups]]\nname = "baseline"',
+                notes + '[[tests.groups]]\nname = "baseline"',
+            )
+        )
+        text, config, left, removed = workshop.remove_from_settings(proj, "111")
+        self.assertEqual((left, removed), (["pair"], ["first"]))
+        self.assertIn(
+            "# The groups: this comment is the section's own.\n"
+            + notes
+            + '[[tests.groups]]\nname = "baseline"',
             text,
         )
         self.assertEqual(list(self.groups(config)), ["baseline", "pair", "last"])
@@ -1879,6 +2001,57 @@ class Adding(Steamless):
         subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
         return tested
 
+    def test_settings_it_can_t_edit_stop_it_before_any_download(self):
+        self.mod("444", "New.Mod")
+        entry = '{ workshop_id = "333", package_id = "Last.Mod", name = "Last Mod" }'
+        self.proj = self.project(
+            SETTINGS.replace(f"mods = [\n    {entry},\n]", f"mods = [{entry}]")
+        )
+        lib = self.library(("111", "222", "333"))
+        status, output = self.command(WiredSteam(lib), "add", "444", "--group", "last")
+        self.assertEqual(status, 2, output)
+        self.assertIn("Make the change by hand", output)
+        self.assertNotIn("Subscribed to", output)
+        self.assertEqual(lib.calls, [])
+
+    def test_an_item_only_a_dropped_plan_needed_isn_t_kept(self):
+        """New.Mod needs Harmony or Prov.C, and Dep.B or Prov.C. The first plan counts on the runner's Harmony, so it
+        takes Dep.B. One launch has no Harmony, so the next plan takes Prov.C, which meets both."""
+        self.proj = self.project(
+            SETTINGS.replace(
+                'scenarios = ["main"]',
+                'scenarios = ["main", "gone"]\nwithout_mod = ["gone"]',
+            )
+        )
+        self.mod("555", "Dep.B")
+        self.mod("777", "Prov.C")
+        url = "https://steamcommunity.com/sharedfiles/filedetails/?id="
+        self.mod(
+            "888",
+            "New.Mod",
+            needs("Prov.C", url + "777", alternatives=["brrainz.harmony"])
+            + needs("Dep.B", url + "555", alternatives=["Prov.C"]),
+        )
+        for already in ((), ("555",)):
+            with self.subTest(already=already):
+                write(self.root / self.proj.settings_path, self.proj.text)
+                lib = self.library(("111", "222", *already))
+                status, output = self.command(
+                    WiredSteam(lib), "add", "888", "--group", "new", "--config", "core"
+                )
+                self.assertEqual(status, 0, output)
+                self.assertEqual(self.groups_now()["new"], ["777", "888"], output)
+                self.assertEqual(
+                    lib.held(), sorted(("111", "222", "777", "888", *already))
+                )
+                self.assertEqual(
+                    "Unsubscribed from Workshop item 555 again" in output, not already
+                )
+
+    def groups_now(self):
+        config = release.read_config(self.root)
+        return {g.name: [m.workshop_id for m in g.mods] for g in config.tests.groups}
+
     def test_unsupported_toml_layouts_leave_files_and_subscriptions_alone(self):
         self.mod("444", "New.Mod")
         tested = self.repository()
@@ -1985,6 +2158,12 @@ class Adding(Steamless):
         found = workshop.mentions(proj, ["Last.Mod"])
         self.assertTrue(any("Checks.cs" in line for line in found))
         self.assertFalse(any(proj.tested_name in line for line in found))
+
+    def test_mentions_in_a_file_that_isn_t_utf8(self):
+        (self.root / "Notes.txt").write_bytes(b"M\xfcller needs Last.Mod\n")
+        self.repository()
+        found = workshop.mentions(self.project(SETTINGS), ["Last.Mod"])
+        self.assertIn("Notes.txt:1:M\ufffdller needs Last.Mod", found)
 
     def test_a_dependency_steam_keeps_refusing(self):
         """Steam answers each request for a dependency with too many requests: add stops after the third retry, and
@@ -2122,6 +2301,53 @@ class Adding(Steamless):
             result, out = self.output(workshop.main, ["status"])
         self.assertEqual((result, out), (143, "Stopped.\n"))
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+    def test_a_closed_terminal_does_not_stop_the_rollback(self):
+        """SIGHUP with a request outstanding: nothing more can be printed, and both subscriptions are still undone."""
+
+        class Terminal(io.StringIO):
+            gone = False
+
+            def write(self, text):
+                self.flush()
+                return super().write(text)
+
+            def flush(self):
+                if self.gone:
+                    raise OSError(errno.EIO, "Input/output error")
+
+        self.mod("444", "New.Mod")
+        self.mod("555", "Slow.Mod")
+        lib, terminal = self.library(), Terminal()
+        lib.script[("subscribe", 555)] = [(1, 5)]
+        callbacks = lib.SteamAPI_RunCallbacks
+
+        def run_callbacks():
+            if lib.queued and not terminal.gone:
+                terminal.gone = True
+                signal.raise_signal(signal.SIGHUP)
+            callbacks()
+
+        with (
+            mock.patch.object(lib, "SteamAPI_RunCallbacks", run_callbacks),
+            mock.patch.object(workshop, "project", return_value=self.proj),
+            mock.patch.object(workshop, "places", return_value=self.place),
+            mock.patch.object(workshop, "Steam", return_value=WiredSteam(lib)),
+            contextlib.redirect_stdout(terminal),
+        ):
+            result = workshop.main(["subscribe", "444", "555"])
+        self.assertEqual([c[:2] for c in lib.calls[:2]], [("subscribe", 444), ("subscribe", 555)])  # fmt: skip
+        self.assertEqual(lib.held(), ["111", "222"])
+        self.assertTrue(lib.shut_down)
+        self.assertEqual(result, 129)
+        self.assertNotIn("Waiting up to", terminal.getvalue())
+
+    def test_output_lost_before_a_rollback_still_stops_the_command(self):
+        lib = self.library()
+        self.mod("444", "New.Mod")
+        steam = WiredSteam(lib)
+        with mock.patch.object(workshop, "say", side_effect=BrokenPipeError), self.assertRaises(BrokenPipeError):  # fmt: skip
+            steam.say("anything")
 
     def test_failed_remove_reports_an_unsuccessful_resubscription(self):
         tested = self.repository()
@@ -3029,7 +3255,15 @@ class CommandLine(unittest.TestCase):
             "game",
             "differ",
         ):
-            self.assertIn(f"python3 -I Tests/run.py workshop {command}", doc)
+            usage = f"python3 -I Tests/run.py workshop {command}"
+            self.assertIn(usage, doc)
+            given = doc.partition(usage)[2].partition("python3 -I")[0]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+                workshop.main([command, "--help"])
+            for option in set(re.findall(r"--[a-z-]+", out.getvalue())) - {"--help"}:
+                with self.subTest(command=command, option=option):
+                    self.assertIn(option, given)
         self.assertIn("workshop.py", (HERE / "RELEASE.md").read_text())
 
 

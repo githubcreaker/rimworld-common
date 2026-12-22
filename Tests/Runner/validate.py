@@ -52,7 +52,12 @@ def main(argv):
                 row[1] and re.fullmatch("[a-f0-9]{64}", row[5]),
                 f"Missing source or invalid digest for {row[0]}",
             )
+    problems = release.skip_problems(config)
+    require(not problems, "\n".join(problems))
     for group in tests.groups:
+        run.check_logs(
+            [run.launch(c, n) for c in group.configs for n in tests.scenarios]
+        )
         for name in group.configs:
             for scenario, sc in run.scenarios.items():
                 missing = set(sc.needs) - set(tests.configs[name])
