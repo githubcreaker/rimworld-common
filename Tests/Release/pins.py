@@ -2,12 +2,20 @@
 
 import argparse
 import os
+import re
 from pathlib import Path, PurePosixPath
 
 import bootstrap
 import release
 import workshop
 from release import LOCK, SETTINGS, Failure, git, git_text, say
+
+WORKFLOW = ".github/workflows/mod.yml"
+REPOSITORY = bootstrap.REMOTE.removeprefix("https://github.com/").removesuffix(".git")
+# GitHub accepts only fixed text here, so each mod names the commit it pins again.
+CALL = re.compile(
+    rf"""(?m)^(\s*uses:\s*["']?{re.escape(f"{REPOSITORY}/{WORKFLOW}")}@)([^\s"'#]*)"""
+)
 
 
 def committed_pin(common, revision):
@@ -62,6 +70,8 @@ def describe(common, revision, same_tools, target):
     if changed and all(name.lower().endswith(b".md") for name in changed):
         return "Documentation only"
     if same_tools:
+        if WORKFLOW.encode() in changed:
+            return "Shared workflow changed"
         return "Tool checksums unchanged"
     return "Tools changed"
 
@@ -101,6 +111,21 @@ def launcher_change(root, common, revision, new):
     ):
         raise Failure(f"Refusing to overwrite a custom launcher at {path}")
     return path, old, new
+
+
+def workflow_calls(root):
+    """The mod's workflow files that call the shared workflow, with their text and the commits they name."""
+    folder = root / ".github/workflows"
+    for path in sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")]):
+        text = workshop.read_text(path)
+        commits = {match[2] for match in CALL.finditer(text or "")}
+        if not commits:
+            continue
+        if path.resolve() != path:
+            raise Failure(f"Expected a regular file at {path}")
+        if not all(re.fullmatch("[a-f0-9]{40}", commit) for commit in commits):
+            raise Failure(f"Expected a full common commit after {WORKFLOW}@ in {path}")
+        yield path, text, commits
 
 
 def main(argv, repo=None):
@@ -145,6 +170,7 @@ def main(argv, repo=None):
     changes = []
     errors = False
     launchers = []
+    workflows = []
     for root in roots:
         short = "-"
         try:
@@ -164,6 +190,13 @@ def main(argv, repo=None):
                 if git(root, "status", "--porcelain", "--", LOCK):
                     raise Failure(f"Local changes to {LOCK}, leaving it untouched")
                 changes.append((root / LOCK, pin, expected))
+            for path, text, commits in workflow_calls(root):
+                if revision and commits != {revision}:
+                    state += f", {path.name} names another commit"
+                if update and commits != {target}:
+                    # Change only the commit, so local edits to the workflow stay.
+                    new = CALL.sub(rf"\g<1>{target}", text)
+                    workflows.append((path, text, new))
             if args.bootstrap:
                 if change := launcher_change(
                     root, common, revision, launcher_source.decode()
@@ -183,10 +216,10 @@ def main(argv, repo=None):
     if errors:
         raise Failure("Check the errors above. No pins changed")
     if update:
-        count = f"{len(changes)} pin(s) and {len(launchers)} launcher(s)"
+        count = f"{len(changes)} pin(s), {len(workflows)} workflow(s) and {len(launchers)} launcher(s)"
         if args.dry_run:
             say(f"Would update {count}")
         else:
-            workshop.replace_files(changes + launchers)
+            workshop.replace_files(changes + workflows + launchers)
             say(f"Updated {count}. Review the changes before committing")
     return 0

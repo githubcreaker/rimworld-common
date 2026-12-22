@@ -1,53 +1,11 @@
-name: XML
+name: Checks
 "on":
   - push
   - pull_request
 permissions:
   contents: read
 jobs:
-  xml:
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.14", "3.x"]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          path: mod
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-          check-latest: true
-      - name: Read the pinned common commit
-        id: pin
-        shell: bash
-        run: |
-          set -euo pipefail
-          IFS= read -r header < mod/Tests/Release/common.sha256
-          if [[ ! "$header" =~ ^"# commit "([a-f0-9]{40})$ ]]; then
-            echo "Invalid common.sha256 commit header" >&2
-            exit 1
-          fi
-          echo "commit=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
-        with:
-          repository: githubcreaker/rimworld-common
-          ref: ${{ steps.pin.outputs.commit }}
-          path: rimworld-common
-          persist-credentials: false
-      - name: Verify the shared tools
-        shell: bash
-        run: |-
-          set -euo pipefail
-          python3 -I rimworld-common/Tests/run.py fingerprint > "$RUNNER_TEMP/common.sha256"
-          cmp mod/Tests/Release/common.sha256 "$RUNNER_TEMP/common.sha256"
-      - name: Test the XML check
-        run: python3 -I -m unittest discover -s rimworld-common/Tests/Release -p test_xmlcheck.py
-      - name: Check the mod
-        run: python3 -I rimworld-common/Tests/run.py --repo mod xml
-      - name: Validate the game profile
-        run: python3 -I rimworld-common/Tests/run.py --repo mod validate
-      - name: Test the mod scenarios
-        run: python3 -I -m unittest discover -s mod/Tests/Runner
+  mod:
+    name: Mod
+    # `pins update` keeps this commit the same as the one in Tests/Release/common.sha256.
+    uses: githubcreaker/rimworld-common/.github/workflows/mod.yml@0000000000000000000000000000000000000000

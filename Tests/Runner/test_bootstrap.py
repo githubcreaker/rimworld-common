@@ -4,11 +4,13 @@ import ast
 import contextlib
 import io
 import os
+import re
 import shlex
 import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +18,7 @@ from unittest.mock import patch
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "Release"))
 import bootstrap
+import pins
 import release
 import workshop
 from test_release import ABOUT, DECLARATIONS, MINIMAL, common_checkout, git, repository
@@ -466,7 +469,7 @@ class Pins(Checkout):
             git(self.mod, "commit", "-qm", "Update only the pin")
         self.assertIn("launcher differs", self.pins("status"))
         self.assertIn(
-            "0 pin(s) and 1 launcher",
+            "0 pin(s), 0 workflow(s) and 1 launcher",
             self.pins("update", "--all", "--bootstrap", "--dry-run"),
         )
         self.assertEqual(launcher.read_bytes(), initial)
@@ -477,7 +480,7 @@ class Pins(Checkout):
         )
         self.assertNotIn("launcher differs", self.pins("status"))
         self.assertIn(
-            "Updated 0 pin(s) and 0 launcher(s)",
+            "Updated 0 pin(s), 0 workflow(s) and 0 launcher(s)",
             self.pins("update", "--all", "--bootstrap"),
         )
 
@@ -494,6 +497,132 @@ class Pins(Checkout):
         self.assertIn("Tools changed", self.pins("status"))
         self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
         self.assertFalse(self.cache.exists())
+
+    def test_status_points_out_a_change_to_the_shared_workflow(self):
+        (self.common / pins.WORKFLOW).parent.mkdir(parents=True)
+        self.advance(pins.WORKFLOW)
+        self.assertIn("Shared workflow changed", self.pins("status"))
+
+    def add_workflow(self, root, text, name="xml.yml"):
+        path = root / ".github/workflows" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode())
+        return path
+
+    def test_adopting_the_template_sets_the_workflow_to_the_pinned_commit(self):
+        template = (TESTS / "CI/xml.yml").read_text()
+        other = self.make_mod("New", pinned=False)
+        workflow = self.add_workflow(other, template)
+        output = self.pins("update", "--repo", other, "--bootstrap")
+        self.assertIn("Updated 1 pin(s), 1 workflow(s) and 1 launcher(s)", output)
+        self.assertEqual(
+            workflow.read_text(), template.replace("0" * 40, self.revision)
+        )
+        self.assertNotIn("another commit", self.pins("status", "--repo", other))
+        self.assertTrue((TESTS.parent / pins.WORKFLOW).is_file())
+
+    def test_update_changes_only_the_commit_in_a_workflow(self):
+        call = f"{pins.REPOSITORY}/{pins.WORKFLOW}"
+        text = (
+            f"# uses: {call}@main\n"
+            "jobs:\n"
+            f"  mod:\n    uses: {call}@{self.revision} # shared\n"
+            f'  again:\n    uses: "{call}@{self.revision}"\n'
+            f"  other:\n    uses: someone/else/{pins.WORKFLOW}@{self.revision}\n"
+        )
+        first = self.add_workflow(self.mod, text)
+        second = self.add_workflow(self.mod, text.replace("\n", "\r\n"), "more.yaml")
+        unrelated = self.add_workflow(self.mod, "name: Mine\n", "mine.yml")
+        git(self.mod, "add", ".github")
+        git(self.mod, "commit", "-qm", "Call the shared workflow")
+        text += "# A local edit\n"
+        first.write_bytes(text.encode())
+        self.advance()
+        new = git(self.common, "rev-parse", "HEAD")
+
+        self.assertIn(
+            "Would update 1 pin(s), 2 workflow(s)",
+            self.pins("update", "--all", "--dry-run"),
+        )
+        self.assertEqual(first.read_bytes().decode(), text)
+        self.assertIn("Updated 1 pin(s), 2 workflow(s)", self.pins("update", "--all"))
+        expected = text.replace(f"{call}@{self.revision}", f"{call}@{new}")
+        self.assertEqual(first.read_bytes().decode(), expected)
+        self.assertEqual(
+            second.read_bytes().decode(),
+            expected.removesuffix("# A local edit\n").replace("\n", "\r\n"),
+        )
+        self.assertEqual(unrelated.read_text(), "name: Mine\n")
+        self.assertEqual(git(self.mod, "diff", "--cached", "--name-only"), "")
+        self.assertIn("Updated 0 pin(s), 0 workflow(s)", self.pins("update", "--all"))
+
+    def test_a_workflow_left_behind_is_reported_and_repaired(self):
+        call = f"jobs:\n  mod:\n    uses: {pins.REPOSITORY}/{pins.WORKFLOW}@"
+        workflow = self.add_workflow(self.mod, call + "f" * 40)
+        self.assertIn(
+            "Current, xml.yml names another commit", self.pins("status", "--all")
+        )
+        self.assertIn("Updated 0 pin(s), 1 workflow(s)", self.pins("update", "--all"))
+        self.assertEqual(workflow.read_text(), call + self.revision)
+        self.assertNotIn("another commit", self.pins("status"))
+
+    def test_an_unusable_workflow_stops_a_bulk_update(self):
+        second = self.make_mod("Second")
+        call = f"jobs:\n  mod:\n    uses: {pins.REPOSITORY}/{pins.WORKFLOW}@"
+        self.advance()
+        workflow = self.add_workflow(second, call + "main")
+        for ref in ("main", self.revision[:12], ""):
+            workflow.write_text(call + ref)
+            self.assertIn(
+                "Expected a full common commit",
+                self.pins("update", "--all", expected=2),
+            )
+            self.assertEqual(workflow.read_text(), call + ref)
+        outside = self.root / "outside.yml"
+        outside.write_text(call + self.revision)
+        workflow.unlink()
+        workflow.symlink_to(outside)
+        self.assertIn(
+            f"Expected a regular file at {workflow}",
+            self.pins("update", "--all", expected=2),
+        )
+        self.assertEqual(outside.read_text(), call + self.revision)
+        for root in (self.mod, second):
+            self.assertEqual((root / release.LOCK).read_bytes(), self.pin)
+
+    def test_shared_workflow_stops_when_the_mod_pins_another_commit(self):
+        # Run the workflow's own step. It checks out common at its own commit.
+        source = (TESTS.parent / pins.WORKFLOW).read_text()
+        self.assertIn("ref: ${{ job.workflow_sha }}\n", source)
+        step = re.search(
+            r"name: Verify the shared tools\n.*?run: \|-\n(.*?)\n {8}\w",
+            source,
+            re.DOTALL,
+        )
+        assert step
+        self.mod.rename(self.root / "mod")
+        lock = self.root / "mod" / release.LOCK
+
+        def verify():
+            return subprocess.run(
+                ["bash", "-c", textwrap.dedent(step[1])],
+                cwd=self.root,
+                env=dict(os.environ, RUNNER_TEMP=str(self.root)),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        result = verify()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lock.write_bytes(self.pin.replace(self.revision.encode(), b"f" * 40))
+        result = verify()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("< # commit " + "f" * 40, result.stdout)
+        self.assertIn("> # commit " + self.revision, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        lock.unlink()
+        self.assertEqual(verify().returncode, 1)
 
     def test_updates_selected_mod_then_all_without_staging_or_touching_other_edits(
         self,

@@ -1,0 +1,196 @@
+# Each mod calls this workflow at the common commit it pins. See README.md.
+name: Mod checks
+"on":
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  xml:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14", "3.x"]
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout-mod
+        uses: actions/checkout@v7
+        with:
+          path: mod
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          check-latest: true
+      - &checkout-common
+        uses: actions/checkout@v7
+        with:
+          repository: githubcreaker/rimworld-common
+          ref: ${{ job.workflow_sha }}
+          path: rimworld-common
+          persist-credentials: false
+      - &verify-common
+        name: Verify the shared tools
+        shell: bash
+        run: |-
+          set -euo pipefail
+          python3 -I rimworld-common/Tests/run.py fingerprint > "$RUNNER_TEMP/common.sha256"
+          if ! diff mod/Tests/Release/common.sha256 "$RUNNER_TEMP/common.sha256"; then
+            echo "::error::The mod's pin doesn't match this workflow's commit. Run pins update."
+            exit 1
+          fi
+        working-directory: .
+      - name: Test the XML check
+        run: python3 -I -m unittest discover -s rimworld-common/Tests/Release -p test_xmlcheck.py
+      - name: Check the mod
+        run: python3 -I rimworld-common/Tests/run.py --repo mod xml
+      - name: Validate the game profile
+        run: python3 -I rimworld-common/Tests/run.py --repo mod validate
+      - name: Ensure xmllint is available
+        run: |-
+          if ! command -v xmllint >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libxml2-utils
+          fi
+      - name: Test the mod scenarios
+        run: python3 -I -m unittest discover -s mod/Tests/Runner
+  build:
+    name: Build the C# code
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: mod
+    env:
+      # RimWorld's signatures without its code. Match the game version the mods support.
+      RIMREF_VERSION: 1.7.5041
+      RIMREF_SHA256: 72d0ab43bab954e90cae182b0d99fb57de961743600302891812c6e2a79be97b
+      # Match the version in the Harmony mod.
+      HARMONY_VERSION: 3.0.0-rc.11
+      HARMONY_SHA256: b57dece7662dd9c5b59912191d9cd77b471ec9d0fd33dc66d78ba56d698263a8
+    steps:
+      - *checkout-mod
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          check-latest: true
+      - *checkout-common
+      - *verify-common
+      - name: Download the reference assemblies
+        run: |-
+          fetch() {
+            local id=$1 version=$2 sha256=$3 package="$RUNNER_TEMP/$1.nupkg"
+            curl -fsSL --retry 3 -o "$package" \
+              "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg"
+            printf '%s  %s\n' "$sha256" "$package" | sha256sum --check -
+            unzip -q "$package" -d "$RUNNER_TEMP/$id"
+          }
+          fetch krafs.rimworld.ref "$RIMREF_VERSION" "$RIMREF_SHA256"
+          fetch lib.harmony.ref "$HARMONY_VERSION" "$HARMONY_SHA256"
+      - name: Build the mod and its in-game tests
+        run: |-
+          dotnet --version
+          build=(
+            dotnet build -c Release --disable-build-servers -nologo
+            "-p:RimWorldManagedDir=$RUNNER_TEMP/krafs.rimworld.ref/ref/net10.0"
+            "-p:HarmonyAssembly=$RUNNER_TEMP/lib.harmony.ref/ref/netstandard2.0/0Harmony.dll"
+            "-p:HarmonyDll=$RUNNER_TEMP/lib.harmony.ref/ref/netstandard2.0/0Harmony.dll"
+          )
+          git ls-files -z -- '*.csproj' ':!Tests/' | xargs -0 -r -n 1 "${build[@]}" -warnaserror
+          git ls-files -z -- 'Tests/*.csproj' | xargs -0 -r -n 1 "${build[@]}"
+  checks:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: mod
+    env:
+      RUFF_VERSION: 0.17.8
+      TY_VERSION: 1.5.0
+      RUMDL_VERSION: 0.4.2
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+      VALE_VERSION: 3.32.0
+      VALE_SHA256: 2ef171fe912ba94b3d0c41460920140484704c78d5fcb21207b7279938124252
+    steps:
+      - *checkout-mod
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          check-latest: true
+      - *checkout-common
+      - *verify-common
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.14.0
+          enable-cache: false
+      - name: Lint Python with Ruff
+        run: uvx "ruff@$RUFF_VERSION" check .
+      - name: Check Python formatting with Ruff
+        run: uvx "ruff@$RUFF_VERSION" format --check .
+      - name: Check Python types with ty
+        run: |-
+          uvx "ty@$TY_VERSION" check --python-version 3.14 \
+            --extra-search-path ../rimworld-common/Tests/InGame \
+            --extra-search-path ../rimworld-common/Tests/Release .
+      - name: Lint Markdown with rumdl
+        run: uvx "rumdl@$RUMDL_VERSION" check .
+      - name: Ensure xsltproc and ShellCheck are available
+        run: |-
+          if ! command -v xsltproc >/dev/null || ! command -v shellcheck >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xsltproc shellcheck
+          fi
+      - name: Install Vale
+        run: |-
+          dir="$RUNNER_TEMP/vale-bin"
+          mkdir -p "$dir"
+          archive="$RUNNER_TEMP/vale.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/vale-cli/vale/releases/download/v${VALE_VERSION}/vale_${VALE_VERSION}_Linux_64-bit.tar.gz"
+          printf '%s  %s\n' "$VALE_SHA256" "$archive" | sha256sum --check -
+          tar -xzf "$archive" -C "$dir" vale
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Test the Vale rules and wrapper
+        run: |-
+          vale --version
+          python3 -I -m unittest discover -s ../rimworld-common/.vale/tests
+          if [[ -d .vale/tests ]]; then
+            python3 -I -m unittest discover -s .vale/tests
+          fi
+      - name: Check Markdown, XML, C# comments and straight quotes
+        run: python3 -I .vale/lint.py
+      - name: Review Python comments and docstrings (informational)
+        run: git ls-files -z -- '*.py' | xargs -0 -r python3 -I ../rimworld-common/.vale/lint.py --only python --
+      - name: Lint shell scripts with ShellCheck
+        run: git ls-files -z -- '*.sh' '*.bash' '*.dash' '*.ksh' | xargs -0 -r shellcheck --
+      - name: Lint GitHub Actions workflows
+        run: |-
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$archive" | sha256sum --check -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          shopt -s nullglob
+          "$RUNNER_TEMP/actionlint" .github/workflows/*.{yml,yaml}
+      - name: Validate XML, MSBuild files and TOML
+        shell: python
+        run: |-
+          import subprocess
+          import tomllib
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          files = subprocess.check_output(
+              ["git", "ls-files", "-z", "*.xml", "*.csproj", "*.props", "*.targets", "*.toml"]
+          )
+          for name in files.decode().split("\0"):
+              if not name:
+                  continue
+              path = Path(name)
+              print(f"Checking {path}", flush=True)
+              with path.open("rb") as source:
+                  if path.suffix == ".toml":
+                      tomllib.load(source)
+                  else:
+                      ET.parse(source)

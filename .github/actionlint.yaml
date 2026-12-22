@@ -1,0 +1,5 @@
+paths:
+  .github/workflows/mod.yml:
+    ignore:
+      # GitHub provides `job.workflow_sha`, but actionlint 1.7.12 doesn't know it.
+      - 'property "workflow_sha" is not defined in object type'

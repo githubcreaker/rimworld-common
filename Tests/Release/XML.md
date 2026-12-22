@@ -16,13 +16,10 @@ means success, 1 means problems were found and 2 means the arguments or
 inputs were invalid. Each diagnostic includes a path and a line number.
 The [release check](RELEASE.md#check) also runs these checks.
 
-Use the [workflow template](../CI/xml.yml) in the mod's
-`.github/workflows/xml.yml`. It runs on Ubuntu with Python 3.14 and the
-latest stable Python 3 release (`3.x`). Each job checks out the common commit named
-by `Tests/Release/common.sha256`, verifies the checksums, tests the shared
-checker and runs it in the mod checkout. It also validates the game profile
-and runs the mod's own tests in `Tests/Runner/`. Preserve any extra steps
-in an existing workflow.
+The [shared workflow](../../README.md#check-mods-on-github) runs this check
+on GitHub with Python 3.14 and the latest stable Python 3 release (`3.x`).
+To use it in a mod, copy the [workflow template](../CI/xml.yml) to
+`.github/workflows/xml.yml`.
 
 For a repository without release settings, use the standalone checker in
 an adjacent common checkout.

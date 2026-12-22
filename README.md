@@ -53,9 +53,11 @@ python3 -I Tests/run.py pins update --all
 `pins status` compares adjacent mod checkouts with the committed tools
 without fetching or writing files. A documentation-only change can wait
 until a mod next needs an update. Unchanged tool checksums can also mean
-changes to tests or workflows. Review those changes separately. The status
-also reports a missing launcher or a launcher that differs from the one
-at the common checkout's `HEAD`.
+changes to tests. Review those changes separately. The status points out a
+change to the [shared workflow](#check-mods-on-github) when the tools are
+unchanged. It also reports a missing launcher, a launcher that differs from
+the one at the common checkout's `HEAD` and a mod workflow that names a
+different commit than the pin.
 
 Push the reviewed common commit before adopting it in a mod. Updates require
 a clean shared `Tests/` tree. Use `--repo PATH` for one mod or repeat it for
@@ -64,16 +66,57 @@ Use `--dry-run` to preview the selection. The command checks every selected
 pin against local Git history before writing any changes. It preserves
 unrelated edits and leaves staging, commits and pushes to you.
 
+An update writes the commit to `Tests/Release/common.sha256` and to each
+file in `.github/workflows/` that calls the shared workflow. Commit those
+files together.
+
 Add `--bootstrap` to install the [launcher](Tests/Release/bootstrap.py) or
 refresh an official copy, even after updating just the pin. The command
 compares the launcher with versions in the pinned revision's first-parent
 history. Fetch that history first if your checkout is shallow. Local edits
-and custom launchers block a refresh. Without this option, updates only
-change `Tests/Release/common.sha256`.
+and custom launchers block a refresh. Without this option, updates leave
+the launcher alone.
 
 ```bash
 python3 -I Tests/run.py pins update --all --bootstrap --dry-run
 python3 -I Tests/run.py pins update --all --bootstrap
+```
+
+## Check mods on GitHub
+
+Mods share one [GitHub Actions workflow](.github/workflows/mod.yml). Each
+mod's own workflow is a short file that calls it at the pinned commit, so a
+change here reaches a mod only when you update its pin. Every job stops if
+the pin and the workflow's commit differ. All jobs run on Ubuntu.
+
+- `xml` runs with Python 3.14 and the latest stable Python 3 (`3.x`). It
+  tests the shared XML checker, checks the mod's XML and game profile and
+  runs the mod's tests in `Tests/Runner/`.
+- `Build the C# code` compiles every C# project in the mod without RimWorld
+  installed. A compiler warning fails the job, except in `Tests/`. It doesn't
+  compare the result with the committed DLL. `release qualify` does that,
+  using the installed game.
+- `Repository checks` runs the linters, the mod's `.vale/lint.py` and checks
+  that the XML, MSBuild and TOML files parse.
+
+The build uses [RimRef](https://github.com/krafs/RimRef), a NuGet package
+that describes the game's types and methods without including their code,
+and a similar package for Harmony. Each project must accept these MSBuild
+properties in place of the installed files.
+
+| Property | Value |
+| --- | --- |
+| `RimWorldManagedDir` | Folder with the game's assemblies |
+| `HarmonyAssembly` or `HarmonyDll` | Path of `0Harmony.dll`, if the project uses Harmony |
+
+After testing the mods on a new version of RimWorld, change `RIMREF_VERSION`
+and `RIMREF_SHA256` in the shared workflow. Change the Harmony pair when the
+Harmony mod updates. This prints the checksum of a RimRef version. For
+Harmony, use the package name `lib.harmony.ref`.
+
+```bash
+package=krafs.rimworld.ref version=1.7.5041
+curl -fsSL "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg" | shasum -a 256
 ```
 
 ## Develop the shared tools
@@ -105,7 +148,7 @@ python3 -I Tests/run.py game --help
 
 | Command | What it does |
 | --- | --- |
-| `fingerprint` | Prints the common commit and checksums for a clean checkout. The mod's XML workflow compares this output with its pin. |
+| `fingerprint` | Prints the common commit and checksums for a clean checkout. The [shared workflow](#check-mods-on-github) compares this output with the mod's pin. |
 | `pins status`, `pins update` | [Compare and update mod pins](#manage-common-revisions) from this checkout. |
 | `validate` | Checks the shared runner command, profile, shipped files, test mods, recorded versions and release groups. Tries Workshop group edits in memory. |
 | `xml [paths...]` | Checks the working tree, including test mods, translations and version consistency. See [XML rules](Tests/Release/XML.md). |
@@ -156,7 +199,12 @@ subscriptions. Their checks cover that mod's input files only. Use
    | [Same Room Lovin'](https://github.com/githubcreaker/rimworld-same-room-lovin/tree/main/Tests/InGame) | Scenario-specific Workshop mods and expected log errors |
    | [Old Wounds](https://github.com/githubcreaker/rimworld-old-wounds/tree/main/Tests/InGame) | Save and removal tests, coverage, previews and reporting |
 
-3. Review the common commit and push it before pinning it. With the common
+3. Copy the [workflow template](Tests/CI/xml.yml) to
+   `.github/workflows/xml.yml`. It calls the [shared workflow](#check-mods-on-github).
+   Add jobs of your own beside the `mod` job. The next step replaces the
+   zeros with the pinned commit.
+
+4. Review the common commit and push it before pinning it. With the common
    checkout beside your mod, run these commands from the mod root.
 
    ```bash
@@ -168,12 +216,8 @@ subscriptions. Their checks cover that mod's input files only. Use
    python3 -I Tests/run.py test-runner --all
    ```
 
-4. Add the [workflow template](Tests/CI/xml.yml) as `.github/workflows/xml.yml`.
-   Merge the steps into an existing workflow to preserve its other checks.
-   The workflow checks out the pinned revision beside the mod, verifies the
-   checksums and runs the XML tests, XML check, profile validation and local
-   scenario tests. Review the changes and commit the launcher, pin, settings,
-   profile, supporting files, tests and workflow together.
+5. Review the changes and commit the launcher, pin, settings, profile,
+   supporting files, tests and workflow together.
 
 The selected mod commit chooses its release runner. The shared `release`
 command can check an unpinned source for development, but a missing pin
