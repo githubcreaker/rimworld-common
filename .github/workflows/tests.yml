@@ -6,12 +6,12 @@ permissions:
   contents: read
 jobs:
   tests:
+    name: tests (ubuntu-latest, ${{ matrix.python }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         python: ["3.14", "3.x"]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:

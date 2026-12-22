@@ -180,16 +180,21 @@ prevents publishing. A mismatched pin fails the check. See the
 
 ## Test the framework
 
-From this checkout run `python3 -m unittest discover -s Tests`. GitHub
-Actions runs the suite on Ubuntu and macOS with Python 3.14 and the latest
-stable Python 3 release (`3.x`). These tests use temporary repositories,
-a simulated Steam client and stand-in processes
-for timeouts, wrong mods, exit failures and crash recovery. Run
-`validate`, `test-deploy` and `test-runner --all` against each mod for integration
-coverage. Close RimWorld first. The stand-in needs the installed game
-assemblies and Workshop items. It uses the mod's own profile and runner
-command in a disposable snapshot. It omits the pin in that snapshot so
-the rehearsal can exercise unpublished changes. It checks staging, log
+GitHub Actions runs all jobs on Ubuntu. It runs the shared suite and
+generates the revision fingerprint with both Python 3.14 and the latest
+stable Python 3 release (`3.x`). The tests use temporary repositories,
+a simulated Steam client and stand-in processes for timeouts, wrong mods,
+exit failures and crash recovery.
+
+On macOS, run `python3 -m unittest discover -s Tests` from this checkout
+to check native file locking and process handling. To match both CI jobs,
+run the suite with `python3.14` and the latest stable Python 3.
+
+For local integration coverage on macOS, run `validate`, `test-deploy` and
+`test-runner --all` against each mod. Close RimWorld first. The stand-in
+needs the installed game assemblies and Workshop items. It uses the
+mod's own profile and runner command in a disposable snapshot. It omits
+the pin so the rehearsal can exercise unpublished changes. It checks staging, log
 parsing and restoration using generated logs. A real game run exercises
 the C# assertions inside RimWorld.
 
