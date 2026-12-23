@@ -1097,7 +1097,16 @@ class Languages(unittest.TestCase):
         )
         self.assertEqual(parsed.translations.def_fields, {"Demo.Event": ("label",)})
         self.assertEqual(parsed.translations.test_languages, "Tests/Languages")
+        self.assertEqual(parsed.translations.gender_arguments, ())
+        self.assertEqual(
+            with_options(
+                'gender_arguments = ["LOVER_sex"]'
+            ).translations.gender_arguments,
+            ("LOVER_sex",),
+        )
         for setting in (
+            'gender_arguments = "LOVER_sex"',
+            "gender_arguments = [1]",
             'test_languages = "../outside"',
             'test_languages = "Example/Languages"',
             "def_fields = { JobDef = [] }",

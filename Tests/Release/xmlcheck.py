@@ -141,6 +141,129 @@ CHOICES = {
     "humanlike": (2,),
     "multiple": (2,),
 }
+# The names the game knows after an argument's underscore, for every kind of argument together.
+SUB_SYMBOLS = frozenset(
+    """
+    adjective age ageFull age_numCase bestRoyalTitle bestRoyalTitleDef bestRoyalTitleIndef
+    chronologicalAge definite factionName factionPawnSingular factionPawnSingularDef
+    factionPawnSingularIndef factionPawnsPlural factionPawnsPluralDef factionPawnsPluralIndef
+    factionRoyalFavorLabel gender genderNoun genderResolved humanlike indefinite kind kindBase
+    kindBaseDef kindBaseIndef kindBasePlural kindBasePluralDef kindBasePluralIndef kindDef kindIndef
+    kindPlural kindPluralDef kindPluralIndef label labelCap labelCapDef labelCapIndef labelDef
+    labelIndef labelNoParenthesis labelNoParenthesisDef labelNoParenthesisIndef labelNoun
+    labelPlural labelPluralDef labelPluralIndef labelShort labelShortDef labelShortIndef
+    leaderNameDef leaderObjective leaderPossessive leaderPronoun legalStatus lifeStage
+    lifeStageAdjective lifeStageDef lifeStageIndef memberName memberNameDef memberNameIndef
+    memberNamePlural multiple name nameDef nameFull nameFullDef nameIndef numCase objective ordinal
+    parentage pawnSingular pawnSingularDef pawnSingularIndef pawnsPlural pawnsPluralDef
+    pawnsPluralIndef percentage percentageEmptyZero plural pluralDef pluralIndef possessive pronoun
+    quality race raceDef raceIndef relationInfo relationInfoInParentheses replace royalFavorLabel
+    royalTitleInCurrentFaction royalTitleInCurrentFactionDef royalTitleInCurrentFactionIndef time
+    title titleDef titleIndef xenotype
+    """.split()  # noqa: SIM905 - a list literal puts each name on its own line
+)
+# The sub-symbols that pick a plural by number. Only the game's Russian has them, with this many forms.
+NUMBER_CASES = {"numCase", "age_numCase"}
+NUMBER_CASE_LANGUAGE, NUMBER_CASE_FORMS = "Russian", 3
+# An argument of the replace function, as "old"-"new".
+REPLACEMENT = re.compile(r'(?P<old>[^"]*)"-"[^"]*"')
+# Stands for a nested {...} among a function's arguments, as XML can't hold this character.
+NESTED = "\0"
+
+# The game's languages, by the full names of their folders. A mod can also use the part before the bracket.
+GAME_LANGUAGES = (
+    "English",
+    "Catalan (Català)",
+    "ChineseSimplified (简体中文)",
+    "ChineseTraditional (繁體中文)",
+    "Czech (Čeština)",
+    "Danish (Dansk)",
+    "Dutch (Nederlands)",
+    "Estonian (Eesti)",
+    "Finnish (Suomi)",
+    "French (Français)",
+    "German (Deutsch)",
+    "Greek (Ελληνικά)",
+    "Hungarian (Magyar)",
+    "Italian (Italiano)",
+    "Japanese (日本語)",
+    "Korean (한국어)",
+    "Norwegian (Norsk Bokmål)",
+    "Polish (Polski)",
+    "Portuguese (Português)",
+    "PortugueseBrazilian (Português Brasileiro)",
+    "Romanian (Română)",
+    "Russian (Русский)",
+    "Slovak (Slovenčina)",
+    "Spanish (Español(Castellano))",
+    "SpanishLatin (Español(Latinoamérica))",
+    "Swedish (Svenska)",
+    "Turkish (Türkçe)",
+    "Ukrainian (Українська)",
+    "Vietnamese (tiếng Việt)",
+)
+SHORT_LANGUAGES = {name.partition(" (")[0] for name in GAME_LANGUAGES}
+# What the game reads directly in a language's folder.
+LANGUAGE_FILES = ("LanguageInfo.xml", "LangIcon.png", "FriendlyName.txt")
+LANGUAGE_FOLDERS = ("Keyed", "DefInjected", "Strings", "WordInfo", "Backstories")
+OLD_LANGUAGE_FOLDERS = {"CodeLinked": "Keyed", "DefLinked": "DefInjected"}
+GENDER_FILES = ("Male.txt", "Female.txt", "Neuter.txt")
+# The text the game takes for an entry nobody has translated yet.
+UNTRANSLATED = "TODO"
+# The game's own types of Def, which a DefInjected folder names without a namespace.
+DEF_TYPES = frozenset(
+    """
+    AbilityCategoryDef AbilityDef AbilityGroupDef AnimationDef AnomalyPlaystyleDef ApparelLayerDef
+    BabyPlayDef BackstoryDef BeardDef BillRepeatModeDef BillStoreModeDef BiomeDef BodyDef
+    BodyPartDef BodyPartGroupDef BodyPartTagDef BodyTypeDef BossDef BossgroupDef BuildableDef
+    ChemicalDef ClamorDef ColorDef ComplexLayoutDef ComplexThreatDef ConceptDef
+    CreepJoinerAggressiveDef CreepJoinerBaseDef CreepJoinerBenefitDef CreepJoinerDownsideDef
+    CreepJoinerFormKindDef CreepJoinerRejectionDef CultureDef DamageArmorCategoryDef DamageDef
+    DebugTabMenuDef DesignationCategoryDef DesignationDef DesignatorDropdownGroupDef DifficultyDef
+    DrawStyleCategoryDef DrawStyleDef DrugPolicyDef DutyDef EffecterDef EntityCategoryDef
+    EntityCodexEntryDef ExpansionDef ExpectationDef FactionDef FeatureDef FleckDef FleshTypeDef
+    FurDef GameConditionDef GameSetupStepDef GatheringDef GauranlenTreeModeDef GenStepDef
+    GeneCategoryDef GeneDef GeneTemplateDef GeneratedLocationDef GlobalWorldDrawLayerDef
+    GoodwillSituationDef GraphicStateDef GravshipComponentTypeDef HairDef HeadTypeDef HediffDef
+    HediffGiverSetDef HibernatableStateDef HistoryAutoRecorderDef HistoryAutoRecorderGroupDef
+    HistoryEventDef IdeoColorDef IdeoFoundationDef IdeoIconDef IdeoPresetCategoryDef IdeoPresetDef
+    IdeoStoryPatternDef IdeoSymbolPartDef ImpactSoundTypeDef ImplementOwnerTypeDef
+    IncidentCategoryDef IncidentDef IncidentTargetTagDef InfectionPathwayDef InspirationDef
+    InstructionDef InteractionDef InventoryStockGroupDef IssueDef JobDef JoyGiverDef JoyKindDef
+    KeyBindingCategoryDef KeyBindingDef KnowledgeCategoryDef LandingOutcomeDef LandmarkDef LayoutDef
+    LayoutRoomDef LearningDesireDef LetterDef LifeStageDef LogEntryDef MainButtonDef ManeuverDef
+    MapGeneratorDef MapMeshFlagDef MaterialDef MechWeightClassDef MechWorkModeDef MeditationFocusDef
+    MemeDef MemeGroupDef MentalBreakDef MentalFitDef MentalStateDef MessageTypeDef MonolithLevelDef
+    MusicSequenceDef MusicTransitionDef MutantDef NeedDef NegativeFishingOutcomeDef
+    OptionCategoryDef OrbitalDebrisDef OrderedTakeGroupDef PathGridDef PawnCapacityDef PawnColumnDef
+    PawnGroupKindDef PawnKindDef PawnRelationDef PawnRenderNodeTagDef PawnRenderTreeDef PawnTableDef
+    PawnsArrivalModeDef PitGateIncidentDef PlaceDef PlanetLayerDef PlanetLayerSettingsDef PreceptDef
+    PrefabDef PrisonerInteractionModeDef PsychicRitualDef PsychicRitualDef_BloodRain
+    PsychicRitualDef_Brainwipe PsychicRitualDef_Chronophagy PsychicRitualDef_ImbueDeathRefusal
+    PsychicRitualDef_InvocationCircle PsychicRitualDef_NeurosisPulse PsychicRitualDef_Philophagy
+    PsychicRitualDef_PleasurePulse PsychicRitualDef_Psychophagy PsychicRitualDef_SkipAbduction
+    PsychicRitualDef_SkipAbductionPlayer PsychicRitualDef_SummonAnimals
+    PsychicRitualDef_SummonFleshbeasts PsychicRitualDef_SummonFleshbeastsPlayer
+    PsychicRitualDef_SummonPitGate PsychicRitualDef_SummonShamblers PsychicRitualDef_VoidProvocation
+    PsychicRitualRoleDef PsychicRitualRoleDef_DeathRefusalTarget QuestScriptDef
+    RaidAgeRestrictionDef RaidStrategyDef RecipeDef RecordDef RenderSkipFlagDef ResearchProjectDef
+    ResearchProjectTagDef ResearchTabDef ReservationLayerDef RitualAttachableOutcomeEffectDef
+    RitualBehaviorDef RitualObligationTargetFilterDef RitualOutcomeEffectDef RitualPatternDef
+    RitualTargetFilterDef RitualVisualEffectDef RiverDef RoadDef RoadPathingDef RoadWorldLayerDef
+    RoofDef RoomPartDef RoomPart_BarricadeDef RoomPart_CrateDef RoomPart_GestationTankDef
+    RoomPart_ThingDef RoomRoleDef RoomStatDef RoyalTitleDef RoyalTitlePermitDef RuleDef RulePackDef
+    ScatterableDef ScenPartDef ScenarioDef ShaderDef ShaderTypeDef ShipJobDef SitePartDef
+    SketchResolverDef SkillDef SlaveInteractionModeDef SongDef SoundDef SpecialThingFilterDef
+    StatCategoryDef StatDef StorytellerDef StructureLayoutDef StuffAppearanceDef StuffCategoryDef
+    StyleCategoryDef StyleItemCategoryDef StyleItemDef SubcameraDef SurgeryOutcomeEffectDef TaleDef
+    TattooDef TerrainAffordanceDef TerrainDef TerrainTemplateDef ThingCategoryDef ThingDef
+    ThingSetMakerDef ThingStyleDef ThinkTreeDef ThoughtDef TileMutatorDef TimeAssignmentDef
+    TipSetDef ToolCapacityDef TraderKindDef TrainabilityDef TrainableDef TraitDef
+    TransferableSorterDef TransportShipDef WeaponCategoryDef WeaponClassDef WeaponClassPairDef
+    WeaponTraitDef WeatherDef WorkGiverDef WorkGiverEquivalenceGroupDef WorkTypeDef WorldGenStepDef
+    WorldObjectDef XenotypeDef XenotypeIconDef
+    """.split()  # noqa: SIM905 - a list literal puts each name on its own line
+)
 BOMS = (
     (codecs.BOM_UTF32_LE, "UTF-32"),
     (codecs.BOM_UTF32_BE, "UTF-32"),
@@ -936,9 +1059,10 @@ class Checker:
 
     # ----- Translations
 
-    def keyed(self, path, root, keys):
+    def keyed(self, path, root, keys, language=None, gender_arguments=()):
         """keys holds those of the language's files in one folder so far, to find one given twice. Returns the file's
-        own, as {key: (text, line)}."""
+        own, as {key: (text, line)}. language is None for one a mod adds, which can have functions and plurals of its
+        own, so that those aren't checked."""
         own = {}
         if root.tag != "LanguageData":
             self.add(path, root.line, f"the root is <{root.tag}>, not <LanguageData>")
@@ -958,9 +1082,103 @@ class Checker:
                 continue
             keys[node.tag] = (f"{path}:{node.line}", node.text, path, node.line)
             own[node.tag] = (node.text, node.line)
-            for problem in grammar_problems(node.text):
+            if node.text == UNTRANSLATED:
+                self.add(
+                    path,
+                    node.line,
+                    f"{node.tag} is still {UNTRANSLATED}: "
+                    + (
+                        "give it an English text"
+                        if language == "English"
+                        else "translate it, or remove it so that the game shows the English text"
+                    ),
+                )
+                continue
+            if broken_line(node.raw):
+                self.add(path, node.line, f"{node.tag} {BROKEN_LINE}")
+            problems = grammar_problems(node.text, gender_arguments)
+            if language is not None:
+                problems += symbol_problems(node.text, language, gender_arguments)
+            for problem in problems:
                 self.add(path, node.line, f"{node.tag}: {problem}")
         return own
+
+    def language_folders(self, files, local_types, def_fields):
+        """Check where the files of a mod's translations are, given as (path, load folder, path in it): each in a
+        language the game knows, or the mod adds, and in a folder the game reads. Report a folder's problem once, at
+        its first file. Returns the names of the languages the mod adds."""
+        folders, added, wrong_case = {}, set(), set()
+        for path, where, relative in files:
+            top, language, *parts = relative.split("/")
+            if top != "Languages":
+                base = path[: -len(relative)] + top
+                if base not in wrong_case:
+                    self.add(
+                        path,
+                        1,
+                        "Linux finds the folder only as Languages: rename it",
+                        also=[base],
+                    )
+                    wrong_case.add(base)
+                continue
+            if not parts:  # a file beside the languages' folders, where the game reads an archive of one
+                if language.lower().endswith(".xml"):
+                    self.add(path, 1, "the game never reads a file here: put it in a language's folder")  # fmt: skip
+                continue
+            base = path[: -len("/".join(parts)) - 1]
+            folders.setdefault((where, base.rpartition("/")[0]), {}).setdefault(
+                language, (base, [])
+            )[1].append((path, parts))
+            if parts == ["LanguageInfo.xml"]:
+                added.add(language)
+        added -= {*GAME_LANGUAGES, *SHORT_LANGUAGES}
+        for languages in folders.values():
+            for language, (base, inside) in languages.items():
+                first = inside[0][0]
+                if (
+                    language not in GAME_LANGUAGES
+                    and language not in SHORT_LANGUAGES | added
+                ):
+                    right = next(
+                        (
+                            n
+                            for n in GAME_LANGUAGES
+                            if short_language(language).lower()
+                            == short_language(n).lower()
+                        ),
+                        None,
+                    )
+                    self.add(
+                        first,
+                        1,
+                        f"the game has no language named {language}, so it adds one: "
+                        + (
+                            f"rename the folder to {short_language(right)}"
+                            if right
+                            else "use the English name, as German, or add a LanguageInfo.xml for a new language"
+                        ),
+                        also=[base],
+                    )
+                for full in languages:
+                    if full != language and short_language(full) == language:
+                        self.add(
+                            first,
+                            1,
+                            f"the game skips the folder {language}, as the mod also has {full}: keep one of them",
+                            also=[base, languages[full][0]],
+                        )
+                seen = set()
+                for path, parts in inside:
+                    if parts[-1].startswith("."):
+                        continue  # such as .DS_Store
+                    depth, problem = language_file_problem(parts) or (0, None)
+                    if not problem and parts[0] == "DefInjected" and not def_fields:
+                        depth, problem = 2, def_type_problem(parts[1], local_types)
+                    about = "/".join([base, *parts[:depth]])
+                    if problem and about not in seen:
+                        seen.add(about)
+                        self.add(path, 1, problem, also=[about])
+        return added
 
     def def_injected(self, path, root, keys):
         entries = []
@@ -975,14 +1193,28 @@ class Checker:
                     self.add(path, node.line, "a <rep> without its <path> and <trans>")
                     continue
                 key = parts["path"].text
+                self.injected_text(path, key, parts["trans"])
+            elif not node.children:
+                if not node.text:
+                    self.add(path, node.line, f"{node.tag} is empty")
+                self.injected_text(path, node.tag, node)
             elif not node.tag.endswith(".slateRef"):  # which can hold any XML
                 for li in node.children:
                     if li.tag != "li":
                         self.add(
                             path, li.line, f"{node.tag} holds <{li.tag}>, not <li>"
                         )
-                if not node.children and not node.text:
-                    self.add(path, node.line, f"{node.tag} is empty")
+                    else:
+                        self.injected_text(path, node.tag, li)
+            # DefInjectionPackage.ProcessedPath uses the same key for [0] and .0.
+            key = key.replace("]", "").replace("[", ".")
+            if "." not in key:
+                self.add(
+                    path,
+                    node.line,
+                    f"{key} has no dot, so the game skips it: name the Def and its field, as {key}.label",
+                )
+                continue
             if key in keys:
                 self.add(
                     path,
@@ -993,6 +1225,16 @@ class Checker:
             keys.setdefault(key, (path, node.line))
             entries.append((key, node.line))
         return entries
+
+    def injected_text(self, path, key, node):
+        if node.text == UNTRANSLATED:
+            self.add(
+                path,
+                node.line,
+                f"{key} is still {UNTRANSLATED}: translate it, or remove it so that the game keeps the Def's own text",
+            )
+        elif broken_line(node.raw):
+            self.add(path, node.line, f"{key} {BROKEN_LINE}")
 
     def across_versions(self, found):
         """Reports the problems found for a mod's versions, once each, naming the versions when a problem's file loads
@@ -1089,7 +1331,7 @@ def injection_targets(found, version, folders, defs, injections, fields):
                 )
 
 
-def translations(found, version, folders, keyed):
+def translations(found, version, folders, keyed, gender_arguments=()):
     """Each translation's keys and arguments against English's, among the Keyed files the game loads from these
     folders. keyed gives each file's (folder, path in it) and (path, language, {key: (text, line)})."""
     languages, paths = {}, {}
@@ -1111,7 +1353,10 @@ def translations(found, version, folders, keyed):
             if key not in english:
                 found.note(version, path, line, f"{key} isn't an English key", paths["English"])  # fmt: skip
                 continue
-            wanted, given = arguments(english[key][0]), arguments(text)
+            if UNTRANSLATED in (text, english[key][0]):
+                continue  # reported already
+            wanted = arguments(english[key][0], gender_arguments)
+            given = arguments(text, gender_arguments)
             if given - wanted:
                 found.note(version, path, line,
                      f"{key} uses arguments English doesn't: {', '.join(sorted(given - wanted))}",
@@ -1157,6 +1402,9 @@ class Placeholder:
         self.function, self.question, self.under = False, False, False
         self.inside = self.label = self.name = self.options = self.sub = ""
 
+    def is_gender_argument(self, names):
+        return self.under and f"{self.label}_{self.sub}" in names
+
 
 def read_placeholder(text, start, found, problems):
     """Reads the {...} at start as the game's GrammarResolverSimple does, adding it, and those nested in its options
@@ -1183,6 +1431,8 @@ def read_placeholder(text, start, found, problems):
                 end = read_placeholder(text, i, found, problems)
                 if end is None:
                     return None
+                if here.function or here.sub.rstrip(" ") == "replace":
+                    here.options += NESTED
                 i = end
                 continue
             problems.append(
@@ -1232,7 +1482,7 @@ def placeholders(text):
     return found, problems
 
 
-def grammar_problems(text):
+def grammar_problems(text, gender_arguments=()):
     """What in a translated text the game can't read as an argument, as {NAME} or {NAME_definite}, a choice, as
     {COUNT_multiple ? times : time}, or a function, as {lookup: ...}. The game keeps the spaces in an argument's name
     and sub-symbol, but for those before a ?, and in a function's name."""
@@ -1268,19 +1518,192 @@ def grammar_problems(text):
                 )
             else:
                 problems.append(f"{shown} isn't an argument, a choice or a function")
-        elif here.question and here.sub in CHOICES:
+        elif here.question:
+            choice = "gender" if here.is_gender_argument(gender_arguments) else here.sub
+            if choice not in CHOICES:
+                continue
+            choices = CHOICES[choice]
             count = here.options.count(":") + 1
             if count == 1:
                 problems.append(f"{shown} has a ? with no : after it")
-            elif count not in CHOICES[here.sub]:
-                wanted = " or ".join(str(n) for n in CHOICES[here.sub])
+            elif count not in choices:
+                wanted = " or ".join(str(n) for n in choices)
                 problems.append(
-                    f"{shown} gives {count} options, where {here.sub} takes {wanted}"
+                    f"{shown} gives {count} options, where {choice} takes {wanted}"
                 )
     return problems
 
 
-def arguments(text):
+def replacement_problem(shown, values):
+    """RimWorld calls String.Replace with the first match. Only the new text may be empty."""
+    for value in values:
+        if value == NESTED:
+            continue  # The pair itself comes from a nested argument.
+        match = REPLACEMENT.search(value)
+        if not match:
+            value = value.replace(NESTED, "{...}")
+            return f'{shown}: replace takes "old"-"new" after its first argument, not {value!r}'
+        if not match["old"]:
+            return f"{shown}: replace needs nonempty text to search for"
+    return None
+
+
+def function_problem(here):
+    """Why the game shows nothing for a function in a text, or None."""
+    shown = f"{{{here.inside}}}"
+    given = [a.strip(" ") for a in here.options.split(";")]
+    if here.name == "lookup":
+        if len(given) not in (2, 3):
+            return f"{shown} gives {len(given)} argument{'s' if len(given) > 1 else ''}, where lookup takes 2 or 3"
+        if (
+            len(given) == 3
+            and NESTED not in given[2]
+            and not re.fullmatch(r"\+?[0-9]+", given[2])
+        ):
+            return (
+                f"{shown}: lookup's third argument is a whole number, not {given[2]!r}"
+            )
+    elif here.name == "replace":
+        return replacement_problem(shown, given[1:])
+    elif here.name != "Key":  # a key binding, as {Key:Cancel}
+        return (
+            f"{shown}: the game has no function {here.name}, so it shows nothing there"
+        )
+    return None
+
+
+def symbol_problems(text, language, gender_arguments=()):
+    """The sub-symbols and functions in a text the game doesn't know or can't use in this language. What isn't
+    written as an argument or a function is left to `grammar_problems`. The kind of each argument isn't known here,
+    so a sub-symbol is wrong only when no kind has it. `gender_arguments` names those the code gives with an underscore
+    in the name, as {LOVER_sex ? he : she}."""
+    problems = []
+    for here in placeholders(text)[0]:
+        shown = f"{{{here.inside}}}"
+        if here.function:
+            if here.name.strip() and here.name == here.name.strip():
+                problems.append(function_problem(here))
+            continue
+        if (
+            not here.sub
+            or not SUB_SYMBOL.fullmatch(here.sub)
+            or here.is_gender_argument(gender_arguments)
+        ):
+            continue
+        if here.sub not in SUB_SYMBOLS:
+            problems.append(
+                f"{shown}: the game knows no {here.sub} for any argument, so it shows nothing there"
+            )
+        elif here.sub == "replace" and here.question:
+            values = [a.strip(" ") for a in here.options.split(":")]
+            problems.append(replacement_problem(shown, values))
+        elif here.sub in NUMBER_CASES:
+            count = here.options.count(":") + 1 if here.question else 0
+            if short_language(language) != NUMBER_CASE_LANGUAGE:
+                problems.append(
+                    f"{shown}: the game has {here.sub} only in {NUMBER_CASE_LANGUAGE}, so it shows nothing there"
+                )
+            elif count != NUMBER_CASE_FORMS:
+                problems.append(
+                    f"{shown} gives {count} forms, where {here.sub} takes {NUMBER_CASE_FORMS}"
+                )
+    return [p for p in problems if p]
+
+
+def broken_line(raw):
+    """Whether a text is broken over lines in the XML in a way that shows in the game, which keeps each line's indent
+    and whatever is around the text. A break alone is left out, as some texts have one on purpose."""
+    around = raw[: len(raw) - len(raw.lstrip())] + raw[len(raw.rstrip()) :]
+    return bool(raw.strip()) and ("\n" in around or re.search(r"\n[ \t]", raw))
+
+
+BROKEN_LINE = (
+    "is broken over lines in the XML, and the game shows the line breaks and the spaces around them: write it on"
+    " one line, with \\n for a line break"
+)
+
+
+# ----- Language folders
+
+
+def short_language(name):
+    """A language folder's name up to the bracket, as `German` for `German (Deutsch)`."""
+    return name.partition("(")[0].strip()
+
+
+def language_file_problem(parts):
+    """Why the game never reads a file in a language's folder, or reads it only on some systems, given its path there
+    as parts: (the folder or file the problem is about, as a number of parts, and why), or None if it reads it."""
+    top, name = parts[0], parts[-1]
+    if len(parts) == 1:
+        for known in LANGUAGE_FILES:
+            if name.lower() == known.lower():
+                return (
+                    None if name == known else (1, f"the game reads it only as {known}")
+                )
+        return 1, (
+            f"the game never reads {name} here: texts go in {' or '.join(LANGUAGE_FOLDERS[:2])}"
+        )
+    if new := OLD_LANGUAGE_FOLDERS.get(top):
+        return 1, (
+            f"the game's old name for {new}, which it reports as an error, and it skips any {new} beside it:"
+            f" rename the folder to {new}"
+        )
+    if top not in LANGUAGE_FOLDERS:
+        for known in LANGUAGE_FOLDERS:
+            if top.lower() == known.lower():
+                return 1, f"Linux finds the folder only as {known}: rename it"
+        return 1, f"the game never reads a folder {top} here"
+    if top == "WordInfo":
+        inner = "/".join(parts[1:])
+        if parts[1].lower() == "gender" and len(parts) == 3:
+            for known in GENDER_FILES:
+                if name.lower() == known.lower():
+                    right = f"Gender/{known}"
+                    return None if inner == right else (3, f"Linux finds it only as WordInfo/{right}")  # fmt: skip
+        if name.lower().endswith(".txt"):
+            if inner == inner.lower():
+                return None  # a table for the lookup function, which may be in a folder
+            if parts[1] == "Gender":
+                return len(parts), (
+                    f"the game reads only {', '.join(GENDER_FILES)} in WordInfo/Gender"
+                )
+            return len(parts), (
+                f"the game looks a table up by its name in lower case, so Linux doesn't find it: rename it to"
+                f" WordInfo/{inner.lower()}"
+            )
+        return len(parts), "the game reads only .txt files in WordInfo"
+    if top == "Backstories":
+        if parts == ["Backstories", "Backstories.xml"]:
+            return None
+        return len(parts), "the game reads only Backstories.xml in Backstories"
+    suffix = ".txt" if top == "Strings" else ".xml"
+    if not name.endswith(suffix):
+        return len(parts), f"the game reads only {suffix} files in {top}"
+    if top != "Keyed" and len(parts) == 2:
+        inside = "a folder named for the type of Def" if top == "DefInjected" else "a folder of its own"  # fmt: skip
+        return 2, f"the game reads it only in {inside} in {top}"
+    return None
+
+
+def def_type_problem(name, local):
+    """Why the game doesn't find the type of Def a DefInjected folder names, or None. It ignores the name's case, and
+    leaves off the last letter when it finds none, for a plural. A name with a dot, as a mod's own type has, can't be
+    checked here, nor can one of a type in local, those the Defs here use."""
+    known = {t.lower(): t for t in DEF_TYPES | local}
+    if "." in name or name.lower() in known:
+        return None
+    if len(name) > 3 and (found := known.get(name[:-1].lower())):
+        if name[-1] in "sS":
+            return None
+        return f"the game reads {name} as {found} only because it leaves off a last letter it can't use: rename the folder to {found}"
+    return (
+        f"no type of Def is named {name}, so the game skips the folder; another mod's type needs its namespace, as"
+        " Namespace.TypeDef"
+    )
+
+
+def arguments(text, gender_arguments=()):
     """The arguments a text uses, by name, without the grammar after an underscore ({PAWN_definite} is PAWN), and
     without functions: a translation may use other grammar and functions, in another order."""
     found, _ = placeholders(text)
@@ -1288,7 +1711,9 @@ def arguments(text):
     for here in found:
         if here.function:
             continue
-        if ARGUMENT_NAME.fullmatch(here.label):
+        if here.is_gender_argument(gender_arguments):
+            names.add(f"{here.label}_{here.sub}")
+        elif ARGUMENT_NAME.fullmatch(here.label):
             names.add(here.label)
         elif ARGUMENT_NUMBER.fullmatch(here.label):
             names.add(str(int(here.label)))
@@ -1415,7 +1840,7 @@ def content_place(relative, folders):
         rest = relative[len(folder) + 1 :] if folder else relative
         if (
             "/" in rest
-            and rest.split("/")[0] in CONTENT
+            and (rest.split("/")[0] in CONTENT or rest.lower().startswith("languages/"))
             and (best is None or len(folder) > len(best[0]))
         ):
             best = (folder, rest)
@@ -1500,6 +1925,13 @@ def check(
                 name, parsed[name].line, f"the root is <{tag}>, not an XSL stylesheet"
             )
 
+    # The types the Defs here use, those of a mod's own among them.
+    local_types = {
+        child.tag
+        for node in parsed.values()
+        if node.tag == "Defs"
+        for child in node.children
+    }
     versions_by_mod = {}
     version_paths = {}  # the files each mod's versions come from
     for folder in mods:
@@ -1551,6 +1983,16 @@ def check(
             # The harness is a separate mod, loaded after this one. Check its translations against
             # this mod, without overriding a shipped translation or supplying any missing English.
             content.update({name: (None, rest) for name, rest in overlay.items()})
+        settings = translations_config if folder == mod else None
+        added = checker.language_folders(
+            [
+                (name, *place)
+                for name, place in content.items()
+                if place is not None and place[1].lower().startswith("languages/")
+            ],
+            local_types,
+            settings is not None and settings.def_fields,
+        )
         for name, place in content.items():
             node = parsed.get(name)
             if node is None or place is None:
@@ -1570,8 +2012,21 @@ def check(
                     checker.patches(name, node)
             elif parts[0] == "Languages" and len(parts) >= 4 and parts[2] == "Keyed":
                 own = checker.keyed(
-                    name, node, keyed_folders.setdefault((where, parts[1]), {})
+                    name,
+                    node,
+                    keyed_folders.setdefault((where, parts[1]), {}),
+                    None if parts[1] in added else parts[1],
+                    settings.gender_arguments if settings else (),
                 )
+                if settings and where is not None and parts[1] == "English":
+                    for key, (_, line) in own.items():
+                        if not key.startswith(settings.key_prefix):
+                            checker.add(
+                                name,
+                                line,
+                                f"{key} doesn't start with {settings.key_prefix}, the prefix in"
+                                " translations.key_prefix, so it could replace a text of the game or another mod",
+                            )
                 if where is not None:
                     keyed[(where, rest)] = (name, parts[1], own)
                 elif parts[1] != "English":
@@ -1612,7 +2067,13 @@ def check(
                 duplicate_defs(found, version, chosen_folders, defs)
             # None is the test overlay, which loads in every version.
             folders = [f for f, _ in loaded] + [None]
-            translations(found, version, folders, keyed)
+            translations(
+                found,
+                version,
+                folders,
+                keyed,
+                settings.gender_arguments if settings else (),
+            )
             if folder == mod and translations_config and translations_config.def_fields:
                 injection_targets(
                     found,

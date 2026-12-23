@@ -10,6 +10,7 @@ from pathlib import Path
 
 import release
 import workshop
+import xmlcheck
 from release import Failure
 
 DLCS = ("Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey")
@@ -29,6 +30,45 @@ def input_file(base, name):
     if path is None:
         raise Failure(f"Missing file or folder {name!r} inside {base}")
     return path
+
+
+def full_language(name):
+    """The full name of the game's language that a short or misspelled name is for, or None."""
+    short = xmlcheck.short_language(name).lower()
+    return next(
+        (
+            full
+            for full in xmlcheck.GAME_LANGUAGES
+            if xmlcheck.short_language(full).lower() == short
+        ),
+        None,
+    )
+
+
+def mod_languages(root, overlays):
+    """Custom language folders in this mod's load folders, including test overlays."""
+    if not root.is_dir():
+        return
+    top = {p.name for p in root.iterdir() if p.is_dir()}
+    entries = {}
+    for path in root.glob("LoadFolders.xml", case_sensitive=False):
+        try:
+            entries = xmlcheck.load_folder_entries(xmlcheck.parse(path.read_bytes()))
+        except xmlcheck.Malformed as e:
+            raise Failure(f"Invalid {path}: {e}") from None
+        break
+    for folder, _ in xmlcheck.folders_for(release.RIMWORLD_VERSION, top, entries):
+        languages = Path(folder) / "Languages"
+        for target, source in [(Path(), root), *overlays]:
+            # An overlay may supply all of Languages or just one language.
+            if languages.is_relative_to(target):
+                base = release.inside(source, languages.relative_to(target))
+                if base:
+                    for info in base.glob("*/LanguageInfo.xml", case_sensitive=True):
+                        if info.is_file():
+                            yield info.parent.name
+            elif target.parent == languages and (source / "LanguageInfo.xml").is_file():
+                yield target.name
 
 
 def package_id(folder):
@@ -55,6 +95,7 @@ class Scenario:
     needs: list[str] = field(default_factory=list)
     args: list[str] = field(default_factory=list)
     language: str = "English"
+    switch_language: str = ""  # the one the harness changes to at the main menu
     quick: bool = True
     draw: bool = False
     need_pass: bool = False
@@ -179,7 +220,7 @@ class Run:
             proj.profile,
             proj.profile_path,
             "prefix dll_field mod_folder work timeout exit_grace local overlays defaults scenario workshop settings hooks "
-            "batch screenshots layout log_format installed_dlcs use_mod_flag ignore_workshop_duplicates check_mod_order shared_properties",
+            "batch screenshots layout log_format installed_dlcs use_mod_flag ignore_workshop_duplicates check_mod_order check_language shared_properties",
         )
         require(
             proj.config.build, "The shared in-game runner needs [build] in release.toml"
@@ -204,6 +245,7 @@ class Run:
             "use_mod_flag",
             "ignore_workshop_duplicates",
             "check_mod_order",
+            "check_language",
         ):
             require(isinstance(p.get(key, False), bool), f"{key} must be true or false")
         require(
@@ -328,6 +370,29 @@ class Run:
             known.add(pid.lower())
         return known
 
+    def custom_language(self, name, ids):
+        # A short name of a built-in language is an alias for its files only.
+        if not name or name in xmlcheck.SHORT_LANGUAGES:
+            return False
+        config = self.proj.config
+        if config.package_id.lower() in ids:
+            root = self.args.package or self.proj.root / config.folder
+            if name in mod_languages(root, []):
+                return True
+        for dest, root in self.local.items():
+            if package_id(root).lower() in ids:
+                overlays = [
+                    (Path(path).relative_to(dest), source)
+                    for path, source in self.overlays.items()
+                    if Path(path).is_relative_to(dest)
+                ]
+                if name in mod_languages(root, overlays):
+                    return True
+        return any(
+            pid.lower() in ids and name in mod_languages(root, [])
+            for pid, root in (*self.items.values(), *self.extras.items())
+        )
+
     def read_scenarios(self, known):
         p, proj = self.profile, self.proj
         overrides = table(p.get("scenario", {}), "scenario")
@@ -357,8 +422,28 @@ class Run:
                 )
             for key in ("quick", "draw", "need_pass"):
                 require(isinstance(getattr(sc, key), bool), f"Invalid {name}.{key}")
-            for key in ("language", "harness", "parent", "settings"):
+            for key in ("language", "switch_language", "harness", "parent", "settings"):
                 require(isinstance(getattr(sc, key), str), f"Invalid {name}.{key}")
+            ids = [m.lower() for m in self.expand(sc.mods)]
+            for key in ("language", "switch_language"):
+                value = getattr(sc, key)
+                if key == "switch_language" and not value:
+                    continue
+                # With an unknown name the game starts in English and logs nothing.
+                require(
+                    value in xmlcheck.GAME_LANGUAGES
+                    or self.custom_language(value, ids),
+                    f"Unknown language {value!r} in {name}.{key}. "
+                    + (
+                        f"Use the full name of its folder, {full!r}"
+                        if (full := full_language(value))
+                        else "Use the full name of its folder in the game, as 'German (Deutsch)'"
+                    ),
+                )
+            require(
+                not sc.switch_language or p.get("check_language"),
+                f"{name}.switch_language needs check_language = true",
+            )
             require(
                 release.NAME.fullmatch(sc.harness or name),
                 f"Invalid harness for {name}",
@@ -373,7 +458,6 @@ class Run:
                     self.settings and input_file(self.inputs, sc.settings).is_file(),
                     f"Invalid settings in {name}",
                 )
-            ids = [m.lower() for m in self.expand(sc.mods)]
             require(
                 len(ids) == len(set(ids)) and set(ids) <= known,
                 f"Unknown or duplicate mods in {name}: {ids}",
@@ -434,6 +518,7 @@ class Run:
             first.mods != following.mods
             or first.dlcs != following.dlcs
             or a.language != b.language
+            or a.switch_language  # b would start in that language
             or a.args != b.args
             or a.draw != b.draw
             or a.settings != b.settings

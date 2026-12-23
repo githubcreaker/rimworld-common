@@ -68,6 +68,20 @@ def main(args):
             FAKE_FORMAT=run.profile.get("log_format", "checks"),
             FAKE_ERRORS=json.dumps(run.hooks.get("FAKE_ERRORS", {})),
             FAKE_ERROR_RULES=json.dumps(run.hooks.get("FAKE_ERROR_RULES", [])),
+            FAKE_LANGUAGES=json.dumps(
+                {
+                    f"{config}-{name}": scenario.switch_language
+                    for config in run.configs
+                    for name, scenario in run.scenarios.items()
+                    if scenario.switch_language
+                }
+                | {  # The run ID of a second scenario is the first one's with .2 after it.
+                    f"{config}-{first}.2": language
+                    for config in run.configs
+                    for first, (second, _) in run.batches.items()
+                    if (language := run.scenarios[second].switch_language)
+                }
+            ),
         )
         out = root / "candidate"
         code = bootstrap.run_tool(

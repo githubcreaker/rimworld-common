@@ -284,6 +284,7 @@ class Translations:
     code: tuple  # the folders of C# code to search, from the repository's root
     test_languages: str | None  # optional test overlay, outside the shipped mod
     def_fields: dict  # optional local Def types and their translated fields
+    gender_arguments: tuple  # names with an underscore, such as `LOVER_sex`
 
 
 @dataclass(frozen=True)
@@ -534,7 +535,7 @@ def load_config(text, where=Path(SETTINGS).name):
             fail("build.dll", f"is {build.dll}, which mod.files doesn't list")
 
     translations = None
-    if (section := table(top, "translations", "translations", ("key_prefix", "code", "test_languages", "def_fields"), required=False)) is not None:  # fmt: skip
+    if (section := table(top, "translations", "translations", ("key_prefix", "code", "test_languages", "def_fields", "gender_arguments"), required=False)) is not None:  # fmt: skip
         overlay = None
         if "test_languages" in section:
             name = "translations.test_languages"
@@ -558,6 +559,12 @@ def load_config(text, where=Path(SETTINGS).name):
                 tag: strings(fields, tag, f"translations.def_fields.{tag}", empty=False)
                 for tag in fields
             },
+            strings(
+                section,
+                "gender_arguments",
+                "translations.gender_arguments",
+                required=False,
+            ),
         )
 
     tests = None

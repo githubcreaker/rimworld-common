@@ -50,12 +50,44 @@ never load together.
 | `LoadFolders.xml` | Version tables and nonempty lists of valid paths within the mod. |
 | `Defs` | Root, named concrete definitions, duplicates by type and forbidden document type declarations. |
 | `Patches` | Patch root, operations with a class and no document type declarations. |
-| `Languages/*/Keyed` | Unique nonempty keys, English originals, balanced braces, argument names and choice syntax. |
-| `Languages/*/DefInjected` | Translation structure, nonempty entries, duplicates and, when configured, local Def types, names and fields. |
+| `Languages` | Language names the game knows, and folders and files it reads. |
+| `Languages/*/Keyed` | Unique nonempty keys, English originals, no `TODO` left, balanced braces, argument names, choice syntax and the functions and sub-symbols the game has. |
+| `Languages/*/DefInjected` | Translation structure, nonempty entries, no `TODO` left, duplicates, folders named after a type of Def and, when configured, local Def types, names and fields. |
 
 Version values must agree across About.xml, Manifest.xml and the supplied
 project files. The release check separately verifies the evaluated build
 version, reviewed declarations, package contents and keys named in code.
+
+### Translations
+
+The game skips many mistakes in a translation without a word in the log.
+The checker reports these.
+
+- **Languages.** The game adds a new language for a folder name it doesn't
+  know, such as `Deutsch`. Use its English name, `German`, or the full
+  one, `German (Deutsch)`, but not both in one mod, because the game skips
+  the short one. A language of your own needs a `LanguageInfo.xml`.
+- **Folders and files.** The game reads `Keyed`, `DefInjected`, `Strings`,
+  `WordInfo` and `Backstories`. A file elsewhere does nothing. Linux also
+  needs the right case, including the capital L in `Languages`.
+- **`DefInjected` folders.** Each is named after a type of Def. The checker
+  knows the game's own types and those used by the Defs in the repository.
+  Give another mod's type its namespace, which the checker accepts as it is.
+- **Keys and texts.** A `DefInjected` key needs a dot. The game reads
+  `stages[0]` and `stages.0` as the same path. It skips texts that are still
+  `TODO`, including plain text in a `.slateRef`. The game shows line breaks
+  and indents in the XML, so write each text on one line with `\n`.
+- **Functions and sub-symbols in `Keyed` texts.** The game shows nothing
+  for a name it doesn't know, as in `{PAWN_pronuon}`. `lookup` takes two or three
+  arguments, and `replace` takes `"old"-"new"` pairs. The old text must be
+  nonempty. Leave the new text empty to delete a match. `_numCase` works
+  only in Russian and takes three forms.
+
+The checker doesn't know whether an argument is a pawn, a thing or a
+number. It reports a sub-symbol only when no kind of argument has it. It
+skips functions and plural forms in a language your mod adds. The lists of
+names come from RimWorld 1.7. With the game installed, the tests compare
+them with its files.
 
 ### Workshop images and descriptions
 
@@ -95,11 +127,21 @@ The optional settings below belong to the mod's `Tests/Release/release.toml`.
 key_prefix = "MyMod."
 code = ["Source", "Tests/InGame/Harness/Translations"]
 test_languages = "Tests/InGame/Languages"
+gender_arguments = ["LOVER_sex"]
 
 [translations.def_fields]
 JobDef = ["reportString"]
 "MyMod.EventDef" = ["label", "description"]
 ```
+
+Every English key the mod ships must start with `key_prefix`. Another key
+could replace a text of the game or of another mod.
+
+Use `gender_arguments` for argument names with an underscore, as in
+`{LOVER_sex ? he : she}`. Without it, the checker takes `sex` for a
+sub-symbol the game doesn't have. The checker compares the full argument
+name with English and requires two or three forms for a gender choice.
+Most mods can omit this setting.
 
 Set `test_languages` to the test mod's language directory outside the
 shipped mod. The checker compares its translations with the mod's English
@@ -131,3 +173,8 @@ The checks target RimWorld 1.7 file conventions. They cannot resolve Def
 inheritance, generated Defs, patch targets, the meaning of individual
 fields or the grammar of every placeholder. Use a real game
 run and review the log for those checks.
+
+The checker can't tell whether the game applied a translation or which
+language it ran in. [TestLanguage.cs](../InGame/README.md#languages) has
+checks for the test harness to run in the game. Two mistakes in a text
+still need a reader. These are a missing `\n` and a text left in English.

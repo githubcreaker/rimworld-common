@@ -42,6 +42,17 @@ def fake():
     mode = os.environ.get("FAKE_MODE", "")
     if mode == "wrong-mods":
         active.pop()
+    # A hook may delete the preferences, which the game can do without.
+    prefs = savedata / "Config/Prefs.xml"
+    language = (
+        prefs.is_file() and ET.parse(prefs).findtext("langFolderName") or "English"
+    )
+    # A harness can change the language at the main menu. The run ID starts with the configuration and scenario.
+    switched = json.loads(os.environ.get("FAKE_LANGUAGES", "{}"))
+    name = run_id.rsplit("-", 2)[0]
+    language = switched.get(name) or language
+    if mode == "wrong-language":
+        language = "English"
     start = f"{prefix}start scenario={scenario} run={run_id}"
     if not alt:
         start += " mods=" + ",".join(active)
@@ -59,6 +70,7 @@ def fake():
         for save in sorted(savedata.glob("Saves/*")):
             print(prefix + f"found {save.name}: {save.read_text()}", file=f)
         print(start + f" {field}={dll}", file=f)
+        print(prefix + f"LANGUAGE active={language} run={run_id}", file=f)
         if mode == "hang":
             f.flush()
             time.sleep(30)
@@ -137,6 +149,8 @@ def fake():
             if not alt:
                 start += " mods=" + ",".join(active)
             print(start + f" {field}={dll}", file=f)
+            language = switched.get(name + ".2") or language
+            print(prefix + f"LANGUAGE active={language} run={run_id}", file=f)
             print(prefix + ("TEST second PASS: ok" if alt else "PASS second"), file=f)
             print(
                 prefix + f"RESULT PASS scenario={following} run={run_id} checks=1",

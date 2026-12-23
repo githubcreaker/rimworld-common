@@ -1015,6 +1015,525 @@ class Translations(Base):
         )
 
 
+class LanguageRules(Base):
+    """Each rule on a mistake it reports and on what the game reads."""
+
+    german = "Mod/Languages/German/Keyed/Example.xml"
+
+    @staticmethod
+    def texts(*rows):
+        return "<LanguageData>\n" + "\n".join(rows) + "\n</LanguageData>"
+
+    def files(self, files, **options):
+        """The problems of the mod with these files too, given by their paths in its Languages folder."""
+        self.mod(**{"Mod/Languages/" + path: text for path, text in files.items()})
+        found = self.problems(**options)
+        return [f.removeprefix("Mod/Languages/") for f in found]
+
+    def test_language_folder_names(self):
+        hello = self.texts("<Example.Hello>Hallo, {NAME}.</Example.Hello>")
+        for name in ("German", "German (Deutsch)", "SpanishLatin", "Catalan (Català)"):
+            with self.subTest(name):
+                self.setUp()
+                self.assertEqual(self.files({f"{name}/Keyed/A.xml": hello}), [])
+        rename = "the game has no language named {}, so it adds one: rename the folder to {}"  # fmt: skip
+        for name, problem in {
+            "german": rename.format("german", "German"),
+            "GERMAN (Deutsch)": rename.format("GERMAN (Deutsch)", "German"),
+            "German (deutsch)": rename.format("German (deutsch)", "German"),
+            "Deutsch": (
+                "the game has no language named Deutsch, so it adds one: use the English name, as German, or add a"
+                " LanguageInfo.xml for a new language"
+            ),
+        }.items():
+            with self.subTest(name):
+                self.setUp()
+                # Once for the folder, at its first file.
+                files = {
+                    f"{name}/Keyed/A.xml": hello,
+                    f"{name}/Keyed/B.xml": self.texts(),
+                }
+                self.assertEqual(
+                    self.files(files), [f"{name}/Keyed/A.xml:1: {problem}"]
+                )
+
+    def test_a_language_the_mod_adds(self):
+        # Its own language worker can have functions and plurals the game's don't.
+        text = self.texts(
+            "<Example.Hello>{NAME_numCase ? a : b} {shout: {NAME}}</Example.Hello>"
+        )
+        files = {"Klingon/Keyed/A.xml": text}
+        self.assertEqual(len(self.files(files)), 3)
+        files["Klingon/LanguageInfo.xml"] = "<LanguageInfo/>"
+        self.assertEqual(self.files(files), [])
+
+    def test_both_names_of_a_language(self):
+        files = {
+            "German/Keyed/A.xml": self.texts(),
+            "German (Deutsch)/Keyed/A.xml": self.texts(),
+        }
+        self.assertEqual(
+            self.files(files),
+            [
+                (
+                    "German/Keyed/A.xml:1: the game skips the folder German, as the mod also has German (Deutsch): keep"
+                    " one of them"
+                )
+            ],
+        )
+        # The game looks for them in each folder it loads by itself.
+        self.setUp()
+        self.mod(
+            **{
+                "Mod/Languages/German/Keyed/A.xml": self.texts(),
+                "Mod/1.7/Languages/German (Deutsch)/Keyed/A.xml": self.texts(),
+            }
+        )
+        self.assertEqual(self.problems(), [])
+
+    def test_files_the_game_reads(self):
+        self.assertEqual(
+            self.files(
+                {
+                    "German/LanguageInfo.xml": "<LanguageInfo/>",
+                    "German/LangIcon.png": b"",
+                    "German/FriendlyName.txt": "Deutsch",
+                    "German/.DS_Store": b"",
+                    "German/Keyed/More/A.xml": self.texts(),
+                    "German/DefInjected/ThingDef/More/A.xml": self.texts(),
+                    "German/Strings/Names/More/A.txt": "",
+                    "German/WordInfo/Gender/Male.txt": "",
+                    "German/WordInfo/Gender/Female.txt": "",
+                    "German/WordInfo/Gender/Neuter.txt": "",
+                    "German/WordInfo/plural.txt": "",
+                    "German/WordInfo/case/plural.txt": "",
+                    "German/Backstories/Backstories.xml": "<BackstoryTranslations/>",
+                    "French.tar": b"",
+                }
+            ),
+            [],
+        )
+
+    def test_files_the_game_never_reads(self):
+        old = "the game's old name for {0}, which it reports as an error, and it skips any {0} beside it: rename the folder to {0}"  # fmt: skip
+        for path, problem in {
+            "German/A.xml": "the game never reads A.xml here: texts go in Keyed or DefInjected",
+            "German/languageinfo.xml": "the game reads it only as LanguageInfo.xml",
+            "German/keyed/A.xml": "Linux finds the folder only as Keyed: rename it",
+            "German/Texts/A.xml": "the game never reads a folder Texts here",
+            "German/CodeLinked/A.xml": old.format("Keyed"),
+            "German/DefLinked/ThingDef/A.xml": old.format("DefInjected"),
+            "German/Keyed/A.txt": "the game reads only .xml files in Keyed",
+            "German/Keyed/A.XML": "the game reads only .xml files in Keyed",
+            "German/DefInjected/A.xml": (
+                "the game reads it only in a folder named for the type of Def in DefInjected"
+            ),
+            "German/Strings/A.txt": "the game reads it only in a folder of its own in Strings",
+            "German/Strings/Names/A.xml": "the game reads only .txt files in Strings",
+            "German/WordInfo/Plural.txt": (
+                "the game looks a table up by its name in lower case, so Linux doesn't find it: rename it to"
+                " WordInfo/plural.txt"
+            ),
+            "German/WordInfo/gender/male.txt": "Linux finds it only as WordInfo/Gender/Male.txt",
+            "German/WordInfo/Gender/New.txt": (
+                "the game reads only Male.txt, Female.txt, Neuter.txt in WordInfo/Gender"
+            ),
+            "German/WordInfo/plural.csv": "the game reads only .txt files in WordInfo",
+            "German/Backstories/More.xml": "the game reads only Backstories.xml in Backstories",
+            "German.xml": "the game never reads a file here: put it in a language's folder",
+        }.items():
+            with self.subTest(path):
+                self.setUp()
+                self.assertEqual(
+                    self.files({path: self.texts()}), [f"{path}:1: {problem}"]
+                )
+
+    def test_a_folder_is_reported_once_and_under_each_of_its_files(self):
+        files = {f"German/keyed/{n}.xml": self.texts() for n in "AB"}
+        self.assertEqual(len(self.files(files)), 1)
+        self.assertEqual(
+            len(self.problems(paths=["Mod/Languages/German/keyed/B.xml"])), 1
+        )
+
+    def test_languages_needs_the_right_case_in_each_load_folder(self):
+        # Avoid creating two folders differing only in case on macOS.
+        for root in ("Mod/languages", "Mod/1.7/LANGUAGES", "Mod/Common/LanGuages"):
+            with self.subTest(root):
+                self.setUp()
+                self.mod(**{"Mod/Languages/English/Keyed/Example.xml": None})
+                names = [f"{root}/German/Keyed/{name}.xml" for name in "AB"]
+                self.write(dict.fromkeys(names, self.texts()))
+                wanted = [
+                    f"{names[0]}:1: Linux finds the folder only as Languages: rename it"
+                ]
+                self.assertEqual(self.problems(), wanted)
+                self.assertEqual(self.problems(paths=[names[1]]), wanted)
+
+    def test_def_injected_types(self):
+        entry = self.texts("<First.label>gut</First.label>")
+        # The game ignores the name's case and a plural's s, and finds another mod's type by its namespace.
+        for name in ("ThingDef", "thingdef", "ThingDefs", "Other.EventDef", "EventDef"):
+            with self.subTest(name):
+                self.setUp()
+                self.write(
+                    {"Mod/Defs/A.xml": "<Defs><EventDef Abstract='True'/></Defs>"}
+                )
+                self.assertEqual(
+                    self.files({f"German/DefInjected/{name}/A.xml": entry}), []
+                )
+        for name, problem in {
+            "ThingDeff": (
+                "the game reads ThingDeff as ThingDef only because it leaves off a last letter it can't use:"
+                " rename the folder to ThingDef"
+            ),
+            "ThinDef": (
+                "no type of Def is named ThinDef, so the game skips the folder; another mod's type needs its"
+                " namespace, as Namespace.TypeDef"
+            ),
+        }.items():
+            with self.subTest(name):
+                self.setUp()
+                path = f"German/DefInjected/{name}/A.xml"
+                self.assertEqual(self.files({path: entry}), [f"{path}:1: {problem}"])
+
+    def test_def_injected_keys_need_a_dot(self):
+        path = "German/DefInjected/ThingDef/A.xml"
+        text = self.texts(
+            "<Firstlabel>gut</Firstlabel>",
+            "<rep><path>Secondlabel</path><trans>gut</trans></rep>",
+            "<rep><path>Third[0]</path><trans>gut</trans></rep>",
+            "<Fourth.label>gut</Fourth.label>",
+        )
+        self.assertEqual(
+            self.files({path: text}),
+            [
+                f"{path}:{line}: {key} has no dot, so the game skips it: name the Def and its field, as {key}.label"
+                for line, key in ((2, "Firstlabel"), (3, "Secondlabel"))
+            ],
+        )
+
+    def test_bracket_and_dot_indices_are_the_same_injection(self):
+        base = "German/DefInjected/ThoughtDef/"
+        legacy = self.texts(
+            "<rep><path>Example.stages[0].label</path><trans>Alt</trans></rep>"
+        )
+        modern = self.texts(
+            "<Example.stages.0.label>Neu</Example.stages.0.label>",
+            "<Example.stages.1.label>Anders</Example.stages.1.label>",
+        )
+        for first, second in ((legacy, modern), (modern, legacy)):
+            with self.subTest(first):
+                found = self.files({base + "A.xml": first, base + "B.xml": second})
+                self.assertEqual(
+                    found,
+                    [
+                        f"{base}B.xml:2: Example.stages.0.label is given twice, first in Mod/Languages/{base}A.xml:2"
+                    ],
+                )
+
+    def test_plain_slate_references_are_text_but_xml_references_are_not(self):
+        path = "German/DefInjected/QuestScriptDef/Test.xml"
+        text = self.texts(
+            "<A.root.slateRef>TODO</A.root.slateRef>",
+            "<B.root.slateRef><x>TODO</x></B.root.slateRef>",
+            "<C.root.slateRef>Fertig</C.root.slateRef>",
+        )
+        found = self.files({path: text})
+        self.assertEqual(len(found), 1, found)
+        self.assertIn(f"{path}:2: A.root.slateRef is still TODO", found[0])
+
+    def test_sub_symbols(self):
+        known = "{PAWN_nameDef} {0_labelShort} {PAWN_gender ? er : sie} {HEDIFF_labelNoun} {{A_x}}"  # fmt: skip
+        self.assertEqual(xmlcheck.symbol_problems(known, "German"), [])
+        self.assertEqual(
+            xmlcheck.symbol_problems(
+                "{PAWN_bogus} {COUNT_numcase ? {0_x} : b}", "German"
+            ),
+            [
+                f"{{{text}}}: the game knows no {name} for any argument, so it shows nothing there"
+                for text, name in (
+                    ("PAWN_bogus", "bogus"),
+                    ("0_x", "x"),
+                    ("COUNT_numcase ? {0_x} : b", "numcase"),
+                )
+            ],
+        )
+        # Badly written ones are left to `grammar_problems`, so that each is reported once.
+        self.assertEqual(xmlcheck.symbol_problems("{PAWN_bad symbol}", "German"), [])
+
+    def test_gender_arguments_with_an_underscore(self):
+        text = "{LOVER_sex ? he : she} {OTHER_sex ? he : she}"
+        self.assertEqual(len(xmlcheck.symbol_problems(text, "English")), 2)
+        self.assertEqual(
+            xmlcheck.symbol_problems(text, "English", ("LOVER_sex", "OTHER_sex")), []
+        )
+        self.assertEqual(
+            len(xmlcheck.symbol_problems(text, "English", ("LOVER_sex",))), 1
+        )
+
+    def test_functions(self):
+        for text in (
+            "{lookup: {0}; plural}",
+            "{lookup: {0}; plural; 2}",
+            "{lookup: {0}; plural; {1}}",
+            '{replace: {0}; "a"-"b"; "c"-""}',
+            '{replace: {0}; "{1}"-"b"}',
+            "{replace: {0}; {1}}",
+            "{Key:Cancel}",
+        ):
+            with self.subTest(text):
+                self.assertEqual(xmlcheck.symbol_problems(text, "German"), [])
+        for text, problem in {
+            "{replce: {0}}": ": the game has no function replce, so it shows nothing there",
+            "{0:F1}": ": the game has no function 0, so it shows nothing there",
+            "{lookup: {0}}": " gives 1 argument, where lookup takes 2 or 3",
+            "{lookup: a; b; 1; 2}": " gives 4 arguments, where lookup takes 2 or 3",
+            "{lookup: {0}; plural; two}": ": lookup's third argument is a whole number, not 'two'",
+            "{lookup: {0}; plural; -1}": ": lookup's third argument is a whole number, not '-1'",
+            "{replace: {0}; a-b}": (
+                """: replace takes "old"-"new" after its first argument, not 'a-b'"""
+            ),
+            '{replace: {0}; "a"-"b"; {1}-c}': (
+                """: replace takes "old"-"new" after its first argument, not '{...}-c'"""
+            ),
+        }.items():
+            with self.subTest(text):
+                self.assertEqual(
+                    xmlcheck.symbol_problems(text, "German"), [text + problem]
+                )
+
+    def test_replace_never_searches_for_an_empty_string(self):
+        for text in (
+            '{replace: abc; ""-"test"}',
+            '{replace: {0}; "a"-"b"; ""-""}',
+            '{0_replace ? ""-"test"}',
+        ):
+            with self.subTest(text):
+                self.assertEqual(
+                    xmlcheck.symbol_problems(text, "English"),
+                    [text + ": replace needs nonempty text to search for"],
+                )
+        for text in (
+            '{replace: abc; "a"-""}',
+            '{0_replace ? "{1}"-""}',
+            "{0_replace ? {1}}",
+        ):
+            self.assertEqual(xmlcheck.symbol_problems(text, "German"), [])
+
+    def test_plurals_by_number(self):
+        three, two = "{0_numCase ? a : b : c}", "{0_numCase ? a : b}"
+        for language in ("Russian", "Russian (Русский)"):
+            self.assertEqual(xmlcheck.symbol_problems(three, language), [])
+            self.assertEqual(
+                xmlcheck.symbol_problems(two + "{PAWN_age_numCase}", language),
+                [
+                    f"{two} gives 2 forms, where numCase takes 3",
+                    "{PAWN_age_numCase} gives 0 forms, where age_numCase takes 3",
+                ],
+            )
+        for language in ("English", "Ukrainian"):
+            self.assertEqual(
+                xmlcheck.symbol_problems(three, language),
+                [
+                    f"{three}: the game has numCase only in Russian, so it shows nothing there"
+                ],
+            )
+
+    def test_the_rules_reach_keyed_files_with_the_mod_s_settings(self):
+        text = self.texts("<Example.Hello>{NAME_sex ? a : b}</Example.Hello>")
+        for allowed, count in (((), 1), (("NAME_sex",), 0)):
+            settings = SimpleNamespace(
+                key_prefix="Example.",
+                test_languages=None,
+                def_fields={},
+                gender_arguments=allowed,
+            )
+            found = self.files(
+                {"English/Keyed/Example.xml": text, "German/Keyed/Example.xml": text},
+                mod="Mod",
+                translations_config=settings,
+            )
+            self.assertEqual(len(found), count * 2, found)
+
+    def test_named_gender_arguments_keep_their_full_names_and_choice_counts(self):
+        settings = SimpleNamespace(
+            key_prefix="Example.",
+            test_languages=None,
+            def_fields={},
+            gender_arguments=("LOVER_sex", "LOVER_other"),
+        )
+        for translated, expected in (
+            ("{LOVER_sex ? er : sie}", []),
+            ("{LOVER_sex ? er : sie : es}", []),
+            ("{LOVER_sex}", []),
+            ("{LOVER_sex ? er}", ["no : after it"]),
+            ("{LOVER_sex ? a : b : c : d}", ["4 options, where gender takes 2 or 3"]),
+            (
+                "{LOVER}",
+                [
+                    "leaves out English's arguments: LOVER_sex",
+                    "uses arguments English doesn't: LOVER",
+                ],
+            ),
+            (
+                "{LOVER_other ? er : sie}",
+                [
+                    "leaves out English's arguments: LOVER_sex",
+                    "uses arguments English doesn't: LOVER_other",
+                ],
+            ),
+        ):
+            with self.subTest(translated):
+                found = self.files(
+                    {
+                        "English/Keyed/Example.xml": self.texts(
+                            "<Example.Hello>{LOVER_sex ? he : she}</Example.Hello>"
+                        ),
+                        "German/Keyed/Example.xml": self.texts(
+                            f"<Example.Hello>{translated}</Example.Hello>"
+                        ),
+                    },
+                    mod="Mod",
+                    translations_config=settings,
+                )
+                self.assertEqual(len(found), len(expected), found)
+                for message in expected:
+                    self.assertTrue(any(f.endswith(message) for f in found), found)
+
+    def test_texts_broken_over_lines(self):
+        broken = "is broken over lines in the XML"
+        for text in ("Eins\n  zwei", "Eins\n\tzwei", "\n  Eins", "Eins\n"):
+            for path, open_, close in (
+                ("German/Keyed/Example.xml", "<Example.Plain>", "</Example.Plain>"),
+                ("German/DefInjected/ThingDef/A.xml", "<A.label>", "</A.label>"),
+                ("German/DefInjected/ThingDef/A.xml", "<A.b><li>", "</li></A.b>"),
+                ("German/DefInjected/ThingDef/A.xml", "<rep><path>A.b</path><trans>", "</trans></rep>"),
+            ):  # fmt: skip
+                with self.subTest(text=text, open=open_):
+                    self.setUp()
+                    self.write(
+                        {
+                            "Mod/Languages/English/Keyed/B.xml": self.texts(
+                                "<Example.Plain>One</Example.Plain>"
+                            )
+                        }
+                    )
+                    found = self.files({path: self.texts(open_ + text + close)})
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn(broken, found[0])
+        # A break alone may be meant, and a separator needs its spaces.
+        for text in ("One\ntwo", " and ", r"One\n  two"):
+            self.assertFalse(xmlcheck.broken_line(text))
+        slate = self.texts("<A.root.slateRef>\n  <x>1</x>\n</A.root.slateRef>")
+        self.setUp()
+        self.assertEqual(
+            self.files({"German/DefInjected/QuestScriptDef/A.xml": slate}), []
+        )
+
+    def test_untranslated_entries(self):
+        todo = self.texts("<Example.Hello>TODO</Example.Hello>")
+        path = "German/Keyed/Example.xml"
+        self.assertEqual(
+            self.files({path: todo}),
+            [
+                (
+                    f"{path}:2: Example.Hello is still TODO: translate it, or remove it so that the game shows the"
+                    " English text"
+                )
+            ],
+        )
+        # In English it is reported there alone, not as each translation's missing arguments.
+        self.setUp()
+        english = "English/Keyed/Example.xml"
+        self.assertEqual(
+            self.files(
+                {
+                    english: todo,
+                    path: self.texts("<Example.Hello>{NAME}</Example.Hello>"),
+                }
+            ),
+            [f"{english}:2: Example.Hello is still TODO: give it an English text"],
+        )
+        self.setUp()
+        path = "German/DefInjected/ThingDef/A.xml"
+        entries = self.texts(
+            "<A.label>TODO</A.label>", "<A.tips><li>TODO</li></A.tips>"
+        )
+        kept = "is still TODO: translate it, or remove it so that the game keeps the Def's own text"
+        self.assertEqual(
+            self.files({path: entries}),
+            [f"{path}:2: A.label {kept}", f"{path}:3: A.tips {kept}"],
+        )
+
+    def test_english_keys_start_with_the_prefix(self):
+        settings = SimpleNamespace(
+            key_prefix="Example.",
+            test_languages=None,
+            def_fields={},
+            gender_arguments=(),
+        )
+        files = {"English/Keyed/B.xml": self.texts("<Settings>Settings</Settings>")}
+        self.assertEqual(self.files(files), [])
+        self.assertEqual(
+            self.files(files, mod="Mod", translations_config=settings),
+            [
+                (
+                    "English/Keyed/B.xml:2: Settings doesn't start with Example., the prefix in translations.key_prefix,"
+                    " so it could replace a text of the game or another mod"
+                )
+            ],
+        )
+
+
+def installed_game():
+    """The installed game's Data folder and `Assembly-CSharp.dll`, or None."""
+    folder = Path(
+        os.environ.get(
+            "RIMWORLD_DIR",
+            Path.home() / "Library/Application Support/Steam/steamapps/common/RimWorld",
+        )
+    )
+    app = folder / "RimWorld.app"
+    found = app / "Data", app / "Contents/MacOS/Assembly-CSharp.dll"
+    return found if all(p.exists() for p in found) else None
+
+
+GAME = installed_game()
+
+
+@unittest.skipUnless(GAME, "needs the installed game")
+class NamesInTheGame(unittest.TestCase):
+    """The lists of the game's names, against the installed game, which an update can change."""
+
+    def test_languages(self):
+        languages = GAME[0] / "Core/Languages"
+        self.assertEqual(
+            sorted(xmlcheck.GAME_LANGUAGES),
+            sorted(["English", *(p.stem for p in languages.glob("*.tar"))]),
+        )
+
+    def test_types_of_def(self):
+        code = GAME[1].read_bytes()
+        # .NET stores a name that ends another one only once, so what comes before it can be anything.
+        gone = [t for t in xmlcheck.DEF_TYPES if t.encode() + b"\0" not in code]
+        self.assertEqual(gone, [])
+        # Any new type is likely to have Defs. The game's reader ignores the case of a type's name.
+        known = {t.lower() for t in xmlcheck.DEF_TYPES}
+        used = {
+            node.tag
+            for path in GAME[0].glob("*/Defs/**/*.xml")
+            for node in xmlcheck.parse(path.read_bytes()).children
+        }
+        new = {t for t in used if t.lower() not in known}
+        self.assertEqual(new - {"StructureStructureLayoutDef"}, set())  # its own typo
+
+    def test_sub_symbols(self):
+        # .NET keeps the strings in the code as UTF-16. A new name isn't found this way.
+        code = GAME[1].read_bytes()
+        gone = [s for s in xmlcheck.SUB_SYMBOLS if s.encode("utf-16-le") not in code]
+        self.assertEqual(gone, [])
+
+
 class LocalTranslations(Base):
     defs = "Mod/1.7/Defs/Events.xml"
     event = "<Defs><Demo.Event><defName>First</defName><label>first</label></Demo.Event></Defs>"
@@ -1026,8 +1545,10 @@ class LocalTranslations(Base):
             mod="Mod",
             paths=paths,
             translations_config=SimpleNamespace(
+                key_prefix="Example.",
                 test_languages="Tests/Languages" if tests else None,
                 def_fields={"Demo.Event": ("label", "description")},
+                gender_arguments=(),
             ),
         )
 

@@ -234,7 +234,12 @@ exit failures and crash recovery.
 
 On macOS, run `python3 -m unittest discover -s Tests` from this checkout
 to check native file locking and process handling. To match both CI jobs,
-run the suite with `python3.14` and the latest stable Python 3.
+run the suite with `python3.14` and the latest stable Python 3. With
+RimWorld and .NET installed, the suite also builds the shared
+[language checks](Tests/InGame/README.md#languages) and tries them on the
+game's own classes, without starting the game. It compares the
+[XML check's lists of names](Tests/Release/XML.md#translations) with the
+installed game too. Without them, it skips those tests.
 
 For local integration coverage on macOS, run `validate`, `test-deploy` and
 `test-runner --all` against each mod. Close RimWorld first. The stand-in

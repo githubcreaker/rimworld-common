@@ -76,7 +76,17 @@ remove = { parent = "main", mods = ["$extras", "someone.mymodtests"] }
 - `harness` selects an alternate scenario name for the C# harness.
   `quick` enables `-quicktest` by default. Use `draw = true` for UI checks,
   `language` to select a language, and `args` for additional flags with
-  `{mods}` and `{out}` substitutions.
+  `{mods}` and `{out}` substitutions. Give a language the full name of its
+  folder in the game, such as `German (Deutsch)`. A mod the scenario loads
+  can also supply a language of its own. Use the exact name of the folder
+  that holds its `LanguageInfo.xml`. The runner checks the mod's load
+  folders and test overlays. The game falls back to English without a
+  warning if it doesn't find the language.
+- `check_language = true` at the top of the profile checks the language each
+  scenario really ran in. The harness must log it, as
+  [described below](#languages). If the harness changes the language at the
+  main menu, set the scenario's `switch_language` to the new one. In a
+  shared process, only the second scenario can have one.
 - Top-level `layout` selects `flat`, `player` or `per-config` log names.
   No two launches may share a log file, as `core` with `dlc-save` and
   `core-dlc` with `save` would. Rename one or use `per-config`.
@@ -235,6 +245,57 @@ from the active harness's `GameComponent.StartedNewGame`. It cancels removal
 only for entries a faction holds and logs each correction.
 Loading a save skips this callback. The runner still checks the full game
 log for errors.
+
+### Languages
+
+Link the shared checks in the harness project to test a mod's translations
+in the running game. They don't need Harmony.
+
+```xml
+<ItemGroup>
+  <Compile Include="$(RimWorldCommonTests)/InGame/TestLanguage.cs" Link="TestLanguage.cs" />
+</ItemGroup>
+```
+
+Each check in `RimWorldTests.TestLanguage` returns a list of problems,
+which is empty when all is well. A `folder` is a mod's root folder or any
+folder in it.
+
+| Method | What it does |
+| --- | --- |
+| `Active(prefix, runId, expected, languageKey)` | Checks the active language and a key in its own texts. Logs the `LANGUAGE` line for the runner. The optional key defaults to `CancelButton`. |
+| `Keys(prefix, list)` | Compares a list of the mod's keys with its English texts in both directions. |
+| `Fallback(key)` | Checks that a key with English text alone shows it in another language. Developer mode puts accents on it. |
+| `Injected(folder)` | Checks that each `DefInjected` entry in the folder for the current language reached its Def. |
+| `WithOnly(folder, prefix, action)` | Runs an action with the `Keyed` texts from one folder alone. Other texts with the prefix show in English meanwhile. For checks over several frames, dispose the result of `Only(folder, prefix)` at the end. |
+| `StaleDefs(assembly)` | Finds Defs the mod kept from before a change of language. |
+
+Call `Active` in each scenario after any change of language. Pass the log
+tag with a space after it and the run ID, which is `TestBatch.RunId` in a
+shared process. For a custom language that doesn't translate the game's
+Cancel button, pass a key it does translate as the fourth argument.
+
+```text
+[MMTEST] LANGUAGE active=German (Deutsch) run=<id>
+```
+
+A scenario fails if the last such line names another language, or if it
+passes without one. The runner ignores the game's own warning that its
+translation data has errors. With Core alone, the game's translations name
+Defs from the expansions. `Injected` reports entries in its folder that
+another file overrides, even when both files have the same name. It also
+reports entries for a Def that isn't loaded, so run it with the expansions
+and mods the translation covers.
+
+A change of language replaces every Def in the same process. The game
+doesn't run startup code or `Mod` constructors again, so a mod that kept a
+Def goes on using the old one. Change the language at the main menu, wait
+for loading to finish and then call `StaleDefs` with the mod's assembly. It
+looks in static fields, the `Mod` and its settings, and from there in the
+mod's own objects, collections, tuples and delegates. This includes fields
+the mod declares on a Def that the game still uses. It names the field
+that holds each old Def. It can't find a text the mod copied into a string,
+or a change to a Def that the mod made only at startup.
 
 ### Hooks
 

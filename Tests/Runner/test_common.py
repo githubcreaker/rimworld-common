@@ -1206,8 +1206,21 @@ class Smoke(RunnerFixture):
                 )
         return self.status
 
+    def test_smoke_tells_the_stand_in_where_the_language_changes(self):
+        switch = '[scenario.save]\nswitch_language = "German (Deutsch)"\n'
+        write(self.profile, "check_language = true\n" + PROFILE + switch)
+        self.assertEqual(smoke.main(["--all"]), 0)
+        self.assertEqual(
+            json.loads(self.call.call_args.kwargs["env"]["FAKE_LANGUAGES"]),
+            {"core-save": "German (Deutsch)", "all-save": "German (Deutsch)"},
+        )
+
     def test_smoke_checks_each_group_s_shared_processes(self):
-        write(self.profile, paired_profile('standalone = ["demo/core"]'))
+        german = "German (Deutsch)"
+        profile = paired_profile('standalone = ["demo/core"]').replace(
+            "quick = false", f'quick = false\nswitch_language = "{german}"'
+        )
+        write(self.profile, "check_language = true\n" + profile)
         settings = self.repo / release.SETTINGS
         write(
             settings,
@@ -1221,6 +1234,13 @@ class Smoke(RunnerFixture):
             entry["processes"] -= 1
             entry["shared"] = [{"config": "all", "scenarios": both}]
         self.assertEqual(smoke.main(["--all"]), 0)
+        # The second scenario of a pair has the first one's run ID, with .2 after it.
+        self.assertEqual(
+            json.loads(self.call.call_args.kwargs["env"]["FAKE_LANGUAGES"]),
+            dict.fromkeys(
+                ("core-load", "all-load", "core-save.2", "all-save.2"), german
+            ),
+        )
         for change in (
             {"shared": []},
             {"processes": 4},
@@ -1937,6 +1957,135 @@ def errors(launch, text, records):
         text = ERROR + "startup\n" + self.text + ERROR + "after result\n"
         result = logs.inspect(run, run.launches[0], text, "abc")
         self.assertEqual(result.problems, ["save: 1 early, 2 total", "after result"])
+
+    def test_languages_need_the_full_name_the_game_uses(self):
+        for language, message in {
+            "German": "Use the full name of its folder, 'German (Deutsch)'",
+            "german (deutsch)": "Use the full name of its folder, 'German (Deutsch)'",
+            "Deutsch": "Use the full name of its folder in the game",
+            "": "Use the full name of its folder in the game",
+        }.items():
+            write(self.profile, PROFILE + f'[scenario.save]\nlanguage = "{language}"\n')
+            with (
+                self.subTest(language),
+                self.assertRaisesRegex(
+                    release.Failure,
+                    re.escape(
+                        f"Unknown language {language!r} in save.language. {message}"
+                    ),
+                ),
+            ):
+                self.prepare()
+        checked = "check_language = true\n" + PROFILE
+        switch = '[scenario.save]\nswitch_language = "{}"\n'
+        write(self.profile, checked + switch.format("German"))
+        with self.assertRaisesRegex(release.Failure, "in save.switch_language"):
+            self.prepare()
+        write(self.profile, PROFILE + switch.format("German (Deutsch)"))
+        with self.assertRaisesRegex(release.Failure, "needs check_language = true"):
+            self.prepare()
+        write(self.profile, checked + switch.format("German (Deutsch)"))
+        self.assertEqual(
+            self.prepare().scenarios["save"].switch_language, "German (Deutsch)"
+        )
+
+    def test_custom_language_requires_metadata_in_a_mod_the_scenario_loads(self):
+        save = '[scenario.save]\nlanguage = "Klingon"\n'
+        write(self.profile, PROFILE + save)
+        folder = self.repo / "Mod/1.7/Languages/Klingon"
+        write(folder / "Keyed/Text.xml", "<LanguageData/>")
+        with self.assertRaisesRegex(release.Failure, "Unknown language 'Klingon'"):
+            self.prepare()
+        write(folder / "LanguageInfo.xml", "<LanguageInfo/>")
+        self.assertEqual(self.prepare().scenarios["save"].language, "Klingon")
+        # Only the first scenario loads Mod.
+        write(self.profile, PROFILE + 'language = "Klingon"\n')
+        with self.assertRaisesRegex(release.Failure, "in load.language"):
+            self.prepare()
+        write(self.profile, PROFILE + save)
+        write(
+            self.repo / "Mod/LoadFolders.xml",
+            "<loadFolders><v1.7><li>/</li></v1.7></loadFolders>",
+        )
+        with self.assertRaisesRegex(release.Failure, "in save.language"):
+            self.prepare()
+        write(self.repo / "Mod/Languages/Klingon/LanguageInfo.xml", "<LanguageInfo/>")
+        self.assertEqual(self.prepare().scenarios["save"].language, "Klingon")
+
+    def test_language_from_an_overlay_or_an_extra_mod(self):
+        profile = "check_language = true\n" + PROFILE + 'switch_language = "Klingon"\n'
+        write(self.profile, profile)
+        extra = self.root / "Other"
+        make_mod(extra, "other.language")
+        write(extra / "Languages/Klingon/LanguageInfo.xml", "<LanguageInfo/>")
+        run = self.prepare("--with-mod", str(extra))
+        self.assertEqual(run.scenarios["load"].switch_language, "Klingon")
+        with self.assertRaisesRegex(release.Failure, "in load.switch_language"):
+            self.prepare()
+        write(
+            self.profile, profile + '[overlays]\n"DETest_Harness/Languages" = "Texts"\n'
+        )
+        write(self.profile.parent / "Texts/Klingon/LanguageInfo.xml", "<LanguageInfo/>")
+        self.assertEqual(self.prepare().scenarios["load"].switch_language, "Klingon")
+        # A mod translating a built-in language by its short name can't add it as a new language.
+        write(self.profile.parent / "Texts/German/LanguageInfo.xml", "<LanguageInfo/>")
+        write(self.profile, self.profile.read_text().replace("Klingon", "German"))
+        with self.assertRaisesRegex(release.Failure, "German \\(Deutsch\\)"):
+            self.prepare()
+
+    def test_the_language_that_ran(self):
+        def line(language, run_id="abc"):
+            return INFO + f"[DETEST] LANGUAGE active={language} run={run_id}\n"
+
+        german = "German (Deutsch)"
+        self.assertEqual(self.inspect(self.text + line(german)).problems, [])
+        self.runplan.profile["check_language"] = True
+        scenario = self.launch.scenario
+        missing = "no LANGUAGE line to show it ran in English"
+        self.assertEqual(self.inspect(self.text).problems, [missing])
+        # A line from another launch, or half written, says nothing about this one.
+        for other in (
+            line("English", "def"),
+            line("English", "abcd"),
+            line("English")[:-5],
+        ):
+            self.assertEqual(self.inspect(self.text + other).problems, [missing])
+        self.assertEqual(self.inspect(self.text + line("English")).problems, [])
+        windows = line("English").replace("\n", "\r\n")
+        self.assertEqual(self.inspect(self.text + windows).problems, [])
+        scenario.language = german
+        for text, problems in (
+            (line("English"), [f"the game ran in English, not {german}"]),
+            (line(german), []),
+        ):
+            self.assertEqual(self.inspect(self.text + text).problems, problems)
+        # The harness starts in one language and changes to another.
+        scenario.language, scenario.switch_language = "English", german
+        self.assertEqual(
+            self.inspect(self.text + line("English") + line(german)).problems, []
+        )
+        self.assertEqual(
+            self.inspect(self.text + line("English")).problems,
+            [f"the game ran in English, not {german}"],
+        )
+        # A scenario that failed first needs no second problem for the missing line.
+        failed = self.text.replace("RESULT PASS", "RESULT FAIL")
+        self.assertEqual(len(self.inspect(failed).problems), 1)
+        # Nor does one the harness skipped, which may not have changed the language yet.
+        self.runplan.profile["log_format"] = "test"
+        skipped = self.text.replace(
+            "RESULT PASS scenario=save checks=3", "RESULT SKIP scenario=save : no DLC"
+        )
+        mods = f"{INFO}Initializing new game with mods:\n  - ludeon.rimworld\n  - me.demo\n  - demo.harness\n{INFO}Done\n"
+        result = self.inspect(mods + skipped + line("English"))
+        self.assertEqual((result.problems, result.skip), ([], "no DLC"))
+
+    def test_the_game_s_warning_about_its_own_translation_is_no_problem(self):
+        warning = (
+            INFO.replace("INFO", "WARN")
+            + "Translation data for language German has 36 errors. Generate translation report for more info.\n"
+        )
+        self.assertEqual(self.inspect(self.text + warning).problems, [])
 
     def test_bad_evidence(self):
         for text in (
@@ -3145,7 +3294,7 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
 
     def test_batch_incompatible_inputs_split(self):
         for attr, value in (
-            ("language", "German"),
+            ("language", "German (Deutsch)"),
             ("args", ["-flag"]),
             ("settings", "custom.xml"),
             ("needs", ["Royalty"]),
@@ -3155,6 +3304,11 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
             run = self.paired("--batch", "--config", "all")
             setattr(run.launches[1].scenario, attr, value)
             self.assertEqual(len(list(run.processes())), 2)
+        # Only the second may change the language. After the first, it would start in the new one.
+        for changing, processes in ((0, 2), (1, 1)):
+            run = self.paired("--batch", "--config", "all")
+            run.launches[changing].scenario.switch_language = "German (Deutsch)"
+            self.assertEqual(len(list(run.processes())), processes)
         run = self.paired("--batch", "--config", "all")
         run.launches[1].mods.reverse()
         self.assertEqual(len(list(run.processes())), 2)
@@ -4479,6 +4633,47 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
         self.assertEqual((self.logs / "Player.log").read_text(), "old log")
         self.assertFalse(recovery.location(self.runplan).exists())
         return output.getvalue()
+
+    def test_real_process_reports_the_language_it_ran_in(self):
+        profile = (
+            'check_language = true\n[scenario.save]\nlanguage = "German (Deutsch)"\n'
+        )
+        write(self.profile, PROFILE.replace("[local]", profile + "[local]"))
+        switched = json.dumps({"core-save": "French (Français)"})
+        for mode, languages, expected in (
+            ("", "{}", 0),
+            ("wrong-language", "{}", 1),
+            ("", switched, 1),
+        ):
+            with (
+                self.subTest(mode=mode, languages=languages),
+                patch.dict(os.environ, FAKE_LANGUAGES=languages),
+            ):
+                self.runplan = self.prepare("--config", "core", "save")
+                self.launch = self.runplan.launches[0]
+                output = self.launch_game(mode, expected=expected)
+                ran = "French (Français)" if languages == switched else "English"
+                self.assertEqual(
+                    f"the game ran in {ran}, not German (Deutsch)" in output,
+                    bool(expected),
+                )
+
+    def test_second_scenario_of_a_pair_changes_the_language(self):
+        for languages, expected in (({"core-save.2": "German (Deutsch)"}, 0), ({}, 1)):
+            with (
+                self.subTest(languages=languages),
+                patch.dict(os.environ, FAKE_LANGUAGES=json.dumps(languages)),
+            ):
+                run = self.paired("--config", "core")
+                run.profile["check_language"] = True
+                run.launches[1].scenario.switch_language = "German (Deutsch)"
+                output = self.launch_game("", expected=expected)
+                self.assertEqual(len(run.starts), 1)
+                self.assertIn("PASSED core: save", output)
+                self.assertEqual(
+                    "the game ran in English, not German (Deutsch)" in output,
+                    bool(expected),
+                )
 
     def test_real_process_overall_timeout_and_peak_memory(self):
         output = self.launch_game("hang", measure=True)

@@ -146,6 +146,17 @@ def inspect(run, launch, text, run_id, *, startup_mods=None):
         skip = result.partition(" : ")[2] or "skipped by harness"
     elif not result.startswith("PASS "):
         problems.append("RESULT " + result)
+    if start and run.profile.get("check_language"):
+        wanted_language = launch.scenario.switch_language or launch.scenario.language
+        ran = re.findall(
+            tag + rf"LANGUAGE active=([^\r\n]*) run={re.escape(run_id)}\r?$",
+            text,
+            re.MULTILINE,
+        )
+        if ran and ran[-1] != wanted_language and not skip:
+            problems.append(f"the game ran in {ran[-1]}, not {wanted_language}")
+        elif not ran and result.startswith("PASS "):
+            problems.append(f"no LANGUAGE line to show it ran in {wanted_language}")
     if alternate:
         checks = 0
         skips = []
