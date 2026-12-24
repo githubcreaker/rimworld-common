@@ -19,21 +19,29 @@ class Unavailable(Failure):
 
 
 def selected_pin(root, args):
-    """The report identifies a mod commit. Only that commit can identify its tools."""
+    """A report identifies a mod commit. Only that commit can identify its tools. Several reports are weighed for the
+    tagged commit, so its tools do that, as the reports' own can predate the options."""
     if args.command == "verify":
         try:
-            report = json.loads(release.read_file(args.report, "the report"))
+            reports = [
+                json.loads(release.read_file(path, "the report"))
+                for path in args.report
+            ]
         except ValueError:
             return None  # Let verify diagnose an invalid report.
-        if isinstance(report, dict) and report.get("snapshot") is True:
-            # Snapshot commits exist only inside the qualification workspace.
-            # They can never be published, even if their object still exists.
-            raise Failure(
-                "Cannot verify a working-tree snapshot. Qualify a committed revision"
-            )
-        commit = report.get("commit") if isinstance(report, dict) else None
-        if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit):
-            raise Failure(f"{args.report} does not name a full mod commit")
+        commit = None
+        for path, report in zip(args.report, reports, strict=True):
+            if isinstance(report, dict) and report.get("snapshot") is True:
+                # Snapshot commits exist only inside the qualification workspace.
+                # They can never be published, even if their object still exists.
+                raise Failure(
+                    "Cannot verify a working-tree snapshot. Qualify a committed revision"
+                )
+            commit = report.get("commit") if isinstance(report, dict) else None
+            if not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{40}", commit):
+                raise Failure(f"{path} does not name a full mod commit")
+        if release.several(args):
+            _, commit = release.release_commit(root, reports)
     elif args.worktree:
         path = root / LOCK
         if path.is_symlink() or path.resolve() != path:
@@ -141,6 +149,15 @@ def launch(args, argv):
         with tempfile.TemporaryDirectory(prefix="rimworld-common-") as temp:
             tools = release.clone(target, revision, Path(temp) / "common").dir
             verify_checkout(tools, pin)
+            if (
+                args.command == "verify"
+                and release.several(args)
+                and b'"--explained"'
+                not in (tools / "Tests/Release/release.py").read_bytes()
+            ):
+                raise Failure(
+                    "it can't verify several reports. Update the pin and tag that commit"
+                )
             say(f"Using pinned rimworld-common {revision} from {target}")
             # A matching checkout is still mutable during a long qualification.
             # Enter this revision's verified release module once, without
