@@ -107,11 +107,11 @@ jobs:
     env:
       RUFF_VERSION: 0.17.8
       TY_VERSION: 1.5.0
-      RUMDL_VERSION: 0.4.2
+      RUMDL_VERSION: 0.4.4
       ACTIONLINT_VERSION: 1.7.12
       ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-      VALE_VERSION: 3.32.0
-      VALE_SHA256: 2ef171fe912ba94b3d0c41460920140484704c78d5fcb21207b7279938124252
+      VALE_VERSION: 3.33.1
+      VALE_SHA256: 72ea3b5b3fd73a06c036e30327feba0d0f90b76bb0921164be389f3feeea6bf1
     steps:
       - *checkout-mod
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

@@ -259,7 +259,7 @@ configuration, vocabulary and checks for Markdown, XML and C# comments.
 The shared release checker runs the lint commands defined in each mod's
 `release.toml`.
 
-Install Vale (`brew install vale` on macOS). GitHub Actions uses Vale 3.32.0.
+Install Vale (`brew install vale` on macOS). GitHub Actions uses Vale 3.33.1.
 The rules live in [`.vale/styles`](.vale/styles) and use Vale's built-in
 dictionary. No packages or language grammars need to be downloaded.
 
