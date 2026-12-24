@@ -42,7 +42,8 @@ The first line of `Tests/Release/common.sha256` is `# commit <full SHA>`.
 The remaining lines are SHA-256 checksums relative to the shared `Tests`
 directory. The launcher reads this file from the mod's HEAD, selected
 `--commit` or `--worktree` for both `check` and `qualify`. For `verify` it
-reads the pin from the mod commit named in the report. A missing pin
+reads the pin from the mod commit named in the report, or from the tagged
+commit when it weighs [several reports](#several-reports). A missing pin
 produces a warning and blocks eligibility. The [adoption instructions](../../README.md#adopt-the-framework-in-one-mod)
 explain how to review and update a pin.
 
@@ -152,13 +153,17 @@ mode (`batch` or `standalone`). The `processes` count and `shared` list
 come from actual launches in `tests/<group>/results/processes.json`. Each
 shared entry gives the configuration and both scenarios in order. A group
 can use batch mode and still have an empty list. Verification compares the
-report with the archived launches and scenario rows.
+report with the archived launches and scenario rows. Every passing scenario
+needs a recorded start, even if another scenario in its group failed.
 
 The report `release-report.json` records the source, `common_commit`, tools, versions,
 hashes, inventory, test evidence, eligibility and reasons for rejection.
 It contains local paths and should stay private. A working-tree snapshot,
-`--no-game`, omitted groups or a missing pin prevents eligibility. Repeat
-`--only GROUP` to investigate individual groups. A runner exit of 2 stops
+`--no-game`, omitted groups or configurations or a missing pin prevents
+eligibility. Repeat `--only GROUP` to run individual groups and add
+`--config NAME` to run only that configuration of them. Without `--only`,
+`--config` runs it in every group that has it. Such a partial report can
+still complete [several reports](#several-reports). A runner exit of 2 stops
 the remaining groups. Changes to the tools or checked dependencies during
 qualification can invalidate the candidate. Changes detected during
 staging or a packaged run block qualification, including dependencies
@@ -192,6 +197,76 @@ launches the game.
 Add `--staging DIR` to check the actual upload folder. It must match the
 inventory plus the committed Workshop ID for an update. A first upload
 must have no Workshop ID.
+
+### Several reports
+
+A failure by chance in the game doesn't need another full run. Run the
+failed group or configuration again and verify the reports together.
+
+```bash
+python3 -I Tests/run.py release qualify --only GROUP --config NAME \
+    --out ~/Releases/MyMod-1.0.0-again
+python3 -I Tests/run.py release verify \
+    --report ~/Releases/MyMod-1.0.0/release-report.json \
+    --report ~/Releases/MyMod-1.0.0-again/release-report.json \
+    --explained causes.toml
+```
+
+Every group, configuration and scenario in the tagged commit's settings must
+have passed in at least one report. Every failed result in any of them needs
+a written cause. The output lists each failure with its cause, even when
+verification passes. Give every report you have of the download, because
+verification can't know of a failure in one you leave out.
+
+The `--explained` file is TOML with one table for each failure.
+
+```toml
+[[failure]]
+commit = "0123456789abcdef0123456789abcdef01234567"
+group = "baseline"
+config = "all"
+scenario = "main"
+cause = "The test animal was born wounded and died too early."
+covers = ["load", "remove"]
+```
+
+- `commit` is the full commit of the report. `group`, `config` and `scenario`
+  name the result.
+- `covers` is optional. It lists scenarios of the same configuration that
+  failed only because this one did. The runner must have recorded that they
+  [build on it](#the-test-runner), directly or through each other. Any other
+  failure needs a table of its own.
+- `created` is needed only when several reports of one commit have the
+  same failure. Copy it from the report, so that each has its own cause.
+
+These must be the same in all the reports.
+
+- The ZIP and the inventory. The package name at the tag must match the
+  ZIP name and its top folder. The mod's files at each report's commit and
+  at the tag must match the inventory.
+- The game version, Steam build, Harmony and their DLLs.
+- The files of each group's Workshop mods, including those that scenarios load.
+- The shared runner's files in `InGame/`. The other tools may differ.
+
+Each report's commit must be the tagged one or an ancestor, and its tools
+must match the pin there. The build project's folder must be the same at the
+tag as in at least one report, because only qualification rebuilds the DLL.
+Each report also goes through the checks above, so keep its whole output
+folder, with `run.txt`.
+
+A cause excuses a result marked `FAILED` and the runner exit of 1 that comes
+with it. Nothing excuses the following.
+
+- Snapshots, `--no-game` and runs that stopped early
+- Any other runner exit, or an exit of 1 without a failed result
+- Results marked `SKIPPED` or `NOT RUN`, and unexpected skipped checks
+- Wrong mods, early engine errors, and mods or tools that changed during a run
+
+The tag must exist, and its commit's pin must have tools that accept several
+reports. Tag after the last qualification or qualify the tagged commit,
+because `qualify` refuses any other commit of a tagged version. When none of
+the reports is of the tagged commit, also run `release check --commit TAG`.
+Passing `--explained` with one report applies these rules to it.
 
 ## The settings
 
@@ -331,12 +406,16 @@ config	scenario	outcome	checks	early_errors	mods	skipped	problems
 A passing launch has outcome `PASSED`, at least one check, no early
 engine errors, the actual comma-separated package IDs in load order,
 any skipped check names separated by semicolons and an empty problems
-field. Keep each launch on one line. A configuration that cannot run
-uses scenario `*` and outcome `NOT RUN`. Return 0 for success, 1 for
+field. Keep each launch on one line. A failed launch has outcome `FAILED`
+and says why under problems. When the scenario it starts from had failed,
+end them with `it builds on <scenario>, which failed`, or with
+`needs <scenario> to pass` if it never started. A configuration that cannot
+run uses scenario `*` and outcome `NOT RUN`. Return 0 for success, 1 for
 failures and 2 for setup errors.
 
-The shared runner also writes `results/mods.tsv` with the tested-version
-columns below and a final `status` column. When provided, a status starting
+Keep the shared runner's `results/mods.tsv` with the archived results.
+It lists the game and mods using the tested-version columns below and a
+final `status` column. Custom runners may omit this file. A status starting
 with `changed during the run` blocks qualification and verification.
 
 ## workshop.py
@@ -415,8 +494,10 @@ Other projects and untested groups keep their records. For a custom runner,
 
 1. Update versions, changelog, build output and reviewed inputs. Check the
    working tree, then commit the mod changes locally.
-2. Qualify the commit with the game closed and review the manual checks.
-3. Tag that commit with an annotated tag and verify the report.
+2. Qualify the commit with the game closed and review the manual checks. If
+   a result failed by chance, find out why and
+   [run its group again](#several-reports).
+3. Tag that commit with an annotated tag and verify the report or reports.
 4. Stage the extracted package under `RimWorld.app/Mods`. For an update,
    include the committed Workshop ID. Verify again with `--staging`.
 5. Upload through RimWorld's mod list. Publish the tag, ZIP and checksum.

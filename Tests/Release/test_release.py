@@ -1634,6 +1634,10 @@ configs = ["core"]
         for flags, standalone in (((), False), (("--standalone",), True)):
             results = self.dir / "results"
             results.mkdir(exist_ok=True)
+            header = "\t".join((*release.MOD_FIELDS, "status"))
+            (results / "mods.tsv").write_text(
+                f"{header}\nludeon.rimworld\tsteam 294100\t1.7\t\t\t{'c' * 64}\t\n"
+            )
             (results / "processes.json").write_text(
                 json.dumps([{"config": "core", "scenarios": ["main"]}])
             )
@@ -1651,6 +1655,7 @@ configs = ["core"]
                 self.assertEqual(run.call_args.args[2].name, "first")
                 self.assertIs(run.call_args.args[8], standalone)
                 entry = report["tests"]["first"]
+                self.assertEqual(entry["problems"], [])
                 self.assertEqual(
                     entry["process_mode"], "standalone" if standalone else "batch"
                 )
@@ -3210,6 +3215,622 @@ class Publishing(unittest.TestCase):
             self.assertIn("the folder to upload holds About/Notes.txt", output)
         finally:
             shutil.rmtree(staging.parent)
+
+
+class SeveralReports(unittest.TestCase):
+    """Reports of one download weighed together. A stand-in for the shared runner leaves each report's results."""
+
+    TESTS = """
+[tests]
+runner = ["{python}", "-I", "{common}/run.py", "game"]
+scenarios = ["main", "load", "again"]
+[tests.configs]
+core = []
+all = ["Royalty"]
+[tests.skips]
+"the Royalty checks" = { expansion = "Royalty" }
+[[tests.groups]]
+name = "first"
+configs = ["core", "all"]
+[[tests.groups]]
+name = "second"
+configs = ["core"]
+mods = [{ workshop_id = "111", package_id = "Some.Mod", name = "Some Mod" }]
+"""
+    # The colony failed in main, so what loads it failed too.
+    FAILED = {  # noqa: RUF012 - read only
+        ("first", "core", "main"): {"problems": "RESULT FAIL checks=3 failed=1"},
+        ("first", "core", "load"): {"problems": "no colony; it builds on main, which failed"},
+        ("first", "core", "again"): {"problems": "no colony; it builds on load, which failed"},
+    }  # fmt: skip
+    CAUSE = 'group = "first"\nconfig = "core"\nscenario = "main"\ncause = "A raider fled."\n'
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.mod = self.root / "workshop/111"
+        (self.mod / "About").mkdir(parents=True)
+        (self.mod / "About/About.xml").write_text(
+            "<ModMetaData><name>Some Mod</name><packageId>Some.Mod</packageId></ModMetaData>"
+        )
+        self.tools = {"InGame/runner.py": "a" * 64, "Release/release.py": "b" * 64}
+        self.revision = "1" * 40
+        self.environment = {
+            "python": "3.14.0",
+            "game_version": "1.7.1",
+            "steam_build": "11",
+            "harmony_version": "3.0",
+            "sha256": {"Assembly-CSharp.dll": "c" * 64, "0Harmony.dll": "d" * 64},
+        }
+        self.settings = MINIMAL + DECLARATIONS + self.TESTS
+        for name, stand_in in (
+            ("repository_root", lambda: self.repo),
+            ("common_revision", lambda *_: self.revision),
+            ("common_hashes", lambda *_: dict(self.tools)),
+            ("fingerprint", lambda *_: release.pin_text(self.revision, self.tools)),
+            ("game_environment", lambda *_: json.loads(json.dumps(self.environment))),
+            ("run_group", self.run_group),
+        ):
+            self.enterContext(patch.object(release, name, stand_in))
+        self.first = repository(
+            self.repo,
+            {
+                release.SETTINGS: self.settings.encode(),
+                release.LOCK: release.fingerprint().encode(),
+                "Example/About/About.xml": ABOUT.format(version="1.0.0").encode(),
+                "CHANGELOG.md": b"# Changelog\n\n## 1.0.0\n\n- First.\n",
+            },
+        )
+
+    def commit(self, **files):
+        """Commit files by the last part of their names, which repeat nowhere here."""
+        paths = {
+            "settings": release.SETTINGS,
+            "about": "Example/About/About.xml",
+            "harness": "Tests/InGame/harness.txt",
+            "pin": release.LOCK,
+        }
+        for name, text in files.items():
+            target = self.repo / paths[name]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        git(self.repo, "add", "--all")
+        git(self.repo, "commit", "--quiet", "--allow-empty", "-m", "next")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def tag(self, *args):
+        git(self.repo, "tag", "-f", *(args or ("-a", "-m", "Example 1.0.0")), "v1.0.0")
+
+    def run_group(self, tests, source, group, mods, out, *_):
+        results = out / "tests" / group.name / "results"
+        results.mkdir(parents=True)
+        rows, starts = [release.OUTCOMES_HEADER], []
+        failed = False
+        for configuration in group.configs:
+            for scenario in tests.scenarios:
+                loaded = ["ludeon.rimworld", "someone.example"]
+                loaded += [f"ludeon.rimworld.{e.lower()}" for e in tests.configs[configuration]]  # fmt: skip
+                loaded += [m["package_id"].lower() for m in mods]
+                row = {"outcome": "PASSED", "checks": "3", "early": "0", "mods": ",".join(loaded), "skipped": "", "problems": ""}  # fmt: skip
+                if change := self.results.get((group.name, configuration, scenario)):
+                    row |= {"outcome": "FAILED"} | change
+                failed |= row["outcome"] != "PASSED"
+                rows.append("\t".join((configuration, scenario, *row.values())))
+                if not row["problems"].startswith("needs "):
+                    starts.append({"config": configuration, "scenarios": [scenario]})
+        (results / "outcomes.tsv").write_text("\n".join(rows) + "\n")
+        (results / "processes.json").write_text(json.dumps(starts))
+        header = "\t".join((*release.MOD_FIELDS, "status"))
+        row = f"Scenario.Mod\tworkshop 222\t\t\t\t{self.digest}\t{self.changed}"
+        (results / "mods.tsv").write_text(f"{header}\n{row}\n")
+        (results.parent / "run.txt").write_text(f"Running\n{self.log}\nSummary\n")
+        return int(failed) if self.exit is None else self.exit, results
+
+    def qualify(self, name, results=(), *more, status=1, **stand_in):
+        """Qualify HEAD. results holds the fields that differ from those of a passed result."""
+        self.results = dict(results)
+        self.exit = stand_in.get("exit")
+        self.log = stand_in.get("log", "")
+        self.changed = stand_in.get("changed", "")
+        self.digest = stand_in.get("digest", "e" * 64)
+        out = self.root / name
+        # Qualify refuses an older commit than the tag's.
+        tag = git(self.repo, "for-each-ref", "--format=%(objectname)", "refs/tags")
+        if tag:
+            git(self.repo, "tag", "-d", "v1.0.0")
+        done, output = self.release("qualify", "--out", out, "--workshop", self.root / "workshop", *more)  # fmt: skip
+        self.assertEqual(done, status, output)
+        if tag:
+            git(self.repo, "update-ref", "refs/tags/v1.0.0", tag)
+        return out / release.REPORT
+
+    def release(self, *args):
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(output),
+        ):
+            status = release.main([str(arg) for arg in args])
+        return status, output.getvalue()
+
+    def causes(self, *entries):
+        """Write a cause for each (commit, its other lines)."""
+        path = self.root / "causes.toml"
+        path.write_text(
+            "".join(f'[[failure]]\ncommit = "{c}"\n{text}\n' for c, text in entries)
+        )
+        return path
+
+    def verify(self, reports, causes=None, *more):
+        args = [a for report in reports for a in ("--report", report)]
+        if causes:
+            args += ["--explained", causes]
+        return self.release("verify", *args, *more)
+
+    def refused(self, reason, reports, causes=None, *more, status=1):
+        done, output = self.verify(reports, causes, *more)
+        self.assertEqual(done, status, output)
+        self.assertIn(reason, output)
+        self.assertNotIn("PASSED:", output)
+        return output
+
+    def pair(self):
+        """A report whose main failed with what builds on it, one of a later commit that passed, and the cause."""
+        reports = [self.qualify("one", self.FAILED)]
+        self.commit(harness="fixed")
+        reports.append(self.qualify("two", status=0))
+        self.tag()
+        cause = self.CAUSE + 'covers = ["load", "again"]\n'
+        return reports, self.causes((self.first, cause))
+
+    def test_each_result_passed_once_and_each_failure_has_a_cause(self):
+        reports, causes = self.pair()
+        status, output = self.verify(reports, causes)
+        self.assertEqual(status, 0, output)
+        self.assertIn(f"{self.root}/one: 6 of 9 results passed, at {self.first}", output)  # fmt: skip
+        self.assertIn(f"{self.root}/two: 9 of 9 results passed", output)
+        for result, change in self.FAILED.items():
+            self.assertIn(f"  FAILED {' '.join(result)}: {change['problems']}", output)
+        self.assertIn("    Cause: A raider fled.", output)
+        self.assertEqual(output.count("    Cause, as for main: A raider fled."), 2)
+        self.assertIn("by 2 report(s) together, with 3 explained failure(s).", output)
+        self.assertNotIn("No report is of the tagged commit", output)
+        # The passing report still stands alone, but needs the file for the other's failures.
+        self.assertEqual(self.verify(reports[1:])[0], 0)
+        self.refused("isn't eligible to publish", reports[:1])
+        output = self.refused("no cause; give it with --explained", reports)
+        self.assertEqual(output.count("No cause given"), 3)
+        self.assertIn("FAILED: 3 problem(s); don't publish Example-1.0.0.zip", output)
+        # The tag can move on while the mod stays the same.
+        self.commit(harness="other checks")
+        self.tag()
+        status, output = self.verify(reports, causes)
+        self.assertEqual(status, 0, output)
+        self.assertIn("No report is of the tagged commit: run release check --commit v1.0.0", output)  # fmt: skip
+
+    def test_a_cause_does_not_replace_a_passed_result(self):
+        reports, causes = self.pair()
+        output = self.refused("no report has a passed result for first core main", reports[:1], causes)  # fmt: skip
+        self.assertIn("FAILED: 3 problem(s)", output)
+        # Two runs can fail the same way. Neither shows that it passes.
+        again = self.qualify("three", {("first", "core", "main"): {"problems": "x"}})
+        head = git(self.repo, "rev-parse", "HEAD")
+        both = self.causes((self.first, self.CAUSE + 'covers = ["load", "again"]\n'), (head, self.CAUSE))  # fmt: skip
+        output = self.refused("no report has a passed result for first core main", [reports[0], again], both)  # fmt: skip
+        self.assertIn("FAILED: 1 problem(s)", output)
+
+    def test_tag_cannot_rename_the_qualified_download(self):
+        reports, causes = self.pair()
+        self.commit(
+            settings=self.settings.replace('package = "Example"', 'package = "Renamed"')
+        )
+        self.tag()
+        self.refused("the tagged settings require Renamed-1.0.0.zip", reports, causes)
+
+    def test_shared_runner_needs_its_archived_mod_list(self):
+        reports, causes = self.pair()
+        path = reports[1].parent / "tests/first/results/mods.tsv"
+        header, row = path.read_text().splitlines()
+        path.unlink()
+        self.refused("missing mods.tsv", reports, causes)
+        self.refused("missing mods.tsv", reports[1:])
+        path.write_text(header + "\n")
+        self.refused("empty mod list in", reports, causes)
+        conflict = row.replace("e" * 64, "f" * 64)
+        path.write_text(f"{header}\n{row}\n{conflict}\n")
+        self.refused("conflicting hashes for scenario.mod", reports, causes)
+
+    def test_passes_in_a_failed_group_need_recorded_starts(self):
+        reports, causes = self.pair()
+        # Only the first report contributes the three passes in "first all".
+        reports[1] = self.qualify("retry", (), "--only", "first", "--config", "core")
+        status, output = self.verify(reports, causes)
+        self.assertEqual(status, 0, output)
+        path = reports[0].parent / "tests/first/results/processes.json"
+        starts = json.loads(path.read_text())
+        report = json.loads(reports[0].read_text())
+        for recorded in ([], starts[:-1], starts[:3] + starts[3:][::-1]):
+            with self.subTest(starts=recorded):
+                path.write_text(json.dumps(recorded))
+                report["tests"]["first"]["processes"] = len(recorded)
+                reports[0].write_text(json.dumps(report))
+                self.refused("processes disagree with outcomes", reports, causes)
+
+    def test_only_a_result_that_builds_on_the_failure_is_covered(self):
+        reports, causes = self.pair()
+        other = dict(self.FAILED)
+        other["first", "core", "load"] = {"problems": "RESULT FAIL checks=9 failed=1"}
+        git(self.repo, "checkout", "--quiet", "--detach", self.first)
+        reports[0] = self.qualify("own", other)
+        output = self.refused("covers it by main, but it doesn't say that it builds on that one", reports, causes)  # fmt: skip
+        self.assertIn("own: first core load failed", output)
+        # `again` builds on `load`, which has no cause, not on `main`.
+        self.assertIn("own: first core again failed", output)
+        causes.write_text(causes.read_text().replace('covers = ["load", "again"]', ""))
+        self.refused("first core load failed, with no cause in", reports, causes)
+        # A scenario that needs its parent to pass never starts.
+        other["first", "core", "load"] = {"problems": "needs main to pass", "checks": "", "mods": ""}  # fmt: skip
+        reports[0] = self.qualify("needs", other)
+        causes = self.causes((self.first, self.CAUSE + 'covers = ["load", "again"]\n'))
+        status, output = self.verify(reports, causes)
+        self.assertEqual(status, 0, output)
+
+    def test_a_second_failure_of_the_same_commit_needs_its_own_cause(self):
+        only = {("first", "core", "main"): {"problems": "RESULT FAIL"}}
+        reports = [self.qualify("one", only), self.qualify("two", only)]
+        reports.append(self.qualify("three", status=0))
+        for number, path in enumerate(reports):
+            data = json.loads(path.read_text())
+            data["created"] = f"2026-12-24T0{number}:00:00+00:00"
+            path.write_text(json.dumps(data))
+        self.tag()
+        causes = self.causes((self.first, self.CAUSE))
+        output = self.refused('Add created = "2026-12-24T01:00:00+00:00"', reports, causes)  # fmt: skip
+        self.assertEqual(output.count("No cause given"), 2)
+        dated = [
+            (self.first, self.CAUSE + f'created = "2026-12-24T0{n}:00:00+00:00"\n')
+            for n in range(2)
+        ]
+        self.refused("two: first core main failed", reports, self.causes(dated[0]))
+        status, output = self.verify(reports, self.causes(*dated))
+        self.assertEqual(status, 0, output)
+        # With only one of the failures the cause is clear without a date.
+        status, output = self.verify(reports[1:], self.causes((self.first, self.CAUSE)))
+        self.assertEqual(status, 0, output)
+
+    def test_partial_runs_add_up(self):
+        """A failed group or configuration can be run again alone."""
+        first = {("second", "core", "main"): {"problems": "RESULT FAIL"}, **self.FAILED}
+        one = self.qualify("one", first)
+        self.commit(harness="fixed")
+        head = git(self.repo, "rev-parse", "HEAD")
+        two = self.qualify("two", (), "--only", "second")
+        three = self.qualify("three", (), "--only", "first", "--config", "core")
+        self.tag()
+        self.assertEqual(
+            json.loads(two.read_text())["not_eligible_because"],
+            ["these test groups didn't run: first"],
+        )
+        data = json.loads(three.read_text())
+        self.assertEqual(data["tests"]["first"]["configs"], ["core"])
+        self.assertEqual(
+            data["not_eligible_because"],
+            [
+                "these test groups didn't run: second",
+                "these configurations didn't run: first all",
+            ],
+        )
+        causes = self.causes(
+            (self.first, self.CAUSE + 'covers = ["load", "again"]\n'),
+            (self.first, self.CAUSE.replace("first", "second")),
+        )
+        status, output = self.verify([one, two, three], causes)
+        self.assertEqual(status, 0, output)
+        self.assertIn(f"{self.root}/three: 3 of 3 results passed, at {head}", output)
+        output = self.refused("no report has a passed result for second core main", [one, three], causes)  # fmt: skip
+        self.assertNotIn("first", output.partition("PROBLEM")[2])
+        self.refused("no report has a passed result for first all main", [two, three])
+
+    def test_what_no_cause_excuses(self):
+        reports, _ = self.pair()
+        main = ("first", "core", "main")
+        cause = self.CAUSE + 'covers = ["load", "again"]\n'
+        git(self.repo, "checkout", "--quiet", "--detach", self.first)
+        fail = {"problems": "RESULT FAIL"}
+        mods = "ludeon.rimworld,someone.example"
+        for number, (results, stand_in, reason) in enumerate((
+            ({}, {"exit": 1}, "first: the test runner exited with 1, with 0 failed result(s)"),
+            ({main: fail}, {"exit": 0}, "first: the test runner exited with 0, with 1 failed result(s)"),
+            ({main: fail}, {"exit": 2}, "first: the test runner exited with 2, as it couldn't run the tests"),
+            ({main: fail}, {"exit": 7}, "first: the test runner exited with 7"),
+            ({main: fail | {"skipped": "the Royalty checks;odd"}}, {}, "skipped 'odd', which tests.skips doesn't list"),
+            ({("first", "all", "main"): fail | {"skipped": "the Royalty checks"}}, {}, "which should have run"),
+            ({main: fail | {"early": "2"}}, {}, "the engine logged 2 error(s) before the game started"),
+            ({main: fail | {"mods": mods + ",odd.mod"}}, {}, "first: core main ran with other mods or files than planned"),
+            ({main: fail | {"mods": "ludeon.rimworld"}}, {}, "core main ran with other mods or files than planned"),
+            ({main: {"problems": "active mods a, expected b"}}, {}, "core main ran with other mods or files"),
+            ({main: {"problems": "x; unexpected mod load order: b,a"}}, {}, "core main ran with other mods or files"),
+            ({main: {"problems": "Example was loaded from /a, expected /b"}}, {}, "core main ran with other mods"),
+            ({main: {"problems": "package copy changed before launch"}}, {}, "core main ran with other mods or files"),
+            ({main: fail}, {"log": "The package copy changed after the last launch"}, "the package copy changed during the run"),
+            ({main: fail}, {"log": "Traceback (most recent call last):"}, "the test runner ended in an error"),
+            ({main: fail}, {"changed": "changed during the run"}, "Scenario.Mod changed during the run"),
+            ({main: {"outcome": "SKIPPED"}}, {}, "first: core main SKIPPED"),
+            ({main: {"outcome": "NOT RUN", "problems": "limit"}}, {}, "first: core main NOT RUN: limit"),
+        )):  # fmt: skip
+            with self.subTest(reason=reason):
+                bad = self.qualify(f"bad{number}", results, **stand_in)
+                self.refused(
+                    reason, [bad, reports[1]], self.causes((self.first, cause))
+                )
+
+    def test_runs_that_stopped_early_or_left_out_the_game(self):
+        reports, causes = self.pair()
+        passed = reports[1]
+        no_game = self.qualify("no-game", (), "--no-game")
+        self.refused("--no-game left out the in-game tests", [no_game, passed])
+        original = self.run_group
+
+        def changed(tests, source, group, *rest):
+            if group.name == "second":
+                (self.mod / "About/New.xml").write_text("new")
+            return original(tests, source, group, *rest)
+
+        def stopped(*_):
+            raise KeyboardInterrupt
+
+        def updated(*args):
+            self.environment["steam_build"] = "12"
+            return original(*args)
+
+        def broken(*_):
+            raise release.Failure("no results")
+
+        for number, (run_group, status, reason) in enumerate((
+            (stopped, 130, "the run was stopped before it ended"),
+            (broken, 1, "first: no results"),
+            (changed, 1, "second: Some Mod changed on disk during the run"),
+            (updated, 1, "the game, Harmony or the tools changed during the run"),
+        )):  # fmt: skip
+            with self.subTest(reason=reason):
+                with patch.object(release, "run_group", run_group):
+                    bad = self.qualify(f"bad{number}", status=status)
+                self.refused(reason, [bad, passed], causes)
+        # The checks before the tests failed, so there is no download to compare.
+        self.commit(about=ABOUT.format(version="1.0.1"))
+        bad = self.qualify("bad")
+        self.refused("names no tag", [bad, passed], status=2)
+
+    def test_what_must_match_across_the_reports(self):
+        reports, causes = self.pair()
+        self.commit(harness="again")
+        self.tag()
+        environment = json.loads(json.dumps(self.environment))
+        for number, (change, reason) in enumerate((
+            ({"game_version": "1.7.2"}, "the game's version differs: 1.7.1 in"),
+            ({"steam_build": "12"}, "the Steam build differs: 11 in"),
+            ({"harmony_version": None}, "Harmony's version differs: 3.0 in"),
+            ({"sha256": {**environment["sha256"], "0Harmony.dll": "0" * 64}}, "0Harmony.dll's SHA-256 differs"),
+            ({"sha256": {"Assembly-CSharp.dll": "c" * 64}}, "0Harmony.dll's SHA-256 differs"),
+            ({"sha256": None}, "it doesn't record the game and Harmony it ran with"),
+        )):  # fmt: skip
+            with self.subTest(reason=reason):
+                self.environment = {**environment, **change}
+                other = self.qualify(f"game{number}", status=0)
+                self.refused(reason, [reports[0], other], causes)
+        self.environment = {**environment, "python": "3.15.0"}
+        self.assertEqual(
+            self.verify([reports[0], self.qualify("python", status=0)], causes)[0], 0
+        )
+        other = self.qualify("scenario", status=0, digest="f" * 64)
+        self.refused("the files of scenario.mod differ between", [reports[0], other], causes)  # fmt: skip
+        (self.mod / "About/New.xml").write_text("new")
+        other = self.qualify("updated", status=0)
+        self.refused("second: the files of some.mod differ between", [reports[0], other], causes)  # fmt: skip
+
+    def test_only_the_test_runner_must_be_the_same_tool(self):
+        reports, causes = self.pair()
+        for name, status in (("Release/release.py", 0), ("InGame/runner.py", 1)):
+            with self.subTest(name=name):
+                self.tools[name] = "9" * 64
+                self.revision = "2" * 40
+                self.commit(pin=release.fingerprint())
+                self.tag()
+                other = self.qualify(f"tools{status}", status=0)
+                done, output = self.verify([reports[0], other], causes)
+                self.assertEqual(done, status, output)
+        self.assertIn("the test runner's InGame/runner.py differs", output)
+        self.assertNotIn("the tools in the report don't match", output)
+        # Each report's tools must be those its own commit pins.
+        data = json.loads(other.read_text())
+        data["tool_sha256"]["InGame/runner.py"] = "a" * 64
+        other.write_text(json.dumps(data))
+        self.refused("tools1: the tools in the report don't match", [reports[0], other], causes)  # fmt: skip
+
+    def test_the_mod_and_the_history_must_be_those_of_the_tag(self):
+        reports, causes = self.pair()
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.commit(about=ABOUT.format(version="1.0.0").replace("An example", "New"))
+        self.tag()
+        output = self.refused("the mod's files at v1.0.0 aren't those in the download", reports, causes)  # fmt: skip
+        self.assertIn("FAILED: 1 problem(s)", output)
+        newer = self.qualify("newer", status=0)
+        output = self.refused("the ZIP's SHA-256 differs", [reports[0], newer], causes)
+        self.assertIn("the inventory's SHA-256 differs", output)
+        git(self.repo, "checkout", "--quiet", "--detach", self.first)
+        self.commit(harness="another branch")
+        self.tag()
+        self.refused(f"two: its commit isn't in the history of v1.0.0, at {git(self.repo, 'rev-parse', 'HEAD')}", reports, causes)  # fmt: skip
+        git(self.repo, "checkout", "--quiet", "--detach", head)
+        self.tag("-m", "x", "-a")
+        self.assertEqual(self.verify(reports, causes)[0], 0)
+        git(self.repo, "tag", "-d", "v1.0.0")
+        self.refused("there is no tag v1.0.0", reports, causes, status=2)
+        git(self.repo, "tag", "v1.0.0")
+        self.refused("the tag v1.0.0 is a lightweight one", reports, causes)
+
+    def test_the_tagged_settings_decide_which_results_count(self):
+        reports, causes = self.pair()
+        mods = 'mods = [{ workshop_id = "111", package_id = "Some.Mod", name = "Some Mod" }]'
+        for change, reason in (
+            (('"again"]', '"again", "new"]'), "no report has a passed result for second core new"),
+            (('configs = ["core"]\nmods', 'configs = ["core", "all"]\nmods'), "no report has a passed result for second all load"),
+            ((mods, ""), "doesn't count by the settings at v1.0.0: the group had other mods"),
+            (('"{python}", "-I", "{common}/run.py", "game"', '"bash", "Tests/run.sh"'), "another test runner ran it"),
+            (("scenarios =", 'without_mod = ["load"]\nscenarios ='), "with the mod, someone.Example, loaded, where tests.without_mod"),
+        ):  # fmt: skip
+            with self.subTest(reason=reason):
+                self.assertIn(change[0], self.settings)
+                self.commit(settings=self.settings.replace(*change))
+                self.tag()
+                self.refused(reason, reports, causes)
+        # A result the tag no longer asks for isn't missed, but its failure still needs a cause.
+        self.commit(settings=self.settings.replace('"load", "again"]', '"load"]'))
+        self.tag()
+        self.assertEqual(self.verify(reports, causes)[0], 0)
+        self.refused("first core again failed", reports, self.causes((self.first, self.CAUSE)))  # fmt: skip
+        self.commit(pin="")
+        git(self.repo, "rm", "--quiet", release.LOCK)
+        git(self.repo, "commit", "--quiet", "-m", "No pin")
+        self.tag()
+        self.refused(f"the tagged commit has no {release.LOCK} pin", reports, causes)
+
+    def test_a_report_changed_by_hand(self):
+        reports, causes = self.pair()
+        original = json.loads(reports[0].read_text())
+
+        def entry(**changes):
+            tests = json.loads(json.dumps(original["tests"]))
+            tests["first"] |= changes
+            return {"tests": tests}
+
+        for change, reason, status in (
+            ({"snapshot": True}, "it qualified a snapshot", 1),
+            ({"commit": "HEAD"}, "does not name a full mod commit", 2),
+            ({"tag": "v2.0.0"}, "the reports are for different tags: v2.0.0, v1.0.0", 2),
+            ({"tag": ["v1.0.0"]}, "names no tag", 2),
+            ({"version": "1.0.1"}, "its version is '1.0.1', but modVersion is 1.0.0", 1),
+            ({"workshop_id": "1"}, "the report's Workshop item, 1, isn't the one", 1),
+            ({"manual_checks": ["Other."]}, "the report's manual checks differ", 1),
+            ({"package": {**original["package"], "zip_sha256": "0" * 64}}, "isn't the ZIP the report records", 1),
+            ({"environment": None}, "doesn't record the game and Harmony", 1),
+            ({"tool_sha256": None}, "doesn't record the tool that qualified", 1),
+            ({"eligible": True}, "eligibility disagrees with its problems", 1),
+            ({"problems": []}, "eligibility disagrees with its problems", 1),
+            ({"problems": None}, "doesn't say what kept it from being eligible", 1),
+            ({"not_eligible_because": []}, "eligibility disagrees with its problems", 1),
+            ({"tests": None}, "the report has other test groups than its commit", 1),
+            ({"tests": {"odd": {}}}, "the report has other test groups than its commit", 1),
+            ({"tests": {"first": None}}, "first: malformed group in the report", 1),
+            (entry(configs=["all", "core"]), "first: malformed group in the report", 1),
+            (entry(configs=["core"]), "a result for all main, which this group doesn't run", 1),
+            (entry(evidence="tests/second"), "first: malformed group in the report", 1),
+            (entry(mods=[{"package_id": "a.b"}]), "first: ", 1),
+            (entry(exit=None, problems=[]), "first: the test runner didn't run its tests", 1),
+            (entry(exit=True), "first: ", 1),
+            (entry(runs=[]), "first: archived results disagree with the report", 1),
+            (entry(processes=1), "first: archived processes disagree with the report", 1),
+            (entry(problems=["first: odd"]), "first: odd", 1),
+        ):  # fmt: skip
+            with self.subTest(change=change):
+                reports[0].write_text(json.dumps({**original, **change}))
+                output = self.refused(reason, reports, causes, status=status)
+                self.assertNotIn("Traceback", output)
+        reports[0].write_text(json.dumps(original))
+        self.assertEqual(self.verify(reports, causes)[0], 0)
+        copy = self.root / "copy"
+        shutil.copytree(reports[1].parent, copy)
+        for again in (reports[1], copy / release.REPORT):
+            self.refused("the same report is given twice", [*reports, again], causes, status=2)  # fmt: skip
+        (reports[1].parent / "Example-1.0.0.zip").write_bytes(b"other")
+        self.refused("two: Example-1.0.0.zip isn't the ZIP the report records", reports, causes)  # fmt: skip
+        results = reports[0].parent / "tests/first"
+        (results / "run.txt").unlink()
+        self.refused("can't read the runner's output", reports, causes, status=2)
+
+    def test_the_causes_file(self):
+        reports, causes = self.pair()
+        good = causes.read_text()
+        for text, reason in (
+            ("[[failure", "causes.toml: "),
+            ("[failure]\n", "give each cause in a [[failure]] table"),
+            ("note = 1\n" + good, "give each cause in a [[failure]] table"),
+            (good + 'why = "x"\n', "[[failure]] 1 has unknown settings: why"),
+            (good.replace('"A raider fled."', '" "'), "[[failure]] 1 needs cause, as text"),
+            (good.replace('scenario = "main"\n', ""), "[[failure]] 1 needs scenario, as text"),
+            (good.replace(self.first, self.first[:12]), "commit must be the report's full commit"),
+            (good.replace('["load", "again"]', '"load"'), "covers must be a list of scenarios"),
+            (good + "created = 2026-12-24\n", "[[failure]] 1 needs created, as text"),
+        ):  # fmt: skip
+            with self.subTest(reason=reason):
+                causes.write_text(text)
+                self.refused(reason, reports, causes, status=2)
+        self.refused("can't read the causes", reports, self.root / "none", status=2)
+        guide = (HERE / "RELEASE.md").read_text().partition("### Several reports")[2]
+        causes.write_text(guide.split("```toml\n", 1)[1].split("```", 1)[0])
+        (example,) = release.load_causes(causes)
+        self.assertEqual(example.covers, ("load", "remove"))
+        # A cause for nothing here may belong to a report left out, so it's only mentioned.
+        extra = self.CAUSE.replace("main", "load").replace("core", "all")
+        causes = self.causes((self.first, self.CAUSE + 'covers = ["load", "again"]\n'), (self.first, extra))  # fmt: skip
+        status, output = self.verify(reports, causes)
+        self.assertEqual(status, 0, output)
+        self.assertIn(f"gives a cause for first all load at {self.first}, which matches no failure here", output)  # fmt: skip
+        causes.write_text("")
+        self.assertEqual(self.verify(reports[1:], causes)[0], 0)
+
+    def test_the_folder_to_upload(self):
+        reports, causes = self.pair()
+        staging = self.root / "staging"
+        shutil.copytree(reports[0].parent / "extracted/Example", staging)
+        status, output = self.verify(reports, causes, "--staging", staging)
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("run verify again with --staging", output)
+        (staging / "Extra.txt").write_text("x")
+        self.refused("Extra.txt", reports, causes, "--staging", staging)
+
+    def test_the_dll_must_come_from_the_tagged_source(self):
+        reports, causes = self.pair()
+        with patch.object(release, "source_problems", return_value=["another DLL"]):
+            self.refused("PROBLEM another DLL", reports, causes)
+        settings = config()
+        self.assertIsNotNone(settings.build)
+        source = self.repo / "Source/Example/Example.cs"
+        source.parent.mkdir(parents=True)
+        source.write_text("one")
+        one = self.commit()
+        source.write_text("two")
+        two = self.commit()
+        source.with_name("Other.cs").write_text("three")
+        three = self.commit()
+
+        def problems(*commits):
+            items = [release.Evidence(self.root, {}, c, settings) for c in commits]
+            return release.source_problems(self.repo, settings, items, two, "v1.0.0")
+
+        self.assertEqual(problems(one, two), [])
+        self.assertIn("none of them built the DLL from it", problems(one, three)[0])
+        no_build = dataclasses.replace(settings, build=None)
+        self.assertEqual(release.source_problems(self.repo, no_build, [], two, "v"), [])
+
+    def test_configurations_to_run_again(self):
+        for args, reason in (
+            (("--config", "odd"), "no chosen group runs the configuration odd"),
+            (("--only", "second", "--config", "all"), "second runs core"),
+            (("--only", "first", "--only", "second", "--config", "all"), "second runs core, not all"),
+        ):  # fmt: skip
+            with self.subTest(args=args):
+                out = self.root / "rejected"
+                shutil.rmtree(out, ignore_errors=True)
+                status, output = self.release("qualify", "--out", out, *args)
+                self.assertEqual(status, 2, output)
+                self.assertIn(reason, output)
+                self.assertFalse((out / release.REPORT).exists())
+        data = json.loads(self.qualify("all", (), "--config", "all").read_text())
+        self.assertEqual(list(data["tests"]), ["first"])
+        data = json.loads(self.qualify("both", (), "--config", "all", "--config", "core", status=0).read_text())  # fmt: skip
+        self.assertTrue(data["eligible"])
+        self.assertEqual(data["tests"]["first"]["configs"], ["core", "all"])
 
 
 class Snapshot(unittest.TestCase):

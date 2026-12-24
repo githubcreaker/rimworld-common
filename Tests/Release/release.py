@@ -5,9 +5,10 @@ how, and how to use it in another mod's repository: the mod's own settings are i
 From the repository root, with Python 3.14 or later and nothing to install:
 
     python3 -I Tests/run.py release check [--development] [--commit REV | --worktree]
-    python3 -I Tests/run.py release qualify --out DIR [--commit REV | --worktree] [--only GROUP ...] [--standalone]
-        [--no-game] [--workshop DIR]
-    python3 -I Tests/run.py release verify --report DIR/release-report.json [--staging DIR]
+    python3 -I Tests/run.py release qualify --out DIR [--commit REV | --worktree] [--only GROUP ...]
+        [--config NAME ...] [--standalone] [--no-game] [--workshop DIR]
+    python3 -I Tests/run.py release verify --report DIR/release-report.json [--report ...] [--explained FILE]
+        [--staging DIR]
     python3 -m unittest discover -s <this folder>      (this tool's own tests)
 
 check reads a commit, HEAD unless --commit names another, in a clone made for it, so edits not committed play no part:
@@ -19,10 +20,13 @@ an annotated version tag on an earlier commit in the same history.
 qualify checks the same in a clone in DIR, then builds the DLL again and compares it with the committed one, makes the
 download, <package>-<version>.zip, checks it, extracts it, and runs the mod's in-game tests on that extracted copy,
 once for each group of tests release.toml lists. DIR/release-report.json says what ran and whether the download may be
-published. With --standalone the shared runner starts each scenario in a process of its own.
+published. --only and --config leave out the other groups and configurations, as when a failed one is run again. With
+--standalone the shared runner starts each scenario in a process of its own.
 
 verify checks a qualified download again without building or testing: the tag, the report, the ZIP and its checksum,
-and the files of the tagged commit. With --staging it also checks the folder to upload to the Steam Workshop.
+and the files of the tagged commit. Given several reports of the same download, it needs each result to have passed in
+one of them and a cause in the --explained file for each that failed. With --staging it also checks the folder to
+upload to the Steam Workshop.
 
 Nothing here tags, pushes or uploads: publishing stays a separate step, done by hand.
 """
@@ -45,7 +49,7 @@ import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -1928,18 +1932,11 @@ def expected_skip(tests, name, config, loaded):
     return None
 
 
-def contradictions(
-    tests, group, package_id, config, scenario, checks, mods, why, others=()
-):
-    """What contradicts a launch's PASSED: no check counted, problems given, or other mods loaded than the
-    configuration, the group and the scenario call for. others are the mods it may load besides: the mod's
-    dependencies, by package ID, lower-cased."""
+def wrong_mods(tests, group, package_id, config, scenario, mods, others=()):
+    """The mods a launch loaded, or left out, against what the configuration, the group and the scenario call for.
+    others are the mods it may load besides: the mod's dependencies, by package ID, lower-cased."""
     found = []
-    if not re.fullmatch(r"[0-9]+", checks) or int(checks) == 0:
-        found.append(f"with {checks or 'no'} checks, not a positive count")
-    if why:
-        found.append(f"giving problems: {why}")
-    loaded = [m.strip().lower() for m in mods.split(",") if m.strip()]
+    loaded = [m.strip().lower() for m in mods if m.strip()]
     for mod in group.mods:
         if mod.package_id.lower() not in loaded:
             found.append(f"without {mod.name}, {mod.package_id}, among the mods loaded")
@@ -1976,33 +1973,95 @@ def contradictions(
     return found
 
 
-def input_problems(group, results):
-    """Reject mid-run changes, independently of differences from earlier runs."""
+def failure_text(group, run):
+    """A result that didn't pass, as a report's problems give it. Verify compares these with the reports of earlier
+    revisions, so another wording would make it refuse them."""
+    why = run["problems"]
+    return f"{group.name}: {run['config']} {run['scenario']} {run['outcome']}{': ' + why if why else ''}"
+
+
+def row_problems(tests, group, package_id, run, skipped, others=()):
+    """What settings say of one launch, besides that it failed: a PASSED its own fields contradict, early engine
+    errors and unexpected skips. Returns the skips, each with whether it was expected, and the problems."""
+    config, scenario, mods = run["config"], run["scenario"], run["mods"]
+    where = f"{group.name}: {config} {scenario}"
+    skips, problems = [], []
+    if run["outcome"] == "PASSED":
+        checks = run["checks"]
+        if not re.fullmatch(r"[0-9]+", checks) or int(checks) == 0:
+            problems.append(
+                f"{where} PASSED, but with {checks or 'no'} checks, not a positive count"
+            )
+        if run["problems"]:
+            problems.append(f"{where} PASSED, but giving problems: {run['problems']}")
+        for found in wrong_mods(tests, group, package_id, config, scenario, mods, others):  # fmt: skip
+            problems.append(f"{where} PASSED, but {found}")
+    early = run["early_errors"]
+    if early and not re.fullmatch(r"[0-9]+", early):
+        problems.append(f"{where}: early_errors is {early!r}, not a count")
+    elif early not in ("", "0"):
+        problems.append(
+            f"{where}: the engine logged {early} error(s) before the game started"
+        )
+    # The mods a skip counts as loaded: the group's and the base mods, which the launch must load, and any other.
+    loaded = {m.package_id.lower() for m in group.mods}
+    loaded |= {m.strip().lower() for m in mods if m.strip()}
+    if scenario not in tests.without_mod:
+        loaded |= {m.package_id.lower() for m in tests.base_mods}
+    for name in skipped:
+        expected = expected_skip(tests, name, config, loaded)
+        skips.append(
+            {"config": config, "scenario": scenario, "check": name, "expected": bool(expected)}
+        )  # fmt: skip
+        if expected is None:
+            problems.append(
+                f"{where} skipped {name!r}, which tests.skips doesn't list; review it and add it there"
+            )
+        elif not expected:
+            problems.append(f"{where} skipped {name!r}, which should have run")
+    return skips, problems
+
+
+def input_problems(group, results, *, shared, digests):
+    """Check the runner's input list. When comparing reports, collect Workshop hashes from the same rows."""
     path = Path(results) / "mods.tsv"
-    if not path.exists():
-        return []  # Custom runners need only provide outcomes.tsv.
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return [f"{group.name}: missing mods.tsv in {results}"] if shared else []
     except (OSError, UnicodeError) as exc:
         return [f"{group.name}: could not read {path}: {exc}"]
     header = (*MOD_FIELDS, "status")
     if not lines or lines[0] != "\t".join(header):
         return [f"{group.name}: invalid header in {path}"]
+    if shared and len(lines) == 1:
+        return [f"{group.name}: empty mod list in {path}"]
     problems = []
     for line in lines[1:]:
         fields = line.split("\t")
         if len(fields) != len(header):
             problems.append(f"{group.name}: invalid row in {path}")
-        elif fields[-1].startswith(CHANGED_IN_RUN):
+            continue
+        if fields[-1].startswith(CHANGED_IN_RUN):
             problems.append(f"{group.name}: {fields[0]} {CHANGED_IN_RUN}")
+        if digests is not None:
+            row = dict(zip(header, fields, strict=True))
+            if row["source"].startswith("workshop ") and row["sha256"]:
+                mod = row["package_id"].lower()
+                if digests.setdefault(mod, row["sha256"]) != row["sha256"]:
+                    problems.append(
+                        f"{group.name}: conflicting hashes for {mod} in {path}"
+                    )
     return problems
 
 
-def outcome_problems(tests, group, results, package_id, others=()):
+def outcome_problems(tests, group, results, package_id, others=(), *, digests=None):
     """What the runner's outcomes.tsv says of a group: one passed run of each of its configurations' scenarios, each
     consistent with what it should have loaded, and only expected skips. others are the mods a launch may load
     besides its group's and the runner's: the mod's dependencies. Returns the runs, the skips and the problems."""
-    problems = input_problems(group, results)
+    problems = input_problems(
+        group, results, shared=tests.runner == SHARED_RUNNER, digests=digests
+    )
     runs, skips = [], []
     table = Path(results) / "outcomes.tsv"
     if not table.exists():
@@ -2026,8 +2085,6 @@ def outcome_problems(tests, group, results, package_id, others=()):
         )
     columns = OUTCOMES_HEADER.count("\t") + 1
     counts = {}
-    group_ids = {m.package_id.lower() for m in group.mods}
-    base_ids = {m.package_id.lower() for m in tests.base_mods}
     for line in lines[1:]:
         fields = line.split("\t")
         if len(fields) != columns:
@@ -2036,48 +2093,23 @@ def outcome_problems(tests, group, results, package_id, others=()):
             )
             continue
         config, scenario, outcome, checks, early, mods, skipped, why = fields
-        runs.append(
-            {"config": config, "scenario": scenario, "outcome": outcome, "checks": checks, "early_errors": early,
-             "mods": mods.split(",") if mods else [], "problems": why}
-        )  # fmt: skip
+        run = {
+            "config": config,
+            "scenario": scenario,
+            "outcome": outcome,
+            "checks": checks,
+            "early_errors": early,
+            "mods": mods.split(",") if mods else [],
+            "problems": why,
+        }
+        runs.append(run)
         counts[(config, scenario)] = counts.get((config, scenario), 0) + 1
         if outcome != "PASSED":
-            problems.append(
-                f"{group.name}: {config} {scenario} {outcome}{': ' + why if why else ''}"
-            )
-        else:
-            for found in contradictions(tests, group, package_id, config, scenario, checks, mods, why, others):  # fmt: skip
-                problems.append(
-                    f"{group.name}: {config} {scenario} PASSED, but {found}"
-                )
-        if early and not re.fullmatch(r"[0-9]+", early):
-            problems.append(
-                f"{group.name}: {config} {scenario}: early_errors is {early!r}, not a count"
-            )
-        elif early not in ("", "0"):
-            problems.append(
-                f"{group.name}: {config} {scenario}: the engine logged {early} error(s) before the game started"
-            )
-        # The mods a skip counts as loaded: the group's and the base mods, which the launch must load, and any other.
-        loaded = group_ids | {m.strip().lower() for m in mods.split(",") if m.strip()}
-        if scenario not in tests.without_mod:
-            loaded |= base_ids
-        for name in (s.strip() for s in skipped.split(";")):
-            if not name:
-                continue
-            expected = expected_skip(tests, name, config, loaded)
-            skips.append(
-                {"config": config, "scenario": scenario, "check": name, "expected": bool(expected)}
-            )  # fmt: skip
-            if expected is None:
-                problems.append(
-                    f"{group.name}: {config} {scenario} skipped {name!r}, which tests.skips doesn't list;"
-                    " review it and add it there"
-                )
-            elif not expected:
-                problems.append(
-                    f"{group.name}: {config} {scenario} skipped {name!r}, which should have run"
-                )
+            problems.append(failure_text(group, run))
+        names = [name.strip() for name in skipped.split(";") if name.strip()]
+        listed, found = row_problems(tests, group, package_id, run, names, others)
+        skips += listed
+        problems += found
     wanted = {(c, s) for c in group.configs for s in tests.scenarios}
     for pair in sorted(wanted):
         if counts.get(pair, 0) == 0:
@@ -2164,9 +2196,15 @@ def process_summary(results, mode, runs):
             shared.append(start)
     if shared and mode == "standalone":
         raise Failure(f"shared process in standalone mode at {path}")
-    if all(row["outcome"] == "PASSED" for row in runs) and actual != [
-        (row["config"], row["scenario"]) for row in runs
-    ]:
+    # A failed prerequisite can prevent a scenario from starting. Every pass
+    # still needs a launch, and all recorded launches must be in outcome order.
+    launched = set(actual)
+    expected = [
+        (row["config"], row["scenario"])
+        for row in runs
+        if row["outcome"] == "PASSED" or (row["config"], row["scenario"]) in launched
+    ]
+    if actual != expected:
         raise Failure(f"processes disagree with outcomes at {path}")
     return {"processes": len(starts), "shared": shared}
 
@@ -2204,6 +2242,46 @@ def prepare_source(args, dest, root):
             f"Note: the checkout has changes not committed, which the commit's checks leave out:\n{changed}"
         )
     return clone(root, args.commit, dest)
+
+
+def chosen_groups(config, only, configs):
+    """The groups of tests to run, each with the configurations to run."""
+    all_groups = config.tests.groups if config.tests else ()
+    groups = [g for g in all_groups if not only or g.name in only]
+    if not configs:
+        return groups
+    if unknown := sorted(set(configs) - {c for g in groups for c in g.configs}):
+        raise Failure(
+            f"no chosen group runs the configuration {', '.join(unknown)}; "
+            + ("; ".join(f"{g.name} runs {', '.join(g.configs)}" for g in groups) or f"{config.where} has no groups")
+        )  # fmt: skip
+    chosen = []
+    for group in groups:
+        kept = tuple(c for c in group.configs if c in configs)
+        if kept:
+            chosen.append(replace(group, configs=kept))
+        elif only:
+            raise Failure(
+                f"{group.name} runs {', '.join(group.configs)}, not {', '.join(configs)}"
+            )
+    return chosen
+
+
+def left_out(groups, ran):
+    """What a run left out of the test matrix, as its report gives the reasons. ran holds the configurations of each
+    group that ran."""
+    reasons = []
+    if missing := [g.name for g in groups if g.name not in ran]:
+        reasons.append(f"these test groups didn't run: {', '.join(missing)}")
+    if partial := [
+        f"{g.name} {c}"
+        for g in groups
+        if g.name in ran
+        for c in g.configs
+        if c not in ran[g.name]
+    ]:
+        reasons.append(f"these configurations didn't run: {', '.join(partial)}")
+    return reasons
 
 
 def report_problems(problems):
@@ -2269,7 +2347,7 @@ def command_qualify(args):
             f"no group named {', '.join(sorted(unknown))} in {config.where};"
             f" its groups: {', '.join(g.name for g in all_groups) or 'none'}"
         )
-    groups = [g for g in all_groups if not args.only or g.name in args.only]
+    groups = chosen_groups(config, args.only or (), args.config or ())
     say(
         f"Qualifying {config.package}, {'a snapshot of the working tree' if source.snapshot else source.commit},"
         f" in {out}"
@@ -2286,13 +2364,12 @@ def command_qualify(args):
         "manual_checks": manual_checks,
     }
     problems = []
-    ran = []
+    ran = {}
 
     def finish(stopped=None):
         """Writes the report and says whether the candidate may be published."""
         if stopped:
             say(f"\nStopped: {stopped}")
-        missing = [g.name for g in all_groups if g.name not in ran]
         reasons = list(problems)
         if not (source.dir / LOCK).is_file():
             reasons.append(f"the commit has no {LOCK} pin for rimworld-common")
@@ -2307,8 +2384,7 @@ def command_qualify(args):
             )
         if args.no_game:
             reasons.append("--no-game left out the in-game tests")
-        if missing:
-            reasons.append(f"these test groups didn't run: {', '.join(missing)}")
+        reasons += left_out(all_groups, ran)
         report.update(
             problems=problems, eligible=not reasons, not_eligible_because=reasons
         )
@@ -2353,7 +2429,7 @@ def command_qualify(args):
         )
         if entry["exit"] in bootstrap.STOP_CODES:
             raise bootstrap.Stopped(entry["exit"] - 128)
-        ran.append(group.name)
+        ran[group.name] = group.configs
         if entry["exit"] is None:
             found.append(
                 f"{group.name}: the test runner, {tests.runner[0]}, wasn't found"
@@ -2598,75 +2674,53 @@ def evidence_problems(report, config, out):
     return problems
 
 
-def command_verify(args):
-    root = repository_root()
-    path = Path(args.report).resolve()
-    out = path.parent
+def read_report(path):
     try:
         report = json.loads(read_file(path, "the report").decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as e:
         raise Failure(f"{path} isn't a report qualify wrote: {e}") from None
     if not isinstance(report, dict):
         raise Failure(f"{path} isn't a report qualify wrote")
-    problems = []
-    reasons = report.get("not_eligible_because")
-    if (
-        report.get("eligible") is not True
-        or report.get("snapshot") is not False
-        or report.get("problems") != []
-        or reasons != []
-    ):
-        say("FAILED: the report isn't eligible to publish")
-        if report.get("snapshot"):
-            say("A working-tree snapshot cannot be verified for publication.")
-        if isinstance(reasons, list):
-            for reason in reasons:
-                say(f"  {reason}")
-        return 1
-    commit, tag, version = (
-        report.get("commit"),
-        report.get("tag"),
-        report.get("version"),
-    )
-    if not all(isinstance(value, str) and value for value in (commit, tag, version)):
+    return report
+
+
+def report_identity(path, report):
+    """The commit, tag and version a report names. Fails where a field verify reads has another type."""
+    identity = report.get("commit"), report.get("tag"), report.get("version")
+    if not all(isinstance(value, str) and value for value in identity):
         raise Failure(
             f"{path} names no commit, tag or version: it isn't a report of a qualified candidate"
         )
-    package = report.get("package", {})
-    if not isinstance(package, dict):
+    if not isinstance(report.get("package", {}), dict):
         raise Failure(f"{path} has invalid package evidence: expected an object")
-    reported_checks = report.get("manual_checks")
+    checks = report.get("manual_checks")
     if "manual_checks" in report and (
-        not isinstance(reported_checks, list)
-        or not all(isinstance(item, str) for item in reported_checks)
-    ):
+        not isinstance(checks, list) or not all(isinstance(item, str) for item in checks)
+    ):  # fmt: skip
         raise Failure(f"{path} has invalid manual checks: expected a list of strings")
-    problems += tag_problems(root, tag, commit, False, True)
+    return identity
+
+
+def committed_config(root, commit, whose):
     try:
-        config = load_config(
+        return load_config(
             decoded(git(root, "show", f"{commit}:{SETTINGS}"), SETTINGS), SETTINGS
         )
     except Failure as e:
-        raise Failure(
-            f"can't read the settings of the report's commit, {commit}: {e}"
-        ) from None
-    manual_checks = config.checklist()
-    if reported_checks != manual_checks:
-        problems.append(
-            f"the report's manual checks differ from those required by {SETTINGS} at {commit}"
-        )
-    # Check the version before using it in a download path. Read the same
-    # committed files for both the version and the inventory comparison.
-    files = package_files(mod_files(root, commit, config.folder))
-    committed_version = mod_version(parse_xml(files.get("About/About.xml", b"")))
-    if version != committed_version or not VERSION.fullmatch(version):
-        report_problems(problems)
-        say(
-            f"FAILED: cannot verify report version {version!r} against modVersion {committed_version} "
-            f"in {config.folder}/About/About.xml at {commit}"
-        )
-        return 1
-    problems += evidence_problems(report, config, out)
+        raise Failure(f"can't read the settings of {whose}, {commit}: {e}") from None
+
+
+def checklist_problems(report, config, commit):
+    if report.get("manual_checks") == config.checklist():
+        return []
+    return [
+        f"the report's manual checks differ from those required by {SETTINGS} at {commit}"
+    ]
+
+
+def record_problems(report, config, tag, version):
+    """What the report says of the release, against the settings of its commit."""
+    problems = []
     if config.tag_for(version) != tag:
         problems.append(
             f"the report's tag, {tag}, isn't the one {config.where} gives for {version}"
@@ -2676,9 +2730,9 @@ def command_verify(args):
             f"the report's Workshop item, {report.get('workshop_id')}, isn't the one {config.where} gives,"
             f" {config.workshop_id}"
         )
-
     # The names come from the settings, not the report, so that a report changed by hand can't lead elsewhere.
     top, name = config.package, f"{config.package}-{version}.zip"
+    package = report.get("package", {})
     if (package.get("top"), package.get("zip"), package.get("inventory")) != (
         top,
         name,
@@ -2687,6 +2741,11 @@ def command_verify(args):
         problems.append(
             f"the report's download isn't {name}, holding {top}/, with {INVENTORY}"
         )
+    return problems
+
+
+def tool_problems(root, report, commit):
+    """The tools the report records, against the pin at its commit."""
     hashes = report.get("tool_sha256")
     if (
         not isinstance(hashes, dict)
@@ -2699,21 +2758,26 @@ def command_verify(args):
             for path, h in hashes.items()
         )
     ):
-        problems.append(
-            "the report doesn't record the tool that qualified the candidate"
-        )
-    else:
-        try:
-            pin = git(root, "show", f"{commit}:{LOCK}")
-        except Failure:
-            pin = None
-        revision = report.get("common_commit")
-        if (
-            not isinstance(revision, str)
-            or not re.fullmatch(r"[0-9a-f]{40}", revision)
-            or pin != pin_text(revision, hashes).encode()
-        ):
-            problems.append(f"the tools in the report don't match {LOCK} at {commit}")
+        return ["the report doesn't record the tool that qualified the candidate"]
+    try:
+        pin = git(root, "show", f"{commit}:{LOCK}")
+    except Failure:
+        pin = None
+    revision = report.get("common_commit")
+    if (
+        not isinstance(revision, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", revision)
+        or pin != pin_text(revision, hashes).encode()
+    ):
+        return [f"the tools in the report don't match {LOCK} at {commit}"]
+    return []
+
+
+def download_problems(report, config, out, version, files, where):
+    """The download beside a report, against the report and the mod's files at a commit. Returns the inventory too."""
+    problems = []
+    top, name = config.package, f"{config.package}-{version}.zip"
+    package = report.get("package", {})
     inventory = read_file(out / INVENTORY, "the inventory").decode(
         "utf-8", errors="replace"
     )
@@ -2735,28 +2799,562 @@ def command_verify(args):
             problems.append(f"{checksum.name} doesn't give the ZIP's SHA-256")
     problems += zip_problems(data, entries, top)
     if inventory_text(files) != inventory:
-        problems.append(f"the mod's files at {tag} aren't those in the download")
+        problems.append(f"the mod's files at {where} aren't those in the download")
     problems += folder_problems(
         config, out / "extracted" / top, entries, "the extracted folder", workshop=False
     )
+    return entries, problems
+
+
+def command_verify(args):
+    root = repository_root()
+    if several(args):
+        return verify_several(root, args)
+    path = Path(args.report[0]).resolve()
+    out = path.parent
+    report = read_report(path)
+    reasons = report.get("not_eligible_because")
+    if (
+        report.get("eligible") is not True
+        or report.get("snapshot") is not False
+        or report.get("problems") != []
+        or reasons != []
+    ):
+        say("FAILED: the report isn't eligible to publish")
+        if report.get("snapshot"):
+            say("A working-tree snapshot cannot be verified for publication.")
+        if isinstance(reasons, list):
+            for reason in reasons:
+                say(f"  {reason}")
+        return 1
+    commit, tag, version = report_identity(path, report)
+    problems = tag_problems(root, tag, commit, False, True)
+    config = committed_config(root, commit, "the report's commit")
+    problems += checklist_problems(report, config, commit)
+    # Check the version before using it in a download path. Read the same
+    # committed files for both the version and the inventory comparison.
+    files = package_files(mod_files(root, commit, config.folder))
+    committed_version = mod_version(parse_xml(files.get("About/About.xml", b"")))
+    if version != committed_version or not VERSION.fullmatch(version):
+        report_problems(problems)
+        say(
+            f"FAILED: cannot verify report version {version!r} against modVersion {committed_version} "
+            f"in {config.folder}/About/About.xml at {commit}"
+        )
+        return 1
+    problems += evidence_problems(report, config, out)
+    problems += record_problems(report, config, tag, version)
+    problems += tool_problems(root, report, commit)
+    entries, found = download_problems(report, config, out, version, files, tag)
+    problems += found
     if args.staging:
         problems += folder_problems(
             config, Path(args.staging), entries, "the folder to upload", workshop=True
         )
 
     report_problems(problems)
+    name = f"{config.package}-{version}.zip"
     if problems:
         say(f"FAILED: {len(problems)} problem(s); don't publish {name}")
         return 1
     say(f"PASSED: {name} is the download qualified for {tag}, at {commit}.")
-    say(publishing(config, top))
+    say_what_is_left(config, args.staging)
+    return 0
+
+
+def say_what_is_left(config, staging, more=()):
+    say(publishing(config, config.package))
     say("Still to check by hand:")
-    if not args.staging:
+    if not staging:
         say(
-            f"  Once {top} is in place to upload, run verify again with --staging and that folder."
+            f"  Once {config.package} is in place to upload, run verify again with --staging and that folder."
         )
-    for item in manual_checks:
+    for item in (*more, *config.checklist()):
         say("  " + item)
+
+
+# ----- Several reports of one download
+
+
+# The end of a result that failed after the scenario it builds on did. One cause may then cover both.
+BUILDS_ON = re.compile(
+    r"(?:^|; )(?:it builds on (\S+), which failed|needs (\S+) to pass)$"
+)
+# What the shared runner says of a launch with other mods or files than planned, and of a run that changed them or
+# broke off. Its exit status is then 1 as well, so a failed result beside it would hide it.
+OTHER_INPUTS = re.compile(
+    r"(?:^|; )(?:active mods |unexpected mod load order: |[^;]* was loaded from |package copy changed )"
+)
+RUN_PROBLEMS = {
+    "The package copy changed after the last launch": "the package copy changed during the run",
+    "Traceback (most recent call last):": "the test runner ended in an error",
+}
+ENVIRONMENT = {
+    "game_version": "the game's version",
+    "steam_build": "the Steam build",
+    "harmony_version": "Harmony's version",
+}
+
+
+@dataclass(frozen=True)
+class Cause:
+    """Why a result failed, as someone wrote it for verify."""
+
+    commit: str
+    group: str
+    config: str
+    scenario: str
+    cause: str
+    covers: tuple = ()  # the scenarios that failed only because this one did
+    created: str | None = None  # which report, where two of one commit have the failure
+
+    @property
+    def result(self):
+        return self.group, self.config, self.scenario
+
+
+@dataclass
+class Evidence:
+    """One of the reports weighed together, with its results by group, configuration and scenario."""
+
+    out: Path
+    report: dict
+    commit: str
+    config: Config  # the settings of its own commit
+    problems: list = field(default_factory=list)  # those no cause excuses
+    runs: dict = field(default_factory=dict)
+    skips: dict = field(default_factory=dict)  # the checks each result skipped
+    mods: dict = field(default_factory=dict)  # each group's Workshop mods, with hashes
+
+    def failed(self):
+        return {k: run for k, run in self.runs.items() if run["outcome"] == "FAILED"}
+
+    def built_on(self, result):
+        """The failed scenarios a failed result builds on, nearest first."""
+        failed, found = self.failed(), []
+        group, config, scenario = result
+        while (group, config, scenario) in failed and scenario not in found:
+            found.append(scenario)
+            why = BUILDS_ON.search(failed[group, config, scenario]["problems"])
+            scenario = (why[1] or why[2]) if why else None
+        return found[1:]
+
+
+def several(args):
+    """Whether verify weighs reports together. One report alone needs only the tools and settings of its commit."""
+    return len(args.report) > 1 or args.explained is not None
+
+
+def release_commit(root, reports):
+    """The tag the reports are for and the commit it points to, whose tools and settings judge them together."""
+    tags = []
+    for report in reports:
+        tag = report.get("tag") if isinstance(report, dict) else None
+        if not isinstance(tag, str) or tag_name_problem(tag):
+            raise Failure(
+                "a report names no tag: it isn't a report of a qualified candidate"
+            )
+        tags.append(tag)
+    if len(set(tags)) != 1:
+        raise Failure(f"the reports are for different tags: {', '.join(tags)}")
+    commit = tagged_commit(root, tags[0])
+    if commit is None:
+        raise Failure(
+            f"there is no tag {tags[0]}. Several reports are verified for the commit it points to, so make it first"
+        )
+    return tags[0], commit
+
+
+def load_causes(path):
+    """The causes in the --explained file, as RELEASE.md describes it."""
+
+    def fail(message) -> NoReturn:
+        raise Failure(f"{path}: {message}")
+
+    try:
+        data = tomllib.loads(decoded(read_file(path, "the causes"), path))
+    except tomllib.TOMLDecodeError as e:
+        fail(e)
+    entries = data.get("failure", [])
+    if (
+        set(data) - {"failure"}
+        or not isinstance(entries, list)
+        or not all(isinstance(entry, dict) for entry in entries)
+    ):
+        fail("give each cause in a [[failure]] table, with nothing outside them")
+    required = ("commit", "group", "config", "scenario", "cause")
+    causes = []
+    for number, entry in enumerate(entries, 1):
+        where = f"[[failure]] {number}"
+        if unknown := sorted(set(entry) - {*required, "covers", "created"}):
+            fail(f"{where} has unknown settings: {', '.join(unknown)}")
+        for name in (*required, *(["created"] if "created" in entry else [])):
+            if not isinstance(entry.get(name), str) or not entry[name].strip():
+                fail(f"{where} needs {name}, as text")
+        if not re.fullmatch(r"[0-9a-f]{40}", entry["commit"]):
+            fail(f"{where}: commit must be the report's full commit")
+        covers = entry.get("covers", [])
+        if not isinstance(covers, list) or not all(isinstance(c, str) for c in covers):
+            fail(f"{where}: covers must be a list of scenarios")
+        texts = (entry[name] for name in required)
+        causes.append(Cause(*texts, tuple(covers), entry.get("created")))
+    return causes
+
+
+def is_text_list(value):
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def group_problems(item, group, entry):
+    """Read one group's archived results into item. Returns what no cause excuses."""
+    config, tests, name = item.config, item.config.tests, group.name
+    status = entry.get("exit")
+    if type(status) is not int or status not in (0, 1):
+        how = "didn't run its tests" if status is None else f"exited with {status}"
+        return entry["problems"] or [f"{name}: the test runner {how}"]
+    shared = tests.runner == SHARED_RUNNER
+    results = item.out / "tests" / name / "results"
+    # Start with the group's mods. The runner's list adds those brought by scenarios.
+    item.mods[name] = {
+        m["package_id"].lower(): m["files_sha256"] for m in entry["mods"]
+    }
+    runs, skips, found = outcome_problems(
+        tests,
+        group,
+        results,
+        config.package_id,
+        dependencies(config),
+        digests=item.mods[name],
+    )
+    failed = [run for run in runs if run["outcome"] == "FAILED"]
+    problems = []
+    if status != int(bool(failed)):
+        problems.append(
+            f"{name}: the test runner exited with {status}, with {len(failed)} failed result(s)"
+        )
+    # A failed result, and the exit status it gives, are all that a cause can excuse.
+    excused = {failure_text(group, run) for run in failed}
+    problems += [p for p in found if p not in excused]
+    known = {*found, f"{name}: the test runner exited with 1"}
+    problems += [p for p in entry["problems"] if p not in known]
+    if runs != entry.get("runs") or skips != entry.get("skips"):
+        problems.append(f"{name}: archived results disagree with the report")
+    for run in failed:
+        launch = run["config"], run["scenario"]
+        wrong = shared and OTHER_INPUTS.search(run["problems"]) or (
+            run["mods"]
+            and wrong_mods(tests, group, config.package_id, *launch, run["mods"], dependencies(config))
+        )  # fmt: skip
+        if wrong:
+            problems.append(
+                f"{name}: {' '.join(launch)} ran with other mods or files than planned"
+            )
+    if shared:
+        try:
+            summary = process_summary(results, entry.get("process_mode"), runs)
+            if type(entry.get("processes")) is not int or any(
+                entry.get(key) != value for key, value in summary.items()
+            ):
+                problems.append(f"{name}: archived processes disagree with the report")
+        except Failure as error:
+            problems.append(f"{name}: {error}")
+        if failed:
+            log = read_file(results.parent / "run.txt", "the runner's output")
+            lines = {line.strip() for line in log.decode(errors="replace").splitlines()}
+            problems += [
+                f"{name}: {what}" for line, what in RUN_PROBLEMS.items() if line in lines
+            ]  # fmt: skip
+    for run in runs:
+        result = name, run["config"], run["scenario"]
+        item.runs[result] = run
+        item.skips[result] = [
+            s["check"] for s in skips if (s["config"], s["scenario"]) == result[1:]
+        ]
+    return problems
+
+
+def matrix_problems(item):
+    """Read every archived result of a report into item, and check that failed results are all that kept it from being
+    eligible. Returns what no cause excuses."""
+    report, tests = item.report, item.config.tests
+    entries = report.get("tests")
+    if tests is None:
+        entries = {} if entries is None else None
+    groups = {g.name: g for g in tests.groups} if tests else {}
+    if not isinstance(entries, dict) or set(entries) - set(groups):
+        return ["the report has other test groups than its commit"]
+    problems, given, ran = [], [], {}
+    for name, entry in entries.items():
+        group = groups[name]
+        configs = entry.get("configs") if isinstance(entry, dict) else None
+        if (
+            not is_text_list(configs)
+            or not configs
+            or configs != [c for c in group.configs if c in configs]
+            or entry.get("evidence") != f"tests/{name}"
+            or not is_text_list(entry.get("problems"))
+        ):
+            problems.append(f"{name}: malformed group in the report")
+            continue
+        mods = entry.get("mods")
+        if (
+            not isinstance(mods, list)
+            or not all(isinstance(m, dict) and isinstance(m.get("files_sha256"), str) for m in mods)
+            or [(m.get("workshop_id"), str(m.get("package_id")).lower()) for m in mods]
+            != [(m.workshop_id, m.package_id.lower()) for m in group.mods]
+        ):  # fmt: skip
+            problems += entry["problems"] or [f"{name}: the report has other mods than the group"]  # fmt: skip
+            continue
+        given += entry["problems"]
+        ran[name] = configs
+        problems += group_problems(item, replace(group, configs=tuple(configs)), entry)
+    recorded, reasons = report.get("problems"), report.get("not_eligible_because")
+    if not is_text_list(recorded) or not is_text_list(reasons):
+        return [*problems, "the report doesn't say what kept it from being eligible"]
+    expected = recorded + left_out(groups.values(), ran)
+    problems += [p for p in recorded if p not in given and p not in problems]
+    problems += [p for p in reasons if p not in expected and p not in problems]
+    if set(given) - set(recorded) or set(expected) - set(reasons) or report.get("eligible") is not (not reasons):  # fmt: skip
+        problems.append("the report's eligibility disagrees with its problems")
+    return problems
+
+
+def gather(root, path, report, tagged):
+    """Check one of several reports on its own, by the tools and settings of its commit."""
+    commit, tag, version = report_identity(path, report)
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise Failure(f"{path} does not name a full mod commit")
+    item = Evidence(
+        path.parent, report, commit, committed_config(root, commit, "the report's commit")
+    )  # fmt: skip
+    config, problems = item.config, item.problems
+    if report.get("snapshot") is not False:
+        problems.append("it qualified a snapshot of the working tree, not a commit")
+    done = run(["git", "merge-base", "--is-ancestor", commit, tagged], root, check=False)  # fmt: skip
+    if done.returncode == 1:
+        problems.append(f"its commit isn't in the history of {tag}, at {tagged}")
+    elif done.returncode:
+        raise Failure(f"cannot check the history of {tag}: {done.stdout.strip()}")
+    problems += checklist_problems(report, config, commit)
+    files = package_files(mod_files(root, commit, config.folder))
+    committed = mod_version(parse_xml(files.get("About/About.xml", b"")))
+    if version != committed or not VERSION.fullmatch(version):
+        # The version names the download, so the rest can't be read.
+        problems.append(
+            f"its version is {version!r}, but modVersion is {committed} in {config.folder}/About/About.xml at {commit}"
+        )
+        return item
+    problems += record_problems(report, config, tag, version)
+    problems += tool_problems(root, report, commit)
+    problems += download_problems(report, config, item.out, version, files, commit)[1]
+    problems += matrix_problems(item)
+    return item
+
+
+def shared_inputs(item):
+    """What must be the same in every report, by what to call it."""
+    report = item.report
+    package, environment = report.get("package", {}), report.get("environment")
+    tools = report.get("tool_sha256")
+    found = {
+        "the ZIP's SHA-256": package.get("zip_sha256"),
+        "the inventory's SHA-256": package.get("inventory_sha256"),
+    }
+    hashes = environment.get("sha256") if isinstance(environment, dict) else None
+    if not isinstance(hashes, dict) or not set(environment) >= set(ENVIRONMENT):
+        item.problems.append("it doesn't record the game and Harmony it ran with")
+    else:
+        found |= {what: environment[key] for key, what in ENVIRONMENT.items()}
+        found |= {f"{name}'s SHA-256": h for name, h in hashes.items()}
+    if isinstance(tools, dict):
+        found |= {
+            f"the test runner's {name}": h
+            for name, h in tools.items()
+            if name.startswith("InGame/")
+        }
+    return found
+
+
+def mismatches(reports):
+    """What differs between the reports, though one run would have had it the same throughout."""
+    first, *others = reports
+    inputs = shared_inputs(first)
+    problems = []
+    for other in others:
+        theirs = shared_inputs(other)
+        for what in dict.fromkeys((*inputs, *theirs)):
+            if inputs.get(what) != theirs.get(what):
+                problems.append(
+                    f"{what} differs: {inputs.get(what)} in {first.out}, {theirs.get(what)} in {other.out}"
+                )
+    seen = {}
+    for item in reports:
+        for group, mods in item.mods.items():
+            for mod, digest in mods.items():
+                known, where = seen.setdefault((group, mod), (digest, item.out))
+                if known != digest:
+                    problems.append(
+                        f"{group}: the files of {mod} differ between {where} and {item.out}"
+                    )
+    return problems
+
+
+def why_not_counted(item, config, group, result):
+    """Why a passed result says nothing of the tagged commit's test matrix, or None. The settings may have changed
+    since the report's commit."""
+    own = next(g for g in item.config.tests.groups if g.name == group.name)
+    if [m.package_id.lower() for m in own.mods] != [m.package_id.lower() for m in group.mods]:  # fmt: skip
+        return "the group had other mods"
+    if item.config.tests.runner != config.tests.runner:
+        return "another test runner ran it"
+    _, found = row_problems(
+        config.tests,
+        group,
+        config.package_id,
+        item.runs[result],
+        item.skips[result],
+        dependencies(config),
+    )
+    return "; ".join(found) or None
+
+
+def coverage_problems(reports, config, tag):
+    """The results the tagged commit's test matrix asks for that no report has as passed."""
+    problems = []
+    for group in config.tests.groups if config.tests else ():
+        for result in ((group.name, c, s) for c in group.configs for s in config.tests.scenarios):  # fmt: skip
+            passed = [i for i in reports if i.runs.get(result, {}).get("outcome") == "PASSED"]  # fmt: skip
+            why = [why_not_counted(item, config, group, result) for item in passed]
+            if None not in why:
+                problems.append(
+                    f"no report has a passed result for {' '.join(result)}"
+                    + "".join(
+                        f"\nthe one in {item.out} doesn't count by the settings at {tag}: {reason}"
+                        for item, reason in zip(passed, why, strict=True)
+                    )
+                )
+    return problems
+
+
+def explain(reports, causes, path):
+    """Say how each report did, with the cause of every failure. Returns the failures that have none."""
+    counts = {}
+    for item in reports:
+        for result in item.failed():
+            counts[item.commit, *result] = counts.get((item.commit, *result), 0) + 1
+    # A cause was written for one failure. It can't excuse the next one of the same commit unread.
+    unclear = {c for c in causes if c.created is None and counts.get((c.commit, *c.result), 0) > 1}  # fmt: skip
+    problems, used = [], set()
+    for item in reports:
+        failed = item.failed()
+        passed = sum(run["outcome"] == "PASSED" for run in item.runs.values())
+        say(
+            f"\n{item.out}: {passed} of {len(item.runs)} results passed, at {item.commit}"
+        )
+        created = item.report.get("created")
+        for result, run in failed.items():
+            name, scenario = " ".join(result), result[2]
+            say(f"  FAILED {name}: {run['problems']}")
+            mine = [
+                c
+                for c in causes
+                if (c.commit, *c.result[:2]) == (item.commit, *result[:2])
+                and c.created in (None, created)
+                and (c.scenario == scenario or scenario in c.covers)
+            ]
+            own = [c for c in mine if c.scenario == scenario]
+            over = [c for c in mine if c.scenario in item.built_on(result)]
+            cause = next((c for c in own + over if c not in unclear), None)
+            if cause:
+                used.add(cause)
+                also = "" if cause.scenario == scenario else f", as for {cause.scenario}"  # fmt: skip
+                say(f"    Cause{also}: " + cause.cause.strip().replace("\n", "\n    "))
+                continue
+            say("    No cause given")
+            reason = f"no cause in {path}" if path else "no cause; give it with --explained"  # fmt: skip
+            if own + over:
+                reason = f'several reports of its commit have this failure. Add created = "{created}" to its cause in {path}'
+            elif mine:
+                reason = f"{path} covers it by {mine[0].scenario}, but it doesn't say that it builds on that one"
+            problems.append(f"{item.out}: {name} failed, with {reason}")
+    for cause in causes:
+        if cause not in used and cause not in unclear:
+            say(f"\nNote: {path} gives a cause for {' '.join(cause.result)} at {cause.commit}, which matches no failure here")  # fmt: skip
+    return problems
+
+
+def source_problems(root, config, reports, tagged, tag):
+    """The DLL must come from the source at the tag. Only the reports built it."""
+    if config.build is None:
+        return []
+    folder = Path(config.build.project).parent.as_posix()
+    if any(not git(root, "diff", "--name-only", item.commit, tagged, "--", folder) for item in reports):  # fmt: skip
+        return []
+    advice = "Qualify the tagged commit too, if only for one configuration of a group"
+    return [
+        f"{folder} at {tag} differs from every report's, so none of them built the DLL from it. {advice}"
+    ]
+
+
+def verify_several(root, args):
+    """Weigh several reports of one download together. Each result must have passed in one of them, and each failure
+    needs a written cause."""
+    paths = [Path(path).resolve() for path in args.report]
+    causes = load_causes(args.explained) if args.explained else []
+    found = [read_report(path) for path in paths]
+    if any(report in found[:i] for i, report in enumerate(found)):
+        raise Failure("the same report is given twice")
+    tag, tagged = release_commit(root, found)
+    config = committed_config(root, tagged, "the tagged commit")
+    problems = tag_problems(root, tag, tagged, False, True)
+    if not git(root, "ls-tree", tagged, "--", LOCK):
+        problems.append(f"the tagged commit has no {LOCK} pin for rimworld-common")
+    files = package_files(mod_files(root, tagged, config.folder))
+    version = mod_version(parse_xml(files.get("About/About.xml", b""))) or ""
+    if config.tag_for(version) != tag:
+        problems.append(
+            f"{config.where} at {tag} gives the tag {config.tag_for(version)} for its version, {version}"
+        )
+    reports = [gather(root, path, report, tagged) for path, report in zip(paths, found, strict=True)]  # fmt: skip
+    problems += explain(reports, causes, args.explained)
+    problems += mismatches(reports)
+    name = f"{config.package}-{version}.zip"
+    if any(item.config.package != config.package for item in reports):
+        problems.append(
+            f"the tagged settings require {name} with {config.package}/ at the top, but the qualified package name differs"
+        )
+    inventory = inventory_text(files)
+    if any(item.report.get("package", {}).get("inventory_sha256") != sha256(inventory.encode()) for item in reports):  # fmt: skip
+        problems.append(f"the mod's files at {tag} aren't those in the download")
+    problems += source_problems(root, config, reports, tagged, tag)
+    problems += coverage_problems(reports, config, tag)
+    for item in reports:
+        problems += [f"{item.out}: {problem}" for problem in item.problems]
+    if args.staging:
+        problems += folder_problems(
+            config,
+            Path(args.staging),
+            parse_inventory(inventory),
+            "the folder to upload",
+            workshop=True,
+        )
+
+    say()
+    report_problems(problems)
+    if problems:
+        say(f"FAILED: {len(problems)} problem(s); don't publish {name}")
+        return 1
+    failures = sum(len(item.failed()) for item in reports)
+    say(
+        f"PASSED: {name} is the download qualified for {tag}, at {tagged}, by {len(reports)} report(s) together,"
+        f" with {failures} explained failure(s)."
+    )
+    more = []
+    if tagged not in {item.commit for item in reports}:
+        more.append(
+            f"No report is of the tagged commit: run release check --commit {tag} for its changelog, docs and settings."
+        )
+    say_what_is_left(config, args.staging, more)
     return 0
 
 
@@ -2792,6 +3390,12 @@ def main(argv=None, *, launcher=None):
         help="run only this group of tests; give it again for more",
     )
     qualify.add_argument(
+        "--config",
+        action="append",
+        metavar="NAME",
+        help="run only this configuration of the groups chosen; give it again for more",
+    )
+    qualify.add_argument(
         "--standalone",
         action="store_true",
         help="use one process per scenario with the shared runner",
@@ -2810,7 +3414,16 @@ def main(argv=None, *, launcher=None):
     )
     verify = commands.add_parser("verify")
     verify.add_argument(
-        "--report", required=True, help="the release-report.json that qualify wrote"
+        "--report",
+        action="append",
+        required=True,
+        metavar="FILE",
+        help="the release-report.json that qualify wrote; give it again for more runs of the same download",
+    )
+    verify.add_argument(
+        "--explained",
+        metavar="FILE",
+        help="a TOML file with the cause of each failed result in the reports",
     )
     verify.add_argument(
         "--staging",

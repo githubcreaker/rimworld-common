@@ -528,6 +528,10 @@ def main(args):
     results.mkdir()
     row = "core\tmain\tPASSED\t1\t0\tludeon.rimworld,someone.example\t\t\n"
     (results / "outcomes.tsv").write_text(release.OUTCOMES_HEADER + "\n" + row)
+    header = "\t".join((*release.MOD_FIELDS, "status"))
+    (results / "mods.tsv").write_text(
+        f"{header}\nludeon.rimworld\tsteam 294100\t1.7\t\t\t{'c' * 64}\t\n"
+    )
     (results / "processes.json").write_text('[{"config":"core","scenarios":["main"]}]')
     return 0
 """,
@@ -653,6 +657,64 @@ configs = ["core"]
         self.assertFalse((self.cache / self.revision).exists())
         self.assertEqual(self.cli("check", "--commit", old).returncode, 0)
         self.assertEqual(self.cli("check", "--worktree").returncode, 1)
+
+    def pin_changed_tools(self, name, old, new):
+        """Commit a change to one shared tool and pin that revision in the mod."""
+        path = self.common / "Tests/Release" / name
+        text = path.read_text()
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new))
+        git(self.common, "commit", "-am", "Change a tool")
+        pin = subprocess.check_output([sys.executable, "-I", self.tool, "fingerprint"])
+        (self.root / release.LOCK).write_bytes(pin)
+        git(self.root, "commit", "-am", "Update the pin")
+        git(self.common, "commit", "--allow-empty", "-m", "Next revision")
+        return pin.split()[2].decode()
+
+    def test_several_reports_use_the_tools_the_tag_pins(self):
+        # The first report's tools are from before verify took several.
+        self.prepare(self.pin)
+        reports = [self.out / name for name in ("one", "two")]
+        done = self.cli("qualify", "--out", str(reports[0]))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        newer = self.pin_changed_tools(
+            "release.py", "by {len(reports)} report(s)", "by the newer tools"
+        )
+        done = self.cli("qualify", "--out", str(reports[1]))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        git(self.root, "tag", "-a", "-m", "Test release", "v1.0.0")
+        args = [a for out in reports for a in ("--report", str(out / release.REPORT))]
+        done = self.cli("verify", *args)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(f"Using pinned rimworld-common {newer}", done.stdout)
+        self.assertIn("by the newer tools", done.stdout)
+        # One report alone still gets the tools of its own commit.
+        done = self.cli("verify", *args[:2])
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f"Using pinned rimworld-common {self.revision}", done.stdout)
+        self.assertIn("the tag v1.0.0 points to", done.stdout)
+        # With a file of causes even one report is judged for the tag.
+        causes = self.root.parent / "causes.toml"
+        causes.write_text("")
+        done = self.cli("verify", *args[:2], "--explained", str(causes))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("by the newer tools", done.stdout)
+        git(self.root, "tag", "-d", "v1.0.0")
+        done = self.cli("verify", *args)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("there is no tag v1.0.0", done.stdout)
+
+    def test_several_reports_need_tools_that_take_them(self):
+        self.prepare(self.pin)
+        done = self.cli("qualify", "--out", str(self.out))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        older = self.pin_changed_tools("release.py", '"--explained"', '"--older"')
+        git(self.root, "tag", "-a", "-m", "Test release", "v1.0.0")
+        report = str(self.out / release.REPORT)
+        done = self.cli("verify", "--report", report, "--report", report)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(f"revision {older}: it can't verify several reports", done.stdout)
+        self.assertNotIn("PASSED:", done.stdout)
 
     def test_verify_rejects_invalid_commit_before_selecting_tools(self):
         self.prepare(self.pin)
@@ -1371,10 +1433,12 @@ class Runner(RunnerFixture):
                     self.assertIn("Source/Demo.csproj <Version>: 1.0.1", done.stdout)
 
     def test_documented_profile_works_with_release_example(self):
-        def example(path):
-            return (HERE / path).read_text().split("```toml\n", 1)[1].split("```", 1)[0]
+        def example(path, heading=""):
+            text = (HERE / path).read_text().partition(heading or "# ")[2]
+            return text.split("```toml\n", 1)[1].split("```", 1)[0]
 
-        write(self.repo / release.SETTINGS, example("Release/RELEASE.md"))
+        settings = example("Release/RELEASE.md", "\n## The settings\n")
+        write(self.repo / release.SETTINGS, settings)
         write(self.profile, example("InGame/README.md"))
         make_mod(self.repo / "Tests/InGame/Harness", "someone.mymodtests")
         make_mod(self.repo / "My Mod", "someone.MyMod")

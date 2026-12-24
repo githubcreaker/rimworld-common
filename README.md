@@ -160,8 +160,8 @@ python3 -I Tests/run.py game --help
 | `deploy [--mods DIR] [--name NAME]` | Builds Release and mirrors the mod into a single folder under `Mods`. Defaults to the installed game and the mod's package name. |
 | `release check` | Checks HEAD in a disposable clone. Use `--commit REV` for another commit or `--worktree` for a snapshot. |
 | `release check --development` | [Check work between releases](Tests/Release/RELEASE.md#between-releases) with the same source options. Allows a draft changelog entry and a tag on an earlier commit. |
-| `release qualify --out DIR` | Rebuilds and compares the DLL, creates and extracts a deterministic ZIP, then runs the configured groups against the extracted package. The shared runner batches eligible pairs by default. Use `--standalone` for separate processes. |
-| `release verify --report FILE [--staging DIR]` | Compares a qualified report, annotated tag, source, download and optional upload folder. Publishing stays manual. |
+| `release qualify --out DIR` | Rebuilds and compares the DLL, creates and extracts a deterministic ZIP, then runs the configured groups against the extracted package. The shared runner batches eligible pairs by default. Use `--standalone` for separate processes, or `--only GROUP` and `--config NAME` to run part of the tests again. |
+| `release verify --report FILE [--staging DIR]` | Compares a qualified report, annotated tag, source, download and optional upload folder. Repeat `--report` and add `--explained FILE` to accept [several reports](Tests/Release/RELEASE.md#several-reports) whose failures have written causes. Publishing stays manual. |
 
 **Deploy mirrors files.** It removes stale files and folders in the selected
 destination, including those whose names changed only in their capitals.
