@@ -100,6 +100,12 @@ jobs:
           )
           git ls-files -z -- '*.csproj' ':!Tests/' | xargs -0 -r -n 1 "${build[@]}" -warnaserror
           git ls-files -z -- 'Tests/*.csproj' | xargs -0 -r -n 1 "${build[@]}"
+      - name: Check Harmony patch targets
+        run: |-
+          git ls-files -z -- '*.dll' ':!Tests/' | xargs -0 -r \
+            python3 -I ../rimworld-common/Tests/Runner/patches.py \
+            --game "$RUNNER_TEMP/krafs.rimworld.ref/ref/net10.0" \
+            --harmony "$RUNNER_TEMP/lib.harmony.ref/ref/netstandard2.0/0Harmony.dll"
   checks:
     name: Repository checks
     runs-on: ubuntu-latest

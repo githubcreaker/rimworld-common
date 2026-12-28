@@ -110,6 +110,25 @@ properties in place of the installed files.
 | `RimWorldManagedDir` | Folder with the game's assemblies |
 | `HarmonyAssembly` or `HarmonyDll` | Path of `0Harmony.dll`, if the project uses Harmony |
 
+The same job then checks what each built DLL patches or looks up by name,
+which the compiler can't see. RimRef includes the game's private members, so
+[patches.py](Tests/Runner/patches.py) can check that:
+
+- each `[HarmonyPatch]` or `TargetMethods` target exists and isn't
+  ambiguous;
+- the patch method's parameters, such as `__instance`, `__result` and
+  `___field`, match the target's names and types;
+- members found with `AccessTools` or `typeof(...).GetMethod("...")` exist.
+
+It lists what it can't check, such as other mods' types. It doesn't run
+Harmony, so it can't tell whether a transpiler still fits the game's code or
+a patch still does its job. To check a mod against the installed game on
+macOS, build it and run this from its folder.
+
+```bash
+git ls-files -z -- '*.dll' | xargs -0 python3 -I ../rimworld-common/Tests/Runner/patches.py
+```
+
 A mod whose documentation has C# examples for other mods' authors can compile
 them in the same job. Copy `Tests/Examples/` from Old Wounds or Same Room
 Lovin' and list the Markdown files as `Example` items in its project.
