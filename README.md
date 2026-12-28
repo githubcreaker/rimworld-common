@@ -110,6 +110,19 @@ properties in place of the installed files.
 | `RimWorldManagedDir` | Folder with the game's assemblies |
 | `HarmonyAssembly` or `HarmonyDll` | Path of `0Harmony.dll`, if the project uses Harmony |
 
+A mod whose documentation has C# examples for other mods' authors can compile
+them in the same job. Copy `Tests/Examples/` from Old Wounds or Same Room
+Lovin' and list the Markdown files as `Example` items in its project.
+[examples.py](Tests/Runner/examples.py) takes every C# block from them, and
+the project compiles the blocks against the mod's built DLL. A compiler error
+gives the line in the Markdown file. The check also covers:
+
+- a method shown only by its signature, such as
+  `public static bool WoundCauses.TryGet(...)`;
+- names in `GetMethod("...")`, in a block that finds one type with
+  `GetTypeInAnyAssembly("...")`. It doesn't check the arguments, so call the
+  same methods directly in the project's own code.
+
 CodeQL also scans each mod on GitHub. It doesn't use the shared workflow, so
 each mod's `Directory.Build.targets` names the same two packages for it.
 Copy that file from an existing mod when you add a new one.
