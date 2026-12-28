@@ -109,10 +109,35 @@ properties in place of the installed files.
 | `RimWorldManagedDir` | Folder with the game's assemblies |
 | `HarmonyAssembly` or `HarmonyDll` | Path of `0Harmony.dll`, if the project uses Harmony |
 
-After testing the mods on a new version of RimWorld, change `RIMREF_VERSION`
-and `RIMREF_SHA256` in the shared workflow. Change the Harmony pair when the
-Harmony mod updates. This prints the checksum of a RimRef version. For
-Harmony, use the package name `lib.harmony.ref`.
+CodeQL also scans each mod on GitHub. It doesn't use the shared workflow, so
+each mod's `Directory.Build.targets` names the same two packages for it.
+Copy that file from an existing mod when you add a new one.
+
+### When RimWorld or Harmony updates
+
+The package versions are written in the shared workflow and in every mod.
+Nothing checks that they match, so change them together.
+
+1. Test the mods on the new version of RimWorld or the Harmony mod. Wait
+   for the matching version of `Krafs.Rimworld.Ref` or `Lib.Harmony.Ref` on
+   NuGet if it isn't there yet.
+2. In the [shared workflow](.github/workflows/mod.yml), change
+   `RIMREF_VERSION` and `RIMREF_SHA256` for RimWorld, or `HARMONY_VERSION`
+   and `HARMONY_SHA256` for Harmony. The command below prints the checksum.
+3. In each mod's `Directory.Build.targets`, set the same version.
+4. Push the common commit, [update each mod's pin](#manage-common-revisions)
+   and commit the pin with that mod's `Directory.Build.targets`.
+5. After pushing a mod's default branch, open its CodeQL run on GitHub. The
+   log of `Analyze (csharp)` shouldn't report `Low C# analysis quality`.
+   A pull request's scan can't confirm this, because it reuses the default
+   branch's results for unchanged files.
+
+An old version in the shared workflow can fail the build or hide a change in
+the game's API. An old version in `Directory.Build.targets` affects only the
+CodeQL scan. Release builds use the installed game and Harmony.
+
+This prints the checksum of a RimRef version. For Harmony, use the package
+name `lib.harmony.ref`.
 
 ```bash
 package=krafs.rimworld.ref version=1.7.5041
