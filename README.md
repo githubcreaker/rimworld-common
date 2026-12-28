@@ -92,10 +92,11 @@ the pin and the workflow's commit differ. All jobs run on Ubuntu.
 - `xml` runs with Python 3.14 and the latest stable Python 3 (`3.x`). It
   tests the shared XML checker, checks the mod's XML and game profile and
   runs the mod's tests in `Tests/Runner/`.
-- `Build the C# code` compiles every C# project in the mod without RimWorld
-  installed. A compiler warning fails the job, except in `Tests/`. It doesn't
-  compare the result with the committed DLL. `release qualify` does that,
-  using the installed game.
+- `Build the C# code` checks that the mod's `Directory.Build.targets` names
+  the same package versions as this workflow. It then compiles every C#
+  project in the mod without RimWorld installed. A compiler warning fails
+  the job, except in `Tests/`. It doesn't compare the result with the
+  committed DLL. `release qualify` does that, using the installed game.
 - `Repository checks` runs the linters, the mod's `.vale/lint.py` and checks
   that the XML, MSBuild and TOML files parse.
 
@@ -116,7 +117,7 @@ Copy that file from an existing mod when you add a new one.
 ### When RimWorld or Harmony updates
 
 The package versions are written in the shared workflow and in every mod.
-Nothing checks that they match, so change them together.
+Change them together, or the mod's `Build the C# code` job fails.
 
 1. Test the mods on the new version of RimWorld or the Harmony mod. Wait
    for the matching version of `Krafs.Rimworld.Ref` or `Lib.Harmony.Ref` on
@@ -132,9 +133,9 @@ Nothing checks that they match, so change them together.
    A pull request's scan can't confirm this, because it reuses the default
    branch's results for unchanged files.
 
-An old version in the shared workflow can fail the build or hide a change in
-the game's API. An old version in `Directory.Build.targets` affects only the
-CodeQL scan. Release builds use the installed game and Harmony.
+The check compares the two places with each other, not with the installed
+game. If both are old, the build can fail or hide a change in the game's
+API. Release builds use the installed game and Harmony.
 
 This prints the checksum of a RimRef version. For Harmony, use the package
 name `lib.harmony.ref`.
