@@ -37,8 +37,8 @@ jobs:
       RUMDL_VERSION: 0.4.4
       ACTIONLINT_VERSION: 1.7.12
       ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-      VALE_VERSION: 3.33.1
-      VALE_SHA256: 72ea3b5b3fd73a06c036e30327feba0d0f90b76bb0921164be389f3feeea6bf1
+      VALE_VERSION: 3.33.2
+      VALE_SHA256: ef04b950da574cc8eda6bc51293e49efae84026a6a8df7928a7f8ca0333af706
     steps:
       - uses: actions/checkout@v7
         with:
