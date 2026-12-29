@@ -16,6 +16,21 @@ from plan import DLCS, Run, require
 from release import Failure, say
 
 
+def causes(out, report):
+    """Qualification's problems. For a group whose tests the runner couldn't run, its last FAILED line says why, so that
+    replaces what is missing because of it."""
+    found = report["problems"]
+    for name, entry in (report.get("tests") or {}).items():
+        log = out / "tests" / name / "run.txt"
+        if entry.get("exit") == 2 and log.is_file():
+            lines = log.read_text().splitlines()
+            failed = [line for line in lines if line.startswith("FAILED: ")]
+            if failed:
+                why = f"{name}: {failed[-1].removeprefix('FAILED: ')}"
+                found = [why, *(p for p in found if p not in entry["problems"])]
+    return found
+
+
 def main(args):
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group()
@@ -103,20 +118,28 @@ def main(args):
         )
         if code in bootstrap.STOP_CODES:
             return code
-        lock = ".srl-ingame-tests.lock"
+        locks = {folder / ".srl-ingame-tests.lock" for folder in (old.parent, logs)}
         require(
             (old / "notes").read_text() == "original"
-            and set((app / "Mods").iterdir()) == {old, old.parent / lock},
+            and set(old.parent.iterdir()) - locks == {old},
             "Mods was not restored",
         )
         require(
             (logs / "Player.log").read_text() == "original log"
-            and set(logs.iterdir()) == {logs / "Player.log", logs / lock},
+            and set(logs.iterdir()) - locks == {logs / "Player.log"},
             "Logs were not restored",
         )
         if not (out / release.REPORT).is_file():
             raise Failure("Missing qualification report")
         report = json.loads((out / release.REPORT).read_text())
+        # Give the first cause, not the evidence that is missing because of it.
+        if report["problems"]:
+            raise Failure(
+                "Fake-game qualification failed: " + "\n  ".join(causes(out, report))
+            )
+        # The runner keeps its lock files, but a run that stops before the tests never makes them.
+        for lock in sorted(locks):
+            require(lock.is_file(), f"The runner left no lock file at {lock}")
         process_reports_ok = True
         for name in groups:
             log = out / "tests" / name / "run.txt"
@@ -159,7 +182,6 @@ def main(args):
             code == 1
             and report["snapshot"]
             and not report["eligible"]
-            and not report["problems"]
             and process_reports_ok
             and all(
                 report.get("tests", {}).get(g, {}).get("exit") == 0 for g in groups

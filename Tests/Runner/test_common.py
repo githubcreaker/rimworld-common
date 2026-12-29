@@ -1225,6 +1225,8 @@ class Smoke(RunnerFixture):
         }
         self.status = 1  # Qualification always refuses to publish a snapshot.
         self.pairs = {}  # Each group's process.json files, as (config, group, scenarios).
+        # What the run leaves in Mods and in the logs.
+        self.left = [".srl-ingame-tests.lock"]
         self.enterContext(contextlib.chdir(self.repo))
         self.call = self.enterContext(patch.object(smoke.bootstrap, "run_tool"))
         self.call.side_effect = self.qualify
@@ -1249,7 +1251,8 @@ class Smoke(RunnerFixture):
             Path(env["RIMWORLD_DIR"]) / "RimWorld.app/Mods",
             Path(env["LOG_DIR"]),
         ):
-            (folder / ".srl-ingame-tests.lock").touch()
+            for name in self.left:
+                (folder / name).touch()
         out = Path(command[command.index("--out") + 1])
         if self.report is not None:
             write(out / release.REPORT, json.dumps(self.report))
@@ -1378,6 +1381,69 @@ class Smoke(RunnerFixture):
             release.Failure, "Missing archived group output .*second/run.txt"
         ):
             smoke.main(["--all"])
+
+    def test_smoke_gives_the_reason_the_tests_could_not_run(self):
+        why = "RimWorld is running. Quit it before testing"
+        failed = "demo: core save FAILED: broken"
+        exited = "second: the test runner exited with 2, as it couldn't run the tests"
+        missing = "second: missing mods.tsv in results"
+        assert self.report is not None
+        self.report["tests"] = {
+            "demo": {"exit": 1, "problems": [failed]},
+            "second": {"exit": 2, "problems": [exited, missing]},
+        }
+        self.report["problems"] = [failed, exited, missing]
+        for output, causes in (
+            (f"FAILED: an earlier line\nFAILED: {why}\n", [f"second: {why}", failed]),
+            ("Running all save\n", [failed, exited, missing]),
+            (None, [failed, exited, missing]),
+        ):
+            with (
+                self.subTest(output=output),
+                self.assertRaises(release.Failure) as raised,
+            ):
+                self.output = {} if output is None else {"second": output}
+                smoke.main(["--all"])
+            self.assertEqual(
+                str(raised.exception),
+                "Fake-game qualification failed: " + "\n  ".join(causes),
+            )
+
+    def test_smoke_gives_the_problems_that_stop_qualification_before_the_tests(self):
+        assert self.report is not None
+        problem = (
+            "CHANGELOG.md:5: the heading 'Unreleased' isn't a version, as ## 1.2.3"
+        )
+        self.report["problems"] = [problem]
+        self.output, self.left = {}, []
+        for tests in ({}, None, "missing"):
+            with (
+                self.subTest(tests=tests),
+                self.assertRaises(release.Failure) as raised,
+            ):
+                self.report["tests"] = tests
+                if tests == "missing":
+                    del self.report["tests"]
+                smoke.main(["--all"])
+            self.assertEqual(
+                str(raised.exception), f"Fake-game qualification failed: {problem}"
+            )
+
+    def test_smoke_checks_what_the_run_left_behind(self):
+        lock = ".srl-ingame-tests.lock"
+        assert self.report is not None
+        for left, problems, message in (
+            ([lock, "extra"], [], "Mods was not restored"),
+            ([lock, "extra"], ["failed build"], "Mods was not restored"),
+            (["extra"], ["failed build"], "Mods was not restored"),
+            ([], [], "The runner left no lock file at .*/Mods/"),
+        ):
+            with (
+                self.subTest(left=left, problems=problems),
+                self.assertRaisesRegex(release.Failure, message),
+            ):
+                self.left, self.report["problems"] = left, problems
+                smoke.main(["--all"])
 
     def test_smoke_requires_a_successful_but_ineligible_snapshot(self):
         valid = self.report
