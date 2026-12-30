@@ -132,9 +132,20 @@ macOS, build it and run this from its folder.
 git ls-files -z -- '*.dll' | xargs -0 python3 -I ../rimworld-common/Tests/Runner/patches.py
 ```
 
-A mod whose documentation has C# examples for other mods' authors can compile
-them in the same job. Copy `Tests/Examples/` from Old Wounds or Same Room
-Lovin' and list the Markdown files as `Example` items in its project.
+The [harness build](Tests/InGame/README.md#build-a-harness) and
+[documentation examples](Tests/Examples.targets) share the compiler
+settings, output paths and game references in
+[TestProject.targets](Tests/TestProject.targets). Keep the mod's own
+dependencies in each project. Copy `Tests/Directory.Build.props` from an
+existing mod for direct builds and standalone CodeQL restore.
+
+To compile C# examples for other mod authors, start with `Tests/Examples/`
+from Old Wounds or Same Room Lovin'. Set `ExampleModDll` to the built DLL,
+set `ExampleUsings` to the comma-separated namespaces for snippets without
+imports and list the Markdown files as `Example` items. Build the mod first,
+then run `dotnet build Tests/Examples`. Only the examples treat warnings as
+errors by default. Set `Python` to choose a different interpreter.
+
 [examples.py](Tests/Runner/examples.py) takes every C# block from them, and
 the project compiles the blocks against the mod's built DLL. A compiler error
 gives the line in the Markdown file. The check also covers:

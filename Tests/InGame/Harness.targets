@@ -1,0 +1,17 @@
+<Project>
+  <Import Project="../TestProject.targets" />
+
+  <!-- A loader that runs without the mod can select just the helpers it needs. -->
+  <PropertyGroup>
+    <HarnessSources Condition="'$(HarnessSources)' == ''">TestWorldIdeos.cs;TestBatch.cs;TestLanguage.cs</HarnessSources>
+  </PropertyGroup>
+  <ItemGroup>
+    <_HarnessSource Include="$(HarnessSources)" />
+    <Compile Include="@(_HarnessSource->'$(RimWorldCommonTests)/InGame/%(Identity)')" Link="%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <Target Name="CheckHarnessReferences" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(RimWorldCommonTests)/InGame/%(_HarnessSource.Identity)')"
+           Text="Missing shared harness source %(_HarnessSource.Identity) in '$(RimWorldCommonTests)/InGame'. Check RimWorldCommonTests." />
+  </Target>
+</Project>

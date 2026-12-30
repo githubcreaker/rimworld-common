@@ -1,0 +1,28 @@
+<Project>
+  <Import Project="TestProject.targets" />
+  <PropertyGroup>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Python Condition="'$(Python)' == ''">python3</Python>
+    <_ExampleTool>$(RimWorldCommonTests)/Runner/examples.py</_ExampleTool>
+  </PropertyGroup>
+
+  <!-- Compiling the documentation must never rebuild the mod or change its files. -->
+  <ItemGroup>
+    <Reference Include="$([System.IO.Path]::GetFileNameWithoutExtension('$(ExampleModDll)'))" HintPath="$(ExampleModDll)" Private="false" />
+  </ItemGroup>
+
+  <Target Name="CheckExampleReferences" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(ExampleModDll)')" Text="The mod's DLL was not found at '$(ExampleModDll)'. Build the mod first." />
+    <Error Condition="!Exists('$(_ExampleTool)')" Text="Missing '$(_ExampleTool)'. Check RimWorldCommonTests." />
+  </Target>
+
+  <Target Name="WriteExamples" BeforeTargets="BeforeCompile;CoreCompile">
+    <PropertyGroup>
+      <_ExamplesDir>$(MSBuildProjectDirectory)/$(IntermediateOutputPath)examples</_ExamplesDir>
+    </PropertyGroup>
+    <Exec Command="&quot;$(Python)&quot; -I &quot;$(_ExampleTool)&quot; --out &quot;$(_ExamplesDir)&quot; --usings &quot;$(ExampleUsings)&quot; @(Example->'&quot;%(FullPath)&quot;', ' ')" StandardOutputImportance="high" />
+    <ItemGroup>
+      <Compile Include="$(_ExamplesDir)/*.cs" />
+    </ItemGroup>
+  </Target>
+</Project>

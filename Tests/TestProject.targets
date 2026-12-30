@@ -1,0 +1,26 @@
+<Project>
+  <!-- Settings for test assemblies only. The runner stages bin/<assembly>.dll. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <DebugType>none</DebugType>
+    <OutputPath>bin/</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <RimWorldManagedDir Condition="'$(RimWorldManagedDir)' == '' And $([MSBuild]::IsOSPlatform('OSX'))">$(HOME)/Library/Application Support/Steam/steamapps/common/RimWorld/RimWorld.app/Contents/MacOS/</RimWorldManagedDir>
+    <_RimWorldDir Condition="'$(RimWorldManagedDir)' != ''">$([MSBuild]::EnsureTrailingSlash('$(RimWorldManagedDir)'))</_RimWorldDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp" HintPath="$(_RimWorldDir)Assembly-CSharp.dll" Private="false" />
+    <Reference Include="UnityStubs" HintPath="$(_RimWorldDir)UnityStubs.dll" Private="false" />
+  </ItemGroup>
+
+  <Target Name="CheckTestReferences" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(_RimWorldDir)Assembly-CSharp.dll') Or !Exists('$(_RimWorldDir)UnityStubs.dll')"
+           Text="RimWorld 1.7's Assembly-CSharp.dll and UnityStubs.dll are required in '$(_RimWorldDir)'. Pass their folder with -p:RimWorldManagedDir=&quot;/path/to/folder&quot;." />
+  </Target>
+</Project>

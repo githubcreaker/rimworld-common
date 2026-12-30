@@ -146,6 +146,36 @@ result. Multiple results would make the verdict ambiguous. A pass needs
 at least one check. A changed package stops the group immediately because
 further launches would be testing files outside the inventory.
 
+### Build a harness
+
+[Harness.targets](Harness.targets) imports the [test project settings](../TestProject.targets).
+These set the .NET version, write the assembly to `bin/` and reference
+`Assembly-CSharp` and `UnityStubs` without copying either DLL.
+Keep `AssemblyName`, `RootNamespace`, any `ProjectReference`, Harmony
+references and embedded resources in the mod's project. The runner reads
+the project references and assembly name before MSBuild runs.
+
+The runner supplies `RimWorldCommonTests` from its own checkout. For direct
+builds each mod's `Tests/Directory.Build.props` locates a sibling
+`rimworld-common` checkout. It also lets CodeQL restore packages without
+that checkout. To build against another copy, pass
+`-p:RimWorldCommonTests=/path/to/rimworld-common/Tests`. Use
+`-p:RimWorldManagedDir=/path/to/game/dlls` to override the Steam default
+on macOS.
+
+The import below links [TestWorldIdeos.cs](TestWorldIdeos.cs),
+[TestBatch.cs](TestBatch.cs) and [TestLanguage.cs](TestLanguage.cs).
+The pin covers the targets and all three sources. A loader that needs
+only the language checks can set `HarnessSources` to `TestLanguage.cs`
+before the import. Separate multiple file names with a semicolon.
+
+```xml
+<PropertyGroup>
+  <TestBuildTargets>$(RimWorldCommonTests)/InGame/Harness.targets</TestBuildTargets>
+</PropertyGroup>
+<Import Project="$(TestBuildTargets)" Condition="Exists('$(TestBuildTargets)')" />
+```
+
 ### Sharing a game process
 
 Local runs and release qualification use the profile's eligible pairs by
@@ -190,7 +220,7 @@ run separately too. They also do if their hooks leave different files in
 `run.savedata`, so that each scenario finds only its own. Each entry in
 `standalone` names a release group and configuration.
 
-Link [TestBatch.cs](TestBatch.cs) in the test harness. Use `Scenario` and
+[TestBatch.cs](TestBatch.cs) is included by default. Use `Scenario` and
 `RunId` for each start, include `ResultId` in the result, and call
 `ExitOrContinue` where the harness would normally quit. Only a successful
 first scenario can continue. The helper logs `NEXT` with the second ID
@@ -230,15 +260,8 @@ by the second scenario cannot change the snapshot.
 
 World generation can queue an `Ideo` for removal and then give it to a
 faction. RimWorld removes it on the first tick without checking again. To
-guard a test world, link the shared source in the harness project. The runner
-sets `RimWorldCommonTests` to its own `Tests` directory, and the pin covers
-the source file.
-
-```xml
-<ItemGroup>
-  <Compile Include="$(RimWorldCommonTests)/InGame/TestWorldIdeos.cs" Link="TestWorldIdeos.cs" />
-</ItemGroup>
-```
+guard a test world, use [TestWorldIdeos.cs](TestWorldIdeos.cs), included
+in the [default harness build](#build-a-harness).
 
 Call `RimWorldTests.TestWorldIdeos.CheckRemovalQueue("[MMTEST] ")` only
 from the active harness's `GameComponent.StartedNewGame`. It cancels removal
@@ -248,14 +271,9 @@ log for errors.
 
 ### Languages
 
-Link the shared checks in the harness project to test a mod's translations
-in the running game. They don't need Harmony.
-
-```xml
-<ItemGroup>
-  <Compile Include="$(RimWorldCommonTests)/InGame/TestLanguage.cs" Link="TestLanguage.cs" />
-</ItemGroup>
-```
+The [default harness build](#build-a-harness) includes
+[TestLanguage.cs](TestLanguage.cs) to test a mod's translations
+in the running game. These checks don't need Harmony.
 
 Each check in `RimWorldTests.TestLanguage` returns a list of problems,
 which is empty when all is well. A `folder` is a mod's root folder or any
