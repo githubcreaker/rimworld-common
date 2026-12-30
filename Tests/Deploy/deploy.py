@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import bootstrap
+import pins
 import release
 import workshop
 
@@ -12,9 +13,9 @@ HERE = Path(__file__).resolve().parent
 TARGETS = HERE / "RimWorld.targets"
 
 
-def call(command):
+def call(command, **options):
     """Run a command to its end. A stop signal goes to it first, so that it can remove its temporary folders."""
-    status = bootstrap.run_tool(command)
+    status = bootstrap.run_tool(command, **options)
     if status in bootstrap.STOP_CODES:
         raise bootstrap.Stopped(status - 128)
     return status
@@ -45,17 +46,34 @@ def main(config, argv, test=False):
         raise release.Failure(f"{source} doesn't have package ID {config.package_id}")
     if test:
         release.folder_files(source)  # No links to the real checkout in a scratch copy
-        return call(
-            [
-                "bash",
-                str(HERE / "run.sh"),
-                config.folder,
-                config.package,
-                config.build.project,
-                config.build.dll,
-                str(TARGETS),
-            ]
-        )
+        direct = pins.check_deploy(root, project)
+        suite = [
+            "bash",
+            str(HERE / "run.sh"),
+            config.folder,
+            config.package,
+            config.build.project,
+            config.build.dll,
+            str(TARGETS),
+        ]
+        # MSBuild imports environment variables as case-insensitive properties.
+        # Cases testing the default Mods path must never inherit a real destination.
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.lower()
+            not in {
+                "rimworldmodsdir",
+                "rwmodsdir",
+                "rimworldmodfoldername",
+                "rwfoldername",
+            }
+        }
+        status = call(suite, env=env)
+        if direct:
+            # Still exercise the build's entry point if the command's rehearsal failed.
+            status = call([*suite, "direct"], env=env) or status
+        return status
     # Only the separate mirror target may deploy. The configured Release build writes the mod folder.
     harmony = Path(
         os.environ.get("HARMONY_DIR") or place.workshop / "2009463077"

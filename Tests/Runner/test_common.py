@@ -1591,6 +1591,23 @@ class Runner(RunnerFixture):
         with self.assertRaises(release.Failure):
             self.prepare("--with-mod", str(self.root / "other"))
 
+    def test_validate_detects_drift_in_the_offline_deployment_target(self):
+        project = self.repo / "Source/Demo.csproj"
+        target = self.repo / "Tests/Deploy/RimWorld.targets"
+        write(
+            project,
+            '<Project><Import Project="../Tests/Deploy/RimWorld.targets"/></Project>',
+        )
+        write(target, (HERE / "Deploy/RimWorld.targets").read_text())
+        with contextlib.chdir(self.repo):
+            self.assertEqual(validate.main([]), 0)
+            target.write_text("<Project/>")
+            with self.assertRaisesRegex(release.Failure, "RimWorld.targets.*differs"):
+                validate.main([])
+            target.unlink()
+            with self.assertRaisesRegex(release.Failure, "RimWorld.targets.*missing"):
+                validate.main([])
+
     def test_validate_only_group_with_only_item(self):
         write(self.repo / "Source/Demo.csproj", "<Project/>")
         settings = self.repo / release.SETTINGS

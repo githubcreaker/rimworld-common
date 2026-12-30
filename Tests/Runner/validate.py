@@ -7,6 +7,7 @@ import tomllib
 from dataclasses import replace
 from pathlib import Path
 
+import pins
 import release
 import workshop
 import xmlcheck
@@ -87,6 +88,7 @@ def main(argv):
         config.build.project,
     ]:
         require((proj.root / path).is_file(), f"Missing file {path}")
+    pins.check_deploy(proj.root, proj.root / config.build.project)
     release_images(proj)
     tested_mods(proj)
     problems = release.skip_problems(config)

@@ -479,6 +479,48 @@ mods = [{workshop_id = "111", package_id = "some.mod", name = "Some Mod"}]
 
 
 class Pins(Checkout):
+    def install_deploy(self):
+        path = self.mod / pins.DEPLOY
+        path.parent.mkdir()
+        path.write_bytes((self.common / pins.DEPLOY).read_bytes())
+        git(self.mod, "add", pins.DEPLOY)
+        git(self.mod, "commit", "-qm", "Enable offline deployment")
+        return path
+
+    def test_pin_update_refreshes_only_existing_deploy_targets(self):
+        target = self.install_deploy()
+        old = target.read_bytes()
+        other = self.make_mod("Shared command only")
+        new_pin = self.advance(pins.DEPLOY)
+        self.assertIn("deploy target differs", self.pins("status"))
+        self.assertIn("1 deploy target", self.pins("update", "--all", "--dry-run"))
+        self.assertEqual(target.read_bytes(), old)
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+        self.assertIn("1 deploy target", self.pins("update", "--all"))
+        self.assertEqual(target.read_bytes(), (self.common / pins.DEPLOY).read_bytes())
+        self.assertNotEqual(target.read_bytes(), old)
+        self.assertFalse((other / pins.DEPLOY).exists())
+        for root in (self.mod, other):
+            self.assertEqual((root / release.LOCK).read_bytes(), new_pin)
+        self.assertNotIn("deploy target differs", self.pins("status"))
+
+    def test_an_edited_custom_or_linked_target_blocks_all_updates(self):
+        target = self.install_deploy()
+        other = self.make_mod("Second")
+        self.advance(pins.DEPLOY)
+        target.write_text("local")
+        self.assertIn("Local changes", self.pins("update", "--all", expected=2))
+        git(self.mod, "commit", "-qm", "Custom target", "--", pins.DEPLOY)
+        self.assertIn("custom deploy target", self.pins("update", "--all", expected=2))
+        self.assertEqual(target.read_text(), "local")
+        target.unlink()
+        self.assertIn("Local changes", self.pins("update", "--all", expected=2))
+        target.symlink_to(self.common / pins.DEPLOY)
+        self.assertIn("regular file", self.pins("update", "--all", expected=2))
+        self.assertTrue(target.is_symlink())
+        for root in (self.mod, other):
+            self.assertEqual((root / release.LOCK).read_bytes(), self.pin)
+
     def test_bulk_update_skips_linked_mod_directories(self):
         outside = self.root.parent / "other mod"
         self.make_mod("Linked").rename(outside)

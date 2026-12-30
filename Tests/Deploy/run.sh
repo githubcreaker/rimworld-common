@@ -3,14 +3,15 @@
 # anything else in that folder. It checks that a deploy copies exactly the mod's files and leaves the rest of Mods alone,
 # and that it stops, having changed nothing, when the folder isn't the mod's own, holds a Git checkout, is a link or
 # holds one, or reaches the mod folder through a link in a parent folder, or when the build writes the DLL elsewhere.
-# Each case runs only the deploy target, on a copy of the project file and the mod folder, into a throwaway Mods folder.
-# So it touches neither this repository nor the game, needs only the .NET 10 SDK, and takes under a minute. It prints
-# PASSED or FAILED for each case, with the build's output for a failure, and exits 1 if any failed.
-#   python3 ../rimworld-common/Tests/run.py test-deploy
+# Run the same cases via the shared command's target and via the project's own import, on disposable copies.
+# No game or compilation is needed. The build checks below use the mod's existing DLL and skip the compiler.
+#   python3 -I Tests/run.py test-deploy
 set -euo pipefail
 
 ROOT=$PWD
 folder=$1 package=$2 project=$3 dll=$4 targets=$5
+entry=${6:-shared}
+echo "Testing $package deployment ($entry)"
 # The projects keep their file in Source/<name>. Compute paths for deeper trees as well.
 up=$(python3 -c 'import os,sys; print(os.path.relpath(".", os.path.dirname(sys.argv[1])))' "$project")
 assemblies=$(dirname "$dll")
@@ -33,6 +34,10 @@ setup() {
   copy="$mods/$package"
   mkdir -p "$area/repo/$project_dir" "$mods/Other/About"
   cp "$ROOT/$project" "$area/repo/$project"
+  if [ "$entry" = direct ]; then
+    mkdir -p "$area/repo/Tests/Deploy"
+    cp "$ROOT/Tests/Deploy/RimWorld.targets" "$area/repo/Tests/Deploy/"
+  fi
   # MSBuild searches the project's ancestors for each file independently.
   dir=$project_dir
   while :; do
@@ -60,10 +65,24 @@ setup() {
 # Runs the deploy target alone, so nothing is compiled, with the given arguments, its output in $WORK/<case>.log. The
 # install folder doesn't exist, so that a case without RWModsDir can't reach the real Mods folder.
 deploy() {
-  dotnet msbuild "$area/repo/$project" "-p:CustomAfterMicrosoftCommonTargets=$targets" \
-    "-p:RWSource=$area/repo/$folder" "-p:RWDll=$dll" "-p:RWFolderName=$package" -nologo -nodeReuse:false -verbosity:minimal -t:RimWorldCommonDeploy \
-    -p:Configuration=Release -p:DeployToRimWorld=false -p:RWInstallDir="$area/no-rimworld/" "$@" \
-    >>"$area.log" 2>&1
+  local arg
+  local options=(-nologo -nodeReuse:false -verbosity:minimal -p:Configuration=Release)
+  if [ "$entry" = direct ]; then
+    # Use the public build properties. Leave the package name and source paths to the project.
+    options+=("-t:${build_target:-DeployToRimWorld}" -p:DeployToRimWorld=true "-p:RimWorldInstallDir=$area/no-rimworld/")
+    for arg in "$@"; do
+      case "$arg" in
+        -p:RWModsDir=*) options+=("-p:RimWorldModsDir=${arg#*=}") ;;
+        -p:RWFolderName=*) options+=("-p:RimWorldModFolderName=${arg#*=}") ;;
+        -p:RWInstallDir=*) options+=("-p:RimWorldInstallDir=${arg#*=}") ;;
+        *) options+=("$arg") ;;
+      esac
+    done
+  else
+    options+=(-t:RimWorldCommonDeploy -p:DeployToRimWorld=false "-p:CustomAfterMicrosoftCommonTargets=$targets"
+      "-p:RWSource=$area/repo/$folder" "-p:RWDll=$dll" "-p:RWFolderName=$package" "-p:RWInstallDir=$area/no-rimworld/" "$@")
+  fi
+  dotnet msbuild "$area/repo/$project" "${options[@]}" >>"$area.log" 2>&1
 }
 
 # Every path in the area and each file's checksum, but for the copied project's own folder (where MSBuild may write)
@@ -144,13 +163,48 @@ else
 fi
 mkdir -p "$default_mods"
 before=$(snapshot "./${default_mods#"$area"/}/$package")
-dotnet msbuild "$area/repo/$project" "-p:CustomAfterMicrosoftCommonTargets=$targets" \
-    "-p:RWSource=$area/repo/$folder" "-p:RWDll=$dll" "-p:RWFolderName=$package" -nologo -nodeReuse:false -verbosity:minimal -t:RimWorldCommonDeploy \
-  -p:Configuration=Release -p:DeployToRimWorld=false -p:RWInstallDir="$install/" >>"$area.log" 2>&1 ||
-  problems+=("the deploy failed")
+deploy -p:RWInstallDir="$install/" || problems+=("the deploy failed")
 is_mirror "$default_mods/$package" || problems+=("no copy of exactly the mod's files in ${default_mods#"$area"/}")
 [ "$(snapshot "./${default_mods#"$area"/}/$package")" = "$before" ] || problems+=("files outside the copy changed")
 finish default-mods-folder
+
+if [ "$entry" = direct ]; then
+  # Run Build and its actual AfterTargets without the compilation dependencies.
+  # A project copying XML after Build must deploy that new XML in the same build.
+  setup ide-build
+  for kind in Defs Patches; do
+    if [ -d "$ROOT/$project_dir/$kind" ] && [ -d "$ROOT/$folder/$(dirname "$assemblies")/$kind" ]; then
+      mkdir -p "$area/repo/$project_dir/$kind"
+      echo "<$kind />" >"$area/repo/$project_dir/$kind/Probe.xml"
+    fi
+  done
+  build_target=Build deploy -p:BuildDependsOn= -p:BuildingInsideVisualStudio=true "-p:RWModsDir=$mods" ||
+    problems+=("the IDE build failed")
+  is_mirror "$copy" || problems+=("the build didn't deploy the finished mod")
+  for kind in Defs Patches; do
+    if [ -f "$area/repo/$project_dir/$kind/Probe.xml" ]; then
+      cmp "$area/repo/$project_dir/$kind/Probe.xml" "$copy/$(dirname "$assemblies")/$kind/Probe.xml" ||
+        problems+=("missing new $kind XML")
+    fi
+  done
+  [ "$(grep -c 'Deployed ' "$area.log")" = 1 ] || problems+=("expected exactly one deployment")
+  finish ide-build
+
+  setup design-time
+  before=$(snapshot)
+  build_target=Build deploy -p:BuildDependsOn= -p:DesignTimeBuild=true "-p:RWModsDir=$mods" ||
+    problems+=("the design-time build failed")
+  [ "$(snapshot)" = "$before" ] || problems+=("design-time build changed files")
+  finish design-time
+
+  setup plain-build
+  rm "$area/repo/Tests/Deploy/RimWorld.targets"
+  before=$(snapshot)
+  build_target=Build deploy -p:BuildDependsOn= -p:DeployToRimWorld=false "-p:RWModsDir=$mods" ||
+    problems+=("plain build needed the deploy target")
+  [ "$(snapshot)" = "$before" ] || problems+=("plain build changed files")
+  finish plain-build
+fi
 
 # Another folder name, with spaces and parentheses, and a Mods folder given relative to the project's folder. A second
 # deploy deletes what was added to the copy and restores what was changed.
@@ -216,6 +270,17 @@ grep -qF "Copied About/PublishedFileId.txt back" "$area.log" || problems+=("no w
 is_mirror "$copy" || problems+=("the copy isn't exactly the mod's files")
 finish workshop-id
 
+setup different-workshop-id
+deploy -p:RWModsDir="$mods" || problems+=("the first deploy failed")
+mkdir -p "$copy/About"
+echo 123 >"$area/repo/$folder/About/PublishedFileId.txt"
+echo 456 >"$copy/About/PublishedFileId.txt"
+deploy -p:RWModsDir="$mods" || problems+=("the second deploy failed")
+grep -qF "The Workshop IDs differ" "$area.log" || problems+=("no warning about the different IDs")
+[ "$(cat "$copy/About/PublishedFileId.txt")" = 123 ] || problems+=("the source ID didn't win")
+is_mirror "$copy" || problems+=("the copy isn't exactly the mod's files")
+finish different-workshop-id
+
 # A deploy copies every file, even one whose size and time are the same as the mod folder's, as a DLL of other bytes
 # can be.
 setup same-size-and-time
@@ -252,6 +317,9 @@ finish mods-up-from-link
 # deploy would copy the mod folder's, which may be older. Naming the mod folder's own Assemblies folder, exactly, still
 # deploys.
 elsewhere="not to the mod folder's"
+refused debug "Deploy a Release build" "-p:RWModsDir=$up/../Mods" -p:Configuration=Debug
+refused missing-mods "Mods folder was not found"
+refused empty-mods "Mods folder was not found" -p:RWModsDir=
 refused output-path-elsewhere "$elsewhere" "-p:RWModsDir=$up/../Mods" "-p:OutputPath=$up/../Elsewhere/"
 refused out-dir-elsewhere "$elsewhere" "-p:RWModsDir=$up/../Mods" "-p:OutDir=$up/../Elsewhere/"
 # Another assembly name writes a DLL of that name beside the mod's, and the deploy would copy both. An output folder

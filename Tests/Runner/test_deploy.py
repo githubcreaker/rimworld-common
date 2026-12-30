@@ -138,7 +138,9 @@ class Deploy(unittest.TestCase):
     def test_rehearsal_only_runs_the_temporary_copy_suite(self):
         self.call.return_value = 7
         self.invoke(command="test-deploy", status=7)
-        self.call.assert_called_once_with(
+        self.call.assert_called_once()
+        self.assertEqual(
+            self.call.call_args.args[0],
             [
                 "bash",
                 str(HERE / "Deploy/run.sh"),
@@ -147,8 +149,52 @@ class Deploy(unittest.TestCase):
                 "Code/Demo.csproj",
                 "1.7/Assemblies/Demo.dll",
                 str(HERE / "Deploy/RimWorld.targets"),
-            ]
+            ],
         )
+
+    def test_direct_rehearsal_runs_both_paths_and_keeps_either_failure(self):
+        target = self.root / "Tests/Deploy/RimWorld.targets"
+        target.parent.mkdir()
+        shutil.copyfile(HERE / "Deploy/RimWorld.targets", target)
+        self.project.write_text(
+            '<Project><Import Project="../Tests/Deploy/RimWorld.targets" /></Project>'
+        )
+        for shared, direct in ((0, 0), (7, 0), (0, 8)):
+            with self.subTest(shared=shared, direct=direct):
+                self.call.reset_mock()
+                self.call.side_effect = [shared, direct]
+                with patch.dict(
+                    os.environ,
+                    RIMWORLDMODSDIR="/real",
+                    RWModsDir="/real",
+                    RimWorldModFolderName="Live",
+                ):
+                    self.invoke(command="test-deploy", status=shared or direct)
+                first, second = (item.args[0] for item in self.call.call_args_list)
+                self.assertEqual(first[-1], str(HERE / "Deploy/RimWorld.targets"))
+                self.assertEqual(second, [*first, "direct"])
+                for item in self.call.call_args_list:
+                    env = item.kwargs["env"]
+                    self.assertNotIn("RIMWORLDMODSDIR", env)
+                    self.assertNotIn("RWModsDir", env)
+                    self.assertNotIn("RimWorldModFolderName", env)
+                    self.assertEqual(env["PATH"], os.environ["PATH"])
+
+    def test_rehearsal_never_substitutes_a_different_target(self):
+        target = self.root / "Tests/Deploy/RimWorld.targets"
+        target.parent.mkdir()
+        self.project.write_text(
+            '<Project><Import Project="../Tests/Deploy/RimWorld.targets" /></Project>'
+        )
+        self.assertIn("missing or differs", self.invoke(command="test-deploy"))
+        target.symlink_to(HERE / "Deploy/RimWorld.targets")
+        self.assertIn("regular file", self.invoke(command="test-deploy"))
+        target.unlink()
+        target.write_text("<Project/>")
+        self.assertIn("missing or differs", self.invoke(command="test-deploy"))
+        self.project.write_text("<Project/>")
+        self.assertIn("must import", self.invoke(command="test-deploy"))
+        self.call.assert_not_called()
 
     def mirror(self, *args):
         """The mirror command a deploy with these options runs, after a build that passes."""

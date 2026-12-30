@@ -11,6 +11,7 @@ import workshop
 from release import LOCK, SETTINGS, Failure, git, git_text, say
 
 WORKFLOW = ".github/workflows/mod.yml"
+DEPLOY = "Tests/Deploy/RimWorld.targets"
 REPOSITORY = bootstrap.REMOTE.removeprefix("https://github.com/").removesuffix(".git")
 # GitHub accepts only fixed text here, so each mod names the commit it pins again.
 CALL = re.compile(
@@ -113,6 +114,36 @@ def launcher_change(root, common, revision, new):
     return path, old, new
 
 
+def deploy_copy(root):
+    """Direct builds use the checked-in target even when the common checkout is absent."""
+    path = root / DEPLOY
+    if path.resolve() != path or (path.exists() and not path.is_file()):
+        raise Failure(f"Expected a regular file at {path}")
+    return workshop.read_text(path)
+
+
+def check_deploy(root, project):
+    """Return whether the project opts into direct deployment, checking both halves of the import."""
+    xml = release.parse_xml(project.read_bytes())
+    if xml is None:
+        raise Failure(f"{project} isn't valid XML")
+    imports = [
+        entry.get("Project", "").replace("\\", "/") for entry in xml.iter("Import")
+    ]
+    copy = deploy_copy(root)
+    if copy is None and not any(
+        Path(name).name == "RimWorld.targets" for name in imports
+    ):
+        return False
+    if not any((project.parent / name).resolve() == root / DEPLOY for name in imports):
+        raise Failure(f"{project} must import {DEPLOY}")
+    if copy != (release.COMMON.parent / DEPLOY).read_text(encoding="utf-8"):
+        raise Failure(
+            f"{DEPLOY} is missing or differs from rimworld-common. Check the pin and restore the shared target"
+        )
+    return True
+
+
 def workflow_calls(root):
     """The mod's workflow files that call the shared workflow, with their text and the commits they name."""
     folder = root / ".github/workflows"
@@ -154,6 +185,7 @@ def main(argv, repo=None):
     target = git_text(common, "rev-parse", "--verify", "HEAD^{commit}")
     expected = committed_pin(common, target)
     launcher_source = git(common, "show", f"{target}:Tests/Release/bootstrap.py")
+    deploy_source = git(common, "show", f"{target}:{DEPLOY}").decode()
     if update and release.fingerprint() != expected:
         raise Failure("The common checkout differs from its committed tools")
     if not update and git(common, "status", "--porcelain", "--", "Tests"):
@@ -170,6 +202,7 @@ def main(argv, repo=None):
     changes = []
     errors = False
     launchers = []
+    targets = []
     workflows = []
     for root in roots:
         short = "-"
@@ -190,6 +223,24 @@ def main(argv, repo=None):
                 if git(root, "status", "--porcelain", "--", LOCK):
                     raise Failure(f"Local changes to {LOCK}, leaving it untouched")
                 changes.append((root / LOCK, pin, expected))
+            # A mod opts in by checking in the shared target. Don't install one
+            # in projects with no direct deployment support, or overwrite edits.
+            old = deploy_copy(root)
+            if old != deploy_source and (
+                old is not None or git(root, "ls-files", "--", DEPLOY)
+            ):
+                state += ", deploy target differs"
+                if update:
+                    if git(root, "status", "--porcelain", "--", DEPLOY):
+                        raise Failure(f"Local changes to {root / DEPLOY}")
+                    if (
+                        not revision
+                        or git(common, "show", f"{revision}:{DEPLOY}").decode() != old
+                    ):
+                        raise Failure(
+                            f"Refusing to overwrite a custom deploy target at {root / DEPLOY}"
+                        )
+                    targets.append((root / DEPLOY, old, deploy_source))
             for path, text, commits in workflow_calls(root):
                 if revision and commits != {revision}:
                     state += f", {path.name} names another commit"
@@ -217,9 +268,11 @@ def main(argv, repo=None):
         raise Failure("Check the errors above. No pins changed")
     if update:
         count = f"{len(changes)} pin(s), {len(workflows)} workflow(s) and {len(launchers)} launcher(s)"
+        if targets:
+            count += f", {len(targets)} deploy target(s)"
         if args.dry_run:
             say(f"Would update {count}")
         else:
-            workshop.replace_files(changes + workflows + launchers)
+            workshop.replace_files(changes + workflows + launchers + targets)
             say(f"Updated {count}. Review the changes before committing")
     return 0

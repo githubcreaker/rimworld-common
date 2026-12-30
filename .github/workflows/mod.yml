@@ -106,6 +106,8 @@ jobs:
             python3 -I ../rimworld-common/Tests/Runner/patches.py \
             --game "$RUNNER_TEMP/krafs.rimworld.ref/ref/net10.0" \
             --harmony "$RUNNER_TEMP/lib.harmony.ref/ref/netstandard2.0/0Harmony.dll"
+      - name: Rehearse deployment on temporary copies
+        run: python3 -I ../rimworld-common/Tests/run.py test-deploy
   checks:
     name: Repository checks
     runs-on: ubuntu-latest

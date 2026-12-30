@@ -1,9 +1,29 @@
 <Project>
-  <!-- The caller supplies RWSource, RWDll and RWFolderName from the mod's release.toml. -->
-  <PropertyGroup Condition="'$(RWModsDir)' == '' And '$(RWInstallDir)' != ''">
-    <RWModsDir Condition="$([MSBuild]::IsOSPlatform('OSX'))">$(RWInstallDir)/RimWorld.app/Mods/</RWModsDir>
-    <RWModsDir Condition="!$([MSBuild]::IsOSPlatform('OSX'))">$(RWInstallDir)/Mods/</RWModsDir>
+  <!--
+    Maintained in rimworld-common. In a mod, pins update refreshes this file.
+    The shared command supplies RWSource and RWDll from release.toml and invokes the mirror directly.
+    A project importing this file sets those two paths and its own default RimWorldModFolderName.
+    Keep these paths independent of OutputPath and AssemblyName so the mirror can detect a stale DLL.
+  -->
+  <PropertyGroup Condition="'$(DeployToRimWorld)' == 'true'">
+    <RimWorldDeployAfter Condition="'$(RimWorldDeployAfter)' == ''">Build</RimWorldDeployAfter>
+    <RWInstallDir>$(RimWorldInstallDir)</RWInstallDir>
+    <RWFolderName>$(RimWorldModFolderName)</RWFolderName>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(RWInstallDir)' != ''">
+    <_RwDefaultMods Condition="$([MSBuild]::IsOSPlatform('OSX'))">$(RWInstallDir)/RimWorld.app/Mods/</_RwDefaultMods>
+    <_RwDefaultMods Condition="!$([MSBuild]::IsOSPlatform('OSX'))">$(RWInstallDir)/Mods/</_RwDefaultMods>
+  </PropertyGroup>
+  <PropertyGroup>
+    <RWModsDir Condition="'$(RWModsDir)' == ''">$(_RwDefaultMods)</RWModsDir>
+    <!-- An explicitly empty global property must stay empty and fail the directory check. -->
+    <RimWorldModsDir Condition="'$(DeployToRimWorld)' == 'true' And '$(RimWorldModsDir)' == ''">$(_RwDefaultMods)</RimWorldModsDir>
+    <RWModsDir Condition="'$(DeployToRimWorld)' == 'true'">$(RimWorldModsDir)</RWModsDir>
+  </PropertyGroup>
+
+  <Target Name="DeployToRimWorld" AfterTargets="$(RimWorldDeployAfter)"
+          Condition="'$(DeployToRimWorld)' == 'true' And '$(DesignTimeBuild)' != 'true'"
+          DependsOnTargets="RimWorldCommonDeploy" />
 
   <!--
     A folder's path with every link in it followed, a parent folder's too, for the deploy below. Parts of the path that
@@ -67,7 +87,7 @@
   <Target Name="RimWorldCommonDeploy">
     <Error Condition="'$(RWSource)' == '' Or '$(RWDll)' == ''" Text="Supply RWSource and RWDll from release.toml." />
     <!-- The deploy copies the mod folder, whose DLL only a Release build writes: any other would deploy an old one. -->
-    <Error Condition="'$(Configuration)' != 'Release'" Text="Deploy a Release build, whose DLL is the one in the mod folder: python3 ../rimworld-common/Tests/run.py deploy" />
+    <Error Condition="'$(Configuration)' != 'Release'" Text="Deploy a Release build. Select Release in the IDE or use dotnet build -c Release." />
     <!--
       And one that writes it there. A property given on the command line (dotnet build -o sets OutputPath; OutDir,
       AssemblyName) can send the new DLL elsewhere, or under another name, and the deploy would copy the one already in
@@ -80,7 +100,7 @@
       <_RwCommonModDll>$([System.IO.Path]::GetFullPath($([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(RWSource)/$(RWDll)'))))</_RwCommonModDll>
     </PropertyGroup>
     <Error Condition="!Exists('$(_RwCommonModDll)')" Text="No built DLL at '$(_RwCommonModDll)'." />
-    <Error Condition="!$([System.String]::Equals('$(_RwCommonBuiltDll)', '$(_RwCommonModDll)', System.StringComparison.Ordinal))" Text="This build writes the mod's DLL to '$(_RwCommonBuiltDll)', not to the mod folder's '$(_RwCommonModDll)', so the deploy would copy one that may be older. Deploy without -o, OutputPath, OutDir or AssemblyName: python3 ../rimworld-common/Tests/run.py deploy" />
+    <Error Condition="!$([System.String]::Equals('$(_RwCommonBuiltDll)', '$(_RwCommonModDll)', System.StringComparison.Ordinal))" Text="This build writes the mod's DLL to '$(_RwCommonBuiltDll)', not to the mod folder's '$(_RwCommonModDll)', so the deploy would copy one that may be older. Deploy without -o, OutputPath, OutDir or AssemblyName." />
 
     <!--
       Full paths, with a relative RWModsDir read from this project's folder, so that the checks below compare like
@@ -90,7 +110,7 @@
       <_RwCommonModRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(RWSource)'))</_RwCommonModRoot>
       <_RwCommonModsDir Condition="'$(RWModsDir)' != ''">$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(RWModsDir)'))</_RwCommonModsDir>
     </PropertyGroup>
-    <Error Condition="'$(_RwCommonModsDir)' == '' Or !Exists('$(_RwCommonModsDir)')" Text="RimWorld's Mods folder was not found at '$(_RwCommonModsDir)'. On macOS, RimWorld 1.7.5031 and later keep it in RimWorld.app, and make it there when started once. Pass the Mods folder with --mods, or set RIMWORLD_DIR to the game's install folder." />
+    <Error Condition="'$(_RwCommonModsDir)' == '' Or !Exists('$(_RwCommonModsDir)')" Text="RimWorld's Mods folder was not found at '$(_RwCommonModsDir)'. On macOS, RimWorld 1.7.5031 and later keep it in RimWorld.app, and make it there when started once. Pass the Mods folder with --mods or the RimWorldModsDir build property." />
 
     <!--
       The mirror below deletes everything else in the copy's folder, so before anything is copied or deleted, that
@@ -100,7 +120,7 @@
       mod over all of Mods or the folder above it, and another mod's folder name would delete that mod's files.
       In the name's pattern, \x28 and \x29 stand for ( and ), which a condition can't hold inside a quoted string.
     -->
-    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(RWFolderName)', '^[A-Za-z0-9]$|^[A-Za-z0-9][A-Za-z0-9 ._\x28\x29-]*[A-Za-z0-9\x29]$'))" Text="'$(RWFolderName)', given with --name, isn't a single folder name. The deploy mirrors the mod into that folder in Mods and deletes anything else in it, so it takes only letters, digits, spaces and . _ - ( ), starting with a letter or digit and ending with one or ')', as in MyMod." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(RWFolderName)', '^[A-Za-z0-9]$|^[A-Za-z0-9][A-Za-z0-9 ._\x28\x29-]*[A-Za-z0-9\x29]$'))" Text="'$(RWFolderName)', given with --name or RimWorldModFolderName, isn't a single folder name. The deploy mirrors the mod into that folder in Mods and deletes anything else in it, so it takes only letters, digits, spaces and . _ - ( ), starting with a letter or digit and ending with one or ')', as in MyMod." />
     <PropertyGroup>
       <_RwCommonModDir>$([MSBuild]::NormalizeDirectory('$(_RwCommonModsDir)', '$(RWFolderName)'))</_RwCommonModDir>
       <_RwCommonModDirParent>$([MSBuild]::NormalizeDirectory('$(_RwCommonModDir)', '..'))</_RwCommonModDirParent>

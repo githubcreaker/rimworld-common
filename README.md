@@ -67,8 +67,10 @@ pin against local Git history before writing any changes. It preserves
 unrelated edits and leaves staging, commits and pushes to you.
 
 An update writes the commit to `Tests/Release/common.sha256` and to each
-file in `.github/workflows/` that calls the shared workflow. Commit those
-files together.
+file in `.github/workflows/` that calls the shared workflow. It also
+refreshes the [offline deployment target](#deploy-from-a-build) in mods
+that keep a copy. Local edits or a custom target block the update.
+Commit these changes together.
 
 Add `--bootstrap` to install the [launcher](Tests/Release/bootstrap.py) or
 refresh an official copy, even after updating just the pin. The command
@@ -94,7 +96,8 @@ the pin and the workflow's commit differ. All jobs run on Ubuntu.
   runs the mod's tests in `Tests/Runner/`.
 - `Build the C# code` checks that the mod's `Directory.Build.targets` names
   the same package versions as this workflow. It then compiles every C#
-  project in the mod without RimWorld installed. A compiler warning fails
+  project in the mod without RimWorld installed and rehearses deployment
+  on temporary copies. A compiler warning fails
   the job, except in `Tests/`. It doesn't compare the result with the
   committed DLL. `release qualify` does that, using the installed game.
 - `Repository checks` runs the linters, tests the mod's Vale rules with the
@@ -216,7 +219,7 @@ python3 -I Tests/run.py game --help
 | `game --plan [scenarios...]` | Shows launch order, prerequisites, DLCs and active mods. Use `--plan-json` for the process count and scenario pairs. |
 | `game [scenarios...]` | Builds, stages and launches the game. Eligible pairs share a process by default (`--batch`). Use `--standalone` for a fresh process per scenario or `--limit N` to cap starts, including fallbacks. Use `--config` to select configurations and `--with-mod` to add folders in load order. See [runner inputs and safety](Tests/InGame/README.md). |
 | `test-runner [--group NAME \| --all]` | Exercises packaging and the runner with real builds and a stand-in for the game. Close RimWorld first. Defaults to the first group. |
-| `test-deploy` | Runs the shared MSBuild deployment tests on temporary copies. |
+| `test-deploy` | Tests the shared command's target and the mod's direct build option, if enabled, on temporary copies. |
 | `deploy [--mods DIR] [--name NAME]` | Builds Release and mirrors the mod into a single folder under `Mods`. Defaults to the installed game and the mod's package name. |
 | `release check` | Checks HEAD in a disposable clone. Use `--commit REV` for another commit or `--worktree` for a snapshot. |
 | `release check --development` | [Check work between releases](Tests/Release/RELEASE.md#between-releases) with the same source options. Allows a draft changelog entry and a tag on an earlier commit. |
@@ -226,10 +229,10 @@ python3 -I Tests/run.py game --help
 **Deploy mirrors files.** It removes stale files and folders in the selected
 destination, including those whose names changed only in their capitals.
 It can copy a Workshop ID back into the mod when the destination has one.
-It refuses a destination that holds a Git checkout.
-Use `test-deploy` for a rehearsal. The shared command imports
-[RimWorld.targets](Tests/Deploy/RimWorld.targets) for its own MSBuild invocation.
-Existing IDE builds and deploy targets keep their current behavior.
+It refuses a destination that holds a Git checkout or links, overlaps the
+source or contains files from another mod. Both entry points check that
+the Release build writes the expected DLL before copying anything.
+Use `test-deploy` for a rehearsal.
 
 **Steam subscriptions are shared across projects.** The [Workshop commands](Tests/Release/RELEASE.md#workshoppy)
 `add` and `remove` edit the selected mod's release groups and can change
@@ -283,6 +286,37 @@ The selected mod commit chooses its release runner. The shared `release`
 command can check an unpinned source for development, but a missing pin
 prevents publishing. A mismatched pin fails the check. See the
 [release reference](Tests/Release/RELEASE.md) for evidence and publishing.
+
+## Deploy from a build
+
+`python3 -I Tests/run.py deploy` builds the mod with deployment disabled
+and calls [RimWorld.targets](Tests/Deploy/RimWorld.targets) once. To use
+the same target directly from an IDE or `dotnet build`, keep a copy of
+that file at `Tests/Deploy/RimWorld.targets` in the mod. This works offline
+with just the usual build dependencies. The mod's `validate` and
+`test-deploy` commands check the import and compare the copy with the
+shared file. Make changes here and distribute them with `pins update`.
+
+For a project under `Source/Example/`, add the following inside `Project`.
+Use the package name, mod folder and DLL from `release.toml`. Keep the
+expected DLL path independent of the build's output settings.
+
+```xml
+<PropertyGroup Condition="'$(DeployToRimWorld)' == 'true'">
+  <RimWorldModFolderName Condition="'$(RimWorldModFolderName)' == ''">Example</RimWorldModFolderName>
+  <RWSource>../../Example Mod</RWSource>
+  <RWDll>1.7/Assemblies/Example.dll</RWDll>
+</PropertyGroup>
+<Import Project="../../Tests/Deploy/RimWorld.targets" Condition="'$(DeployToRimWorld)' == 'true'" />
+```
+
+Use `dotnet build Source/Example -c Release -p:DeployToRimWorld=true` or
+set the same property on the IDE's Release build. The target finds
+`Mods` from the project's `RimWorldInstallDir`. Set `RimWorldModsDir` to
+choose a different location and `RimWorldModFolderName` to rename the
+copy. Deployment runs after `Build` by default. If a later target copies
+XML into the mod, set `RimWorldDeployAfter` to that target's name.
+Ordinary builds and IDE design-time builds leave `Mods` alone.
 
 ## Test the framework
 
