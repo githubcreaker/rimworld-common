@@ -1683,13 +1683,66 @@ class Runner(RunnerFixture):
             )
             self.assertEqual(validate.main([]), 0)
 
+    def test_validate_checks_shipped_images_against_the_release_checklist(self):
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        icon, preview = "About/ModIcon.png", "About/Preview.png"
+        settings = self.repo / release.SETTINGS
+        for image in (icon, preview):
+            (self.repo / "Mod" / image).write_bytes(PNG)
+        text = SETTINGS.replace(
+            '"About/About.xml"]', f'"About/About.xml", "{icon}", "{preview}"]'
+        )
+        with contextlib.chdir(self.repo):
+            checks = [f"Review {icon} in Options", f"Review {preview} on Steam"]
+            for missing in (None, icon, preview):
+                with self.subTest(missing=missing):
+                    keep = [c for c in checks if not missing or missing not in c]
+                    write(
+                        settings,
+                        text + f"[release]\nmanual_checks = {json.dumps(keep)}\n",
+                    )
+                    if missing:
+                        with self.assertRaisesRegex(
+                            release.Failure, f"manual_checks.*{missing}"
+                        ):
+                            validate.main([])
+                    else:
+                        self.assertEqual(validate.main([]), 0)
+            write(settings, SETTINGS)
+            with self.assertRaisesRegex(release.Failure, "ModIcon.png.*mod.files"):
+                validate.main([])
+
+    def test_validate_checks_the_selected_icon_bytes(self):
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        icon = self.repo / "Mod/About/ModIcon.png"
+        original = self.repo / "Assets/Icons/Green.png"
+        original.parent.mkdir(parents=True)
+        original.write_bytes(PNG)
+        icon.write_bytes(PNG)
+        settings = SETTINGS.replace(
+            '"About/About.xml"]', '"About/About.xml", "About/ModIcon.png"]'
+        )
+        write(
+            self.repo / release.SETTINGS,
+            settings
+            + '[mod.copies]\n"About/ModIcon.png" = "Assets/Icons/Green.png"\n'
+            + '[release]\nmanual_checks = ["Review About/ModIcon.png"]\n',
+        )
+        with contextlib.chdir(self.repo):
+            self.assertEqual(validate.main([]), 0)
+            icon.write_bytes(PNG[:-1] + b"X")
+            with self.assertRaisesRegex(
+                release.Failure, "ModIcon.png.*Assets/Icons/Green.png"
+            ):
+                validate.main([])
+
     def test_validate_requires_a_sorted_tested_list_with_sources_and_digests(self):
         write(self.repo / "Source/Demo.csproj", "<Project/>")
         path = self.runplan.proj.tested_path
         game = (workshop.GAME_ID, workshop.GAME_SOURCE, "", "", "", "a" * 64)
         first = ("alpha.mod", "steam 111", "", "", "", "b" * 64)
         second = ("Alpha.Mod", "steam 222", "", "", "", "c" * 64)
-        last = ("Zebra.mod", "steam 333", "", "", "", "d" * 64)
+        last = ("Someone.Addon", "workshop 111", "", "", "", "d" * 64)
         sorted_list = "should start with the game and be sorted"
         invalid = "Missing source or invalid digest for alpha.mod"
         with contextlib.chdir(self.repo):
@@ -1698,6 +1751,7 @@ class Runner(RunnerFixture):
             for rows, reason in (
                 ([], sorted_list),
                 ([first], sorted_list),
+                ([(game[0], "steam 999", *game[2:]), last], "steam 294100"),
                 ([game, last, first], sorted_list),
                 ([game, second, first], sorted_list),
                 ([game, (first[0], "", *first[2:])], invalid),
@@ -1715,6 +1769,49 @@ class Runner(RunnerFixture):
                 release.Failure, "doesn't start with the header"
             ):
                 validate.main([])
+
+    def test_validate_matches_workshop_ids_for_base_group_and_scenario_mods(self):
+        write(self.repo / "Source/Demo.csproj", "<Project/>")
+        settings = SETTINGS.replace(
+            "[tests.configs]",
+            'tested_mods = "records.tsv"\n'
+            'base_mods = [{workshop_id="222", package_id="base.mod", name="Base"}]\n'
+            "[tests.configs]",
+        )
+        write(
+            self.repo / release.SETTINGS,
+            settings
+            + 'mods = [{workshop_id="333", package_id="group.mod", name="Extra"}]\n',
+        )
+        write(self.profile, PROFILE.replace('"$mod",', '"$mod", "base.mod",'))
+        path = self.repo / "records.tsv"
+        game = (workshop.GAME_ID, workshop.GAME_SOURCE, "", "", "", "a" * 64)
+        items = [
+            ("Base.Mod", "workshop 222"),
+            ("group.mod", "workshop 333"),
+            ("someone.addon", "workshop 111"),
+        ]
+
+        def record(pairs):
+            rows = [(pid, source, "", "", "", "b" * 64) for pid, source in pairs]
+            write(
+                path,
+                workshop.tested_text([game, *sorted(rows, key=workshop.order_key)]),
+            )
+
+        with contextlib.chdir(self.repo):
+            # A separately tested port can share a package ID with a configured mod.
+            record([*items, ("group.mod", "workshop 123")])
+            self.assertEqual(validate.main([]), 0)
+            for pid, source in items:
+                rest = [item for item in items if item != (pid, source)]
+                for change in ([], [(pid, "workshop 999")], [("wrong.mod", source)]):
+                    with self.subTest(pid=pid, change=change):
+                        record(rest + change)
+                        with self.assertRaisesRegex(
+                            release.Failure, f"records.tsv.*{pid.lower()}.*{source}"
+                        ):
+                            validate.main([])
 
     def test_validate_checks_the_entire_dispatcher_command(self):
         write(self.repo / "Source/Demo.csproj", "<Project/>")

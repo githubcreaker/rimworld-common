@@ -305,7 +305,7 @@ loadAfter = ["brrainz.harmony", "some.mod"]
 [release]
 changelog = "CHANGELOG.md"
 tag = "v{version}"
-manual_checks = ["The preview image reads well in the mod list."]
+manual_checks = ["About/Preview.png reads well in the mod list."]
 lint = [["rumdl", "check", "."]]
 
 [build]
@@ -361,6 +361,10 @@ mods = [
   Express dependency alternatives as `"first.id or second.id"`.
 - `lint` runs from the mod root. A nonzero exit or a diagnostic containing
   a file location fails the check. `manual_checks` appears in the report.
+- For each image you ship (`About/ModIcon.png` or `About/Preview.png`),
+  include its path in both `mod.files` and a step in `release.manual_checks`.
+  If `mod.copies` names original artwork, `validate` compares the image
+  with it byte for byte. Keep the choice of artwork in the mod's own tests.
 - Command arguments can use `{python}`. The runner can also use `{common}`
   for this checkout's absolute `Tests` path. The build accepts `{rimworld}`,
   `{managed}` and `{harmony}`. Only the DLL named by `build.dll` is rebuilt.
@@ -377,7 +381,11 @@ mods = [
   `validate` report any other ID, because a misspelled one would excuse the
   skip in every launch. If only local runs load a mod, list its ID in
   `runner_mods`.
-- `tested_mods` defaults to `Tests/InGame/tested-mods.tsv`.
+- `tested_mods` defaults to `Tests/InGame/tested-mods.tsv`. Once the file
+  exists, `validate` expects `ludeon.rimworld` from `steam 294100` first,
+  then a record for each Workshop item in the base list, release groups
+  and runner profile. Package IDs match regardless of case. The Workshop
+  ID must match too. Records from optional runs can stay in the file.
 
 ## The test runner
 

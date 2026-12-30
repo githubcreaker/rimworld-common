@@ -462,11 +462,16 @@ class Project:
     def tested_path(self):
         return self.root / self.tested_name
 
+    def configured_mods(self):
+        """Workshop mods from the base list, individual scenarios and every group."""
+        return (
+            *self.tests.base_mods,
+            *self.scenario_mods,
+            *(m for g in self.tests.groups for m in g.mods),
+        )
+
     def group_items(self):
-        """Every Workshop item loaded by the base mods, groups or individual scenarios."""
-        return {m.workshop_id for m in (*self.tests.base_mods, *self.scenario_mods)} | {
-            m.workshop_id for g in self.tests.groups for m in g.mods
-        }
+        return {m.workshop_id for m in self.configured_mods()}
 
 
 def project(root=None):
@@ -509,14 +514,7 @@ def entries_of(proj, folders, place, groups=False, bases=()):
     Workshop item the settings name. Each once, by package ID and folder, in the order of their package IDs, case
     ignored."""
     tests = proj.tests
-    named = {
-        m.workshop_id: m
-        for m in (
-            *tests.base_mods,
-            *proj.scenario_mods,
-            *(m for g in tests.groups for m in g.mods),
-        )
-    }
+    named = {m.workshop_id: m for m in proj.configured_mods()}
     base_ids = {m.package_id.lower(): m for m in tests.base_mods}
     found, replaced = [], set()
     for given, is_base in [(f, False) for f in folders or ()] + [
