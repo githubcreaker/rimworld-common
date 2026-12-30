@@ -306,7 +306,10 @@ loadAfter = ["brrainz.harmony", "some.mod"]
 changelog = "CHANGELOG.md"
 tag = "v{version}"
 manual_checks = ["About/Preview.png reads well in the mod list."]
-lint = [["rumdl", "check", "."]]
+lint = [
+    ["rumdl", "check", "."],
+    ["{python}", "-I", "{common}/run.py", "vale", "--only", "required"],
+]
 
 [build]
 project = "Source/MyMod/MyMod.csproj"
@@ -365,7 +368,7 @@ mods = [
   include its path in both `mod.files` and a step in `release.manual_checks`.
   If `mod.copies` names original artwork, `validate` compares the image
   with it byte for byte. Keep the choice of artwork in the mod's own tests.
-- Command arguments can use `{python}`. The runner can also use `{common}`
+- Command arguments can use `{python}`. The runner and lint commands can use `{common}`
   for this checkout's absolute `Tests` path. The build accepts `{rimworld}`,
   `{managed}` and `{harmony}`. Only the DLL named by `build.dll` is rebuilt.
 - Each release group runs all scenarios once per listed configuration.

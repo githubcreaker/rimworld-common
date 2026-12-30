@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ModMetaData>
+  <name>A qqone fixture</name>
+  <packageId>zzone.fixture</packageId>
+  <description>A description with qqtwo. A link: https://example.com/zztwo
+A second line with qqthree.</description>
+</ModMetaData>

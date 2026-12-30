@@ -271,14 +271,16 @@ def main(mod, args):
         print(
             "Usage: python3 Tests/run.py [--dev] COMMAND [ARGS ...]\n"
             "Use the verified pin by default. --dev uses ../rimworld-common directly.\n"
-            "Commands: validate, xml, game, workshop, deploy, test-deploy, test-runner, release"
+            "Commands: validate, xml, vale, test-vale, game, workshop, deploy, test-deploy, test-runner, release"
         )
         return 0
 
     def run(root, argv):
-        return run_tool(
-            [sys.executable, "-I", "-B", root / "Tests/run.py", *argv], cwd=mod
-        )
+        tool = [sys.executable, "-I", "-B", root / "Tests/run.py"]
+        # Vale takes paths relative to the caller, even from a subfolder.
+        if argv[:1] == ["vale"]:
+            return run_tool([*tool, "--repo", mod, *argv])
+        return run_tool([*tool, *argv], cwd=mod)
 
     if args[0] == "--dev":
         if not (common / "Tests/run.py").is_file():

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Defs>
+  <!-- A comment with zzone. -->
+  <JobDef>
+    <defName>zztwo_Job</defName>
+    <driverClass>Zzthree.JobDriver_Zzfour</driverClass>
+    <reportString>doing qqone with TargetA.</reportString>
+  </JobDef>
+  <ThoughtDef>
+    <defName>zzfive</defName>
+    <thoughtClass>Thought_Zzsix</thoughtClass>
+    <label>a qqtwo label</label>
+    <description>A qqthree description.\nA second line with qqfour.</description>
+    <stages>
+      <li>
+        <label>qqfive stage</label>
+        <description>A stage with qqsix.</description>
+        <baseMoodEffect>5</baseMoodEffect>
+      </li>
+    </stages>
+  </ThoughtDef>
+  <ThingDef>
+    <defName>zzseven</defName>
+    <labelShort>qqseven</labelShort>
+    <graphicData>
+      <texPath>Things/Zzeight/zznine</texPath>
+    </graphicData>
+    <comps>
+      <li Class="CompProperties_Zzten">
+        <compClass>Zzeleven</compClass>
+      </li>
+    </comps>
+  </ThingDef>
+</Defs>

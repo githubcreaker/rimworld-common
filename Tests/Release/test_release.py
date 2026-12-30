@@ -1256,6 +1256,13 @@ class Text(unittest.TestCase):
 
 
 class Lint(unittest.TestCase):
+    def test_lint_uses_the_shared_tools_in_the_release_checkout(self):
+        problems = self.problems(
+            ("{python}", "-I", "{common}/run.py", "vale", "missing.md")
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn("missing.md: no such file", problems[0])
+
     def problems(self, *commands):
         lint = json.dumps(
             [list(c) for c in commands]

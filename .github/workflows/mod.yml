@@ -164,13 +164,11 @@ jobs:
         run: |-
           vale --version
           python3 -I -m unittest discover -s ../rimworld-common/.vale/tests
-          if [[ -d .vale/tests ]]; then
-            python3 -I -m unittest discover -s .vale/tests
-          fi
+          python3 -I ../rimworld-common/Tests/run.py test-vale
       - name: Check Markdown, XML, C# comments and straight quotes
-        run: python3 -I .vale/lint.py
+        run: python3 -I ../rimworld-common/Tests/run.py vale --only required
       - name: Review Python comments and docstrings (informational)
-        run: git ls-files -z -- '*.py' | xargs -0 -r python3 -I ../rimworld-common/.vale/lint.py --only python --
+        run: python3 -I ../rimworld-common/Tests/run.py vale --only python
       - name: Lint shell scripts with ShellCheck
         run: git ls-files -z -- '*.sh' '*.bash' '*.dash' '*.ksh' | xargs -0 -r shellcheck --
       - name: Lint GitHub Actions workflows

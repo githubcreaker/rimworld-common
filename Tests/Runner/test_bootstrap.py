@@ -220,6 +220,27 @@ class Checkout(unittest.TestCase):
 
 
 class Dispatcher(Checkout):
+    def test_vale_suite_ignores_leftover_caches_and_runs_local_tests(self):
+        shared = self.common / ".vale/tests/test_lint.py"
+        shared.parent.mkdir(parents=True)
+        shared.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "assert sys.argv[1:] == ['--mod', str(Path.cwd())]\n"
+            "print('Ran shared checks')\n"
+        )
+        local = self.mod / ".vale/tests"
+        (local / "__pycache__").mkdir(parents=True)
+        self.assertIn("Ran shared checks", self.cli("--dev", "test-vale"))
+        (local / "test_extra.py").write_text(
+            "import unittest\nclass Extra(unittest.TestCase):\n"
+            "    def test_local(self): print('Ran local checks')\n"
+        )
+        output = self.cli("--dev", "test-vale")
+        self.assertIn("Ran shared checks", output)
+        self.assertIn("Ran local checks", output)
+        shared.write_text("raise SystemExit(7)\n")
+        self.assertNotIn("Ran local checks", self.cli("--dev", "test-vale", expected=7))
+
     def test_shared_commands_use_the_selected_data_only_mod(self):
         def run(*args, expected=0):
             return self.cli(
@@ -246,6 +267,16 @@ class Dispatcher(Checkout):
 
 
 class Bootstrap(Checkout):
+    def test_vale_uses_mod_rules_and_paths_relative_to_the_caller(self):
+        (self.mod / ".vale.ini").write_text("Vocab = Example\n")
+        (self.root / "from caller.txt").write_text("A\u2019s\n", encoding="utf-8")
+        for args in ((), ("--dev",)):
+            with self.subTest(args=args):
+                output = self.cli(*args, "vale", "from caller.txt", expected=1)
+                self.assertIn(
+                    "from caller.txt:1:2: error: Example.StraightQuotes:", output
+                )
+
     def test_fetch_cannot_prompt_or_wait_indefinitely(self):
         with (
             patch.dict(os.environ, GIT_TERMINAL_PROMPT="1"),

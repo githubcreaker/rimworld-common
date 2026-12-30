@@ -1442,7 +1442,7 @@ def lint_problems(config, source_dir):
     path:line:column:, since some linters exit 0 on a warning."""
     problems = []
     for args in config.lint:
-        args = expand(args, {"python": sys.executable})
+        args = expand(args, {"python": sys.executable, "common": COMMON})
         try:
             done = run(args, source_dir, check=False)
         except FileNotFoundError:

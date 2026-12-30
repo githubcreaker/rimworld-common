@@ -24,6 +24,8 @@ def main(argv=None):
         "command",
         choices=(
             "xml",
+            "vale",
+            "test-vale",
             "validate",
             "release",
             "workshop",
@@ -50,6 +52,23 @@ def main(argv=None):
 
 
 def dispatch(parser, args):
+    if args.command == "vale":
+        import prose
+
+        return prose.main((args.repo or Path.cwd()).resolve(), args.args, mod=True)
+    if args.command == "test-vale":
+        if args.args:
+            parser.error("test-vale takes no arguments")
+        root = (args.repo or Path.cwd()).resolve()
+        python = [sys.executable, "-I", "-B"]
+        suite = HERE.parent / ".vale/tests/test_lint.py"
+        status = bootstrap.run_tool([*python, suite, "--mod", root], cwd=root)
+        # A checkout that used to have local tests may still have a bytecode cache.
+        if status or not any((root / ".vale/tests").rglob("test*.py")):
+            return status
+        return bootstrap.run_tool(
+            [*python, "-m", "unittest", "discover", "-s", ".vale/tests"], cwd=root
+        )
     if args.command == "pins":
         import pins
 

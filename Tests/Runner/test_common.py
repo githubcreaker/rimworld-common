@@ -104,6 +104,11 @@ def make_mod(folder, pid):
 
 
 class Fingerprint(unittest.TestCase):
+    def test_pin_covers_the_vale_wrapper_and_comment_parser(self):
+        hashes = release.common_hashes()
+        self.assertIn("Release/prose.py", hashes)
+        self.assertIn("Release/csharp_comments.py", hashes)
+
     def test_pin_covers_shared_harness_source(self):
         self.assertIn("InGame/TestWorldIdeos.cs", release.common_hashes())
 

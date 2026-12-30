@@ -97,8 +97,8 @@ the pin and the workflow's commit differ. All jobs run on Ubuntu.
   project in the mod without RimWorld installed. A compiler warning fails
   the job, except in `Tests/`. It doesn't compare the result with the
   committed DLL. `release qualify` does that, using the installed game.
-- `Repository checks` runs the linters, the mod's `.vale/lint.py` and checks
-  that the XML, MSBuild and TOML files parse.
+- `Repository checks` runs the linters, tests the mod's Vale rules with the
+  shared wrapper and checks that the XML, MSBuild and TOML files parse.
 
 The build uses [RimRef](https://github.com/krafs/RimRef), a NuGet package
 that describes the game's types and methods without including their code,
@@ -210,6 +210,8 @@ python3 -I Tests/run.py game --help
 | `pins status`, `pins update` | [Compare and update mod pins](#manage-common-revisions) from this checkout. |
 | `validate` | Checks the shared runner command, profile, shipped files, test mods, recorded versions and release groups. Tries Workshop group edits in memory. |
 | `xml [paths...]` | Checks the working tree, including test mods, translations and version consistency. See [XML rules](Tests/Release/XML.md). |
+| `vale [paths...]` | Runs the [required prose checks](#check-the-prose) with the mod's Vale settings. Use `--only python` for an informational review. |
+| `test-vale` | Tests the mod's rules with the shared fixtures, then runs any additional tests in the mod's `.vale/tests/`. |
 | `workshop status` | Compares installed game and Workshop files with the last successful test record. Reports missing items, changes and duplicate package IDs. |
 | `game --plan [scenarios...]` | Shows launch order, prerequisites, DLCs and active mods. Use `--plan-json` for the process count and scenario pairs. |
 | `game [scenarios...]` | Builds, stages and launches the game. Eligible pairs share a process by default (`--batch`). Use `--standalone` for a fresh process per scenario or `--limit N` to cap starts, including fallbacks. Use `--config` to select configurations and `--with-mod` to add folders in load order. See [runner inputs and safety](Tests/InGame/README.md). |
@@ -312,18 +314,35 @@ from automated testing and never gate a release.
 
 ### Check the prose
 
-These checks cover `rimworld-common` itself. Each mod maintains its own Vale
-configuration, vocabulary and checks for Markdown, XML and C# comments.
-The shared release checker runs the lint commands defined in each mod's
-`release.toml`.
-
 Install Vale (`brew install vale` on macOS). GitHub Actions uses Vale 3.33.2.
-The rules live in [`.vale/styles`](.vale/styles) and use Vale's built-in
-dictionary. No packages or language grammars need to be downloaded.
+For XML, install `xsltproc` on Linux. macOS includes it. The rules use
+Vale's built-in dictionary and need no `vale sync`.
 
-Run `python3 -I .vale/lint.py` from the repository root. With no file names,
-it checks tracked files and new files that Git includes, except the Vale test
-fixtures. To check specific files, append their paths to the command.
+From a mod checkout, run the following commands.
+
+```bash
+python3 -I Tests/run.py vale
+python3 -I Tests/run.py vale --only python
+python3 -I Tests/run.py test-vale
+```
+
+The [wrapper](Tests/Release/prose.py) and [regression tests](.vale/tests)
+are shared. Each mod keeps its own `.vale.ini`, styles, vocabulary and
+`.vale/prose.xsl` for XML. The style and vocabulary share a name. The
+tests check American spelling, straight quotes and the apostrophe in
+`lovin'`. They also check that findings point to the original lines and
+columns and that translations outside English are left alone.
+
+The default mod command checks Markdown, English XML prose, C# comments
+and straight quotes. The mod's `python3 -I .vale/lint.py` calls the same
+command. The release checker runs the required checks directly from its
+verified tools. A warning with a file location also fails a release check.
+
+In either checkout, omit file names to check tracked files and new files
+that Git includes, except the Vale test fixtures. To check specific files,
+append paths relative to the folder you run the command from.
+
+In `rimworld-common` itself, `python3 -I .vale/lint.py` runs both checks.
 
 - `--only required` checks Markdown for spelling, repeated words, capitalization
   of project terms and American English. It also checks every UTF-8 text file
