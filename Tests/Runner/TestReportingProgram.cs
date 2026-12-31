@@ -132,6 +132,17 @@ internal static class TestReportingProgram
         Log.Messages.Add(new LogMessage(LogMessageType.Error, "later"));
         Console.WriteLine($"outside={before.ErrorsUntil(middle).Count + after.ErrorCount} inside={middle.ErrorsUntil(after).Count}");
 
+        // Unchanged older entries stay in the log. They mustn't pass for new messages or appear in the error sample.
+        Log.Messages.Clear();
+        Log.Messages.Add(new LogMessage(LogMessageType.Message, "tag stale"));
+        Log.Messages.Add(new LogMessage(LogMessageType.Error, "stale error"));
+        var recent = new TestLogMark();
+        Log.Messages.Add(new LogMessage(LogMessageType.Warning, "new warning"));
+        Log.Messages.Add(new LogMessage(LogMessageType.Error, "first\ndetails"));
+        Log.Messages.Add(new LogMessage(LogMessageType.Error, "second"));
+        Console.WriteLine($"since={recent.Since().Count} stale={recent.Last("tag ", "stale")}");
+        Console.WriteLine(recent.ErrorsUntil(new TestLogMark()).Describe("beside older entries"));
+
         Log.Messages.Clear();
         for (int i = 0; i < 6; i++) Log.Messages.Add(new LogMessage(LogMessageType.Error, "error " + i));
         Console.WriteLine(TestLogMark.FromStart.Errors().Describe("in sample"));

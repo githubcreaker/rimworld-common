@@ -140,6 +140,10 @@ class Reporting(unittest.TestCase):
         self.assertIn("repeated warning=1 errors=0", self.lines)
         self.assertIn("outside=2 inside=3", self.lines)
 
+    def test_unchanged_older_entries_are_neither_new_nor_in_the_sample(self):
+        self.assertIn("since=3 stale=(none)", self.lines)
+        self.assertIn("2 error(s) beside older entries: first | second", self.lines)
+
     def test_error_filtering_keeps_counts_and_samples_after_log_is_cleared(self):
         self.assertIn("17 error(s) during run: old | old | other", self.lines)
         self.assertIn("1 error(s) unexpected: other", self.lines)
