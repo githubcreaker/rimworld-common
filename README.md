@@ -230,7 +230,7 @@ python3 -I Tests/run.py game --help
 | `game --plan [scenarios...]` | Shows launch order, prerequisites, DLCs and active mods. Use `--plan-json` for the process count and scenario pairs. |
 | `game [scenarios...]` | Builds, stages and launches the game. Eligible pairs share a process by default (`--batch`). Use `--standalone` for a fresh process per scenario or `--limit N` to cap starts, including fallbacks. Use `--config` to select configurations and `--with-mod` to add folders in load order. See [runner inputs and safety](Tests/InGame/README.md). |
 | `test-runner [--group NAME \| --all]` | Exercises packaging and the runner with real builds and a stand-in for the game. Close RimWorld first. Defaults to the first group. |
-| `test-deploy` | Tests the shared command's target and the mod's direct build option, if enabled, on temporary copies. |
+| `test-deploy` | Tests the shared command's target and the mod's direct build option, if enabled, on temporary copies. Runs both at the same time. |
 | `deploy [--mods DIR] [--name NAME]` | Builds Release and mirrors the mod into a single folder under `Mods`. Defaults to the installed game and the mod's package name. |
 | `release check` | Checks HEAD in a disposable clone. Use `--commit REV` for another commit or `--worktree` for a snapshot. |
 | `release check --development` | [Check work between releases](Tests/Release/RELEASE.md#between-releases) with the same source options. Allows a draft changelog entry and a tag on an earlier commit. |

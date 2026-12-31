@@ -125,7 +125,7 @@
       <_RwCommonModDir>$([MSBuild]::NormalizeDirectory('$(_RwCommonModsDir)', '$(RWFolderName)'))</_RwCommonModDir>
       <_RwCommonModDirParent>$([MSBuild]::NormalizeDirectory('$(_RwCommonModDir)', '..'))</_RwCommonModDirParent>
     </PropertyGroup>
-    <Error Condition="'$(_RwCommonModDir)' == '$(_RwCommonModsDir)' Or '$(_RwCommonModDirParent)' != '$(_RwCommonModsDir)'" Text="The deploy folder '$(_RwCommonModDir)' isn't a folder directly in RimWorld's Mods folder, '$(_RwCommonModsDir)'. Pass a single folder name with --name." />
+    <Error Condition="'$(_RwCommonModDir)' == '$(_RwCommonModsDir)' Or '$(_RwCommonModDirParent)' != '$(_RwCommonModsDir)'" Text="The deploy folder '$(_RwCommonModDir)' isn't a folder directly in RimWorld's Mods folder, '$(_RwCommonModsDir)'. Pass a single folder name with --name or the RimWorldModFolderName build property." />
     <!--
       Links: the copy and the mirror below would go through a link in that folder, or through the folder itself if it is
       one, into files elsewhere, such as another mod's, which the mirror would delete, or the mod folder here. So the
@@ -140,7 +140,7 @@
       <_RwCommonModDirAttributes Condition="Exists('$(_RwCommonModDirPath)')">$([System.IO.File]::GetAttributes('$(_RwCommonModDirPath)'))</_RwCommonModDirAttributes>
       <_RwCommonModDirDangling Condition="'$(_RwCommonModDirAttributes)' == ''">$([System.IO.Directory]::GetFiles('$(_RwCommonModsDir)', '$(RWFolderName)'))</_RwCommonModDirDangling>
     </PropertyGroup>
-    <Error Condition="('$(_RwCommonModDirAttributes)' != '' And ($(_RwCommonModDirAttributes.Contains('ReparsePoint')) Or !$(_RwCommonModDirAttributes.Contains('Directory')))) Or '$(_RwCommonModDirDangling)' != ''" Text="'$(_RwCommonModDirPath)' is a link or a file, not a folder, and the deploy would copy the mod and delete files through it. Delete it, or pass another folder name with --name." />
+    <Error Condition="('$(_RwCommonModDirAttributes)' != '' And ($(_RwCommonModDirAttributes.Contains('ReparsePoint')) Or !$(_RwCommonModDirAttributes.Contains('Directory')))) Or '$(_RwCommonModDirDangling)' != ''" Text="'$(_RwCommonModDirPath)' is a link or a file, not a folder, and the deploy would copy the mod and delete files through it. Delete it, or pass another folder name with --name or the RimWorldModFolderName build property." />
     <!--
       The two folders are compared with every link in their paths followed, a parent folder's too, so that a path that
       reaches the mod folder through a link, such as a Mods folder that links to this repository, can't pass for another.
@@ -158,7 +158,7 @@
       <_RwCommonModDirRealLower>$([MSBuild]::EnsureTrailingSlash('$(_RwCommonModDirReal)'))</_RwCommonModDirRealLower>
       <_RwCommonModDirRealLower>$(_RwCommonModDirRealLower.ToLowerInvariant())</_RwCommonModDirRealLower>
     </PropertyGroup>
-    <Error Condition="$(_RwCommonModDirRealLower.StartsWith('$(_RwCommonModRootRealLower)')) Or $(_RwCommonModRootRealLower.StartsWith('$(_RwCommonModDirRealLower)'))" Text="The deploy folder '$(_RwCommonModDir)', which is '$(_RwCommonModDirReal)' with its links followed, overlaps the mod folder it copies from, '$(_RwCommonModRootReal)', so the deploy would copy the mod onto itself or delete files around it. Pass RimWorld's Mods folder with --mods." />
+    <Error Condition="$(_RwCommonModDirRealLower.StartsWith('$(_RwCommonModRootRealLower)')) Or $(_RwCommonModRootRealLower.StartsWith('$(_RwCommonModDirRealLower)'))" Text="The deploy folder '$(_RwCommonModDir)', which is '$(_RwCommonModDirReal)' with its links followed, overlaps the mod folder it copies from, '$(_RwCommonModRootReal)', so the deploy would copy the mod onto itself or delete files around it. Pass RimWorld's Mods folder with --mods or the RimWorldModsDir build property." />
     <!--
       Listing the folder's contents doesn't follow the links in it, which it lists. Each list in a property of its own,
       which makes it a list of items; within a longer text, it would be the array's type name. The second item group
@@ -179,7 +179,7 @@
     <ItemGroup Condition="'@(_RwCommonEntryThere)' != ''">
       <_RwCommonGitThere Include="@(_RwCommonEntryThere)" Condition="'%(Filename)%(Extension)' == '.git'" />
     </ItemGroup>
-    <Error Condition="'@(_RwCommonGitThere)' != ''" Text="'$(_RwCommonModDir)' holds a Git checkout, which the deploy would delete: @(_RwCommonGitThere, ', '). Move it out of Mods, or deploy to another folder with --name." />
+    <Error Condition="'@(_RwCommonGitThere)' != ''" Text="'$(_RwCommonModDir)' holds a Git checkout, which the deploy would delete: @(_RwCommonGitThere, ', '). Move it out of Mods, or deploy to another folder with --name or the RimWorldModFolderName build property." />
 
     <XmlPeek XmlInputPath="$(_RwCommonModRoot)About/About.xml" Query="/ModMetaData/packageId/text()">
       <Output TaskParameter="Result" PropertyName="_RwCommonPackageId" />
@@ -195,7 +195,7 @@
     <XmlPeek Condition="Exists('$(_RwCommonModDir)About/About.xml')" XmlInputPath="$(_RwCommonModDir)About/About.xml" Query="/ModMetaData/packageId/text()" ContinueOnError="true">
       <Output TaskParameter="Result" PropertyName="_RwCommonPackageIdThere" />
     </XmlPeek>
-    <Error Condition="'@(_RwCommonAlreadyThere)' != '' And '$(_RwCommonPackageIdThere)' != '$(_RwCommonPackageId)'" Text="'$(_RwCommonModDir)' holds files but isn't a copy of this mod, as its About/About.xml doesn't have packageId $(_RwCommonPackageId). The deploy would delete them. Pass another folder name with --name, or, if it's an old copy of this mod, delete it first." />
+    <Error Condition="'@(_RwCommonAlreadyThere)' != '' And '$(_RwCommonPackageIdThere)' != '$(_RwCommonPackageId)'" Text="'$(_RwCommonModDir)' holds files but isn't a copy of this mod, as its About/About.xml doesn't have packageId $(_RwCommonPackageId). The deploy would delete them. Pass another folder name with --name or the RimWorldModFolderName build property, or, if it's an old copy of this mod, delete it first." />
 
     <PropertyGroup>
       <_RwCommonIdHere>$(_RwCommonModRoot)About/PublishedFileId.txt</_RwCommonIdHere>

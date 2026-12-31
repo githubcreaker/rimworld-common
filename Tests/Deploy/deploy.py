@@ -1,7 +1,11 @@
 """Build the mod and run the shared MSBuild mirror, or exercise just the mirror on throwaway copies."""
 
 import argparse
+import contextlib
 import os
+import signal
+import subprocess
+import tempfile
 from pathlib import Path
 
 import bootstrap
@@ -19,6 +23,32 @@ def call(command, **options):
     if status in bootstrap.STOP_CODES:
         raise bootstrap.Stopped(status - 128)
     return status
+
+
+def call_both(first, second, env):
+    """Run two commands at once. Show the second one's output after the first ends, so that their lines don't mix."""
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
+        other = None
+        try:
+            other = subprocess.Popen(
+                second,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            status = call(first, env=env)
+            code = other.wait()
+        finally:
+            # A stop reached only the first command. Let the second remove its temporary folders too.
+            if other is not None and other.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(other.pid, signal.SIGTERM)
+                other.wait()
+        log.seek(0)
+        print(log.read(), end="", flush=True)
+    return (128 - code if code < 0 else code) or status
 
 
 def escaped(value):
@@ -69,11 +99,10 @@ def main(config, argv, test=False):
                 "rwfoldername",
             }
         }
-        status = call(suite, env=env)
         if direct:
-            # Still exercise the build's entry point if the command's rehearsal failed.
-            status = call([*suite, "direct"], env=env) or status
-        return status
+            # Exercise the build's entry point even if the command's rehearsal fails.
+            return call_both(suite, [*suite, "direct"], env)
+        return call(suite, env=env)
     # Only the separate mirror target may deploy. The configured Release build writes the mod folder.
     harmony = Path(
         os.environ.get("HARMONY_DIR") or place.workshop / "2009463077"

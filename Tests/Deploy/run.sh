@@ -331,6 +331,18 @@ deploy -p:RWModsDir="$mods" "-p:OutputPath=$up/$folder/$assemblies/" || problems
 is_mirror "$copy" || problems+=("the copy isn't exactly the mod's files")
 finish output-path-mod-folder
 
+# A mod folder that can't be deployed: its settings are missing, it has no DLL, or nothing says which mod it is. The
+# deploy would copy an unfinished mod over a working one.
+# shellcheck disable=SC2329
+no_dll() { rm "$area/repo/$folder/$dll"; }
+# shellcheck disable=SC2329
+no_package_id() { echo '<ModMetaData />' >"$area/repo/$folder/About/About.xml"; }
+settings="Supply RWSource and RWDll"
+refused no-source-setting "$settings" "-p:RWModsDir=$up/../Mods" -p:RWSource=
+refused no-dll-setting "$settings" "-p:RWModsDir=$up/../Mods" -p:RWDll=
+refused_after no_dll no-built-dll "No built DLL" "-p:RWModsDir=$up/../Mods"
+refused_after no_package_id no-package-id "No packageId was found" "-p:RWModsDir=$up/../Mods"
+
 # Folder names that would put the copy somewhere other than its own folder directly in Mods.
 not_a_name="isn't a single folder name"
 refused name-empty "$not_a_name" "-p:RWModsDir=$up/../Mods" -p:RWFolderName=

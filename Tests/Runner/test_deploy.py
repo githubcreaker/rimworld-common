@@ -5,9 +5,11 @@ import io
 import os
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -159,26 +161,106 @@ class Deploy(unittest.TestCase):
         self.project.write_text(
             '<Project><Import Project="../Tests/Deploy/RimWorld.targets" /></Project>'
         )
-        for shared, direct in ((0, 0), (7, 0), (0, 8)):
-            with self.subTest(shared=shared, direct=direct):
-                self.call.reset_mock()
-                self.call.side_effect = [shared, direct]
-                with patch.dict(
+        for shared, direct, status in ((0, 0, 0), (7, 0, 7), (0, 8, 8), (0, -9, 137)):
+            with (
+                self.subTest(shared=shared, direct=direct),
+                patch.object(subprocess, "Popen") as popen,
+                patch.dict(
                     os.environ,
                     RIMWORLDMODSDIR="/real",
                     RWModsDir="/real",
                     RimWorldModFolderName="Live",
-                ):
-                    self.invoke(command="test-deploy", status=shared or direct)
-                first, second = (item.args[0] for item in self.call.call_args_list)
+                ),
+            ):
+                self.call.reset_mock()
+                self.call.return_value = shared
+                popen.return_value.wait.return_value = direct
+                popen.return_value.poll.return_value = direct
+                self.invoke(command="test-deploy", status=status)
+                self.call.assert_called_once()
+                popen.assert_called_once()
+                first = self.call.call_args.args[0]
                 self.assertEqual(first[-1], str(HERE / "Deploy/RimWorld.targets"))
-                self.assertEqual(second, [*first, "direct"])
-                for item in self.call.call_args_list:
+                self.assertEqual(popen.call_args.args[0], [*first, "direct"])
+                for item in (self.call.call_args, popen.call_args):
                     env = item.kwargs["env"]
                     self.assertNotIn("RIMWORLDMODSDIR", env)
                     self.assertNotIn("RWModsDir", env)
                     self.assertNotIn("RimWorldModFolderName", env)
                     self.assertEqual(env["PATH"], os.environ["PATH"])
+
+    def test_both_rehearsals_run_at_once_and_print_in_order(self):
+        # Each waits for the other's file, so one after the other would time out.
+        script = """
+echo "$1 starts"
+touch "$1"
+for _ in {1..200}; do [ -e "$2" ] && break; sleep 0.05; done
+[ -e "$2" ] || { echo "$2 is missing"; exit 9; }
+echo "$1 ends"
+"""
+        result = self.run_both(script, self.root)
+        out, err = result.communicate(timeout=30)
+        self.assertEqual((result.returncode, err), (0, ""), out)
+        self.assertEqual(
+            out.splitlines(), ["one starts", "one ends", "two starts", "two ends"]
+        )
+
+    def test_a_stop_lets_both_rehearsals_clean_up(self):
+        # Create the marker in the sleep process. A separate touch can let
+        # the signal arrive before sleep starts and leave it holding a pipe open.
+        script = """
+mkdir "$1"
+trap 'rm -r "$1"' EXIT
+sleep 60 >"$1.ready"
+"""
+        for sig, status in (
+            (signal.SIGINT, 130),
+            (signal.SIGTERM, 143),
+            (signal.SIGHUP, 129),
+        ):
+            with self.subTest(signal=sig):
+                folder = self.root / sig.name
+                folder.mkdir()
+                run = self.run_both(script, folder)
+                ready = [folder / f"{name}.ready" for name in ("one", "two")]
+                deadline = time.monotonic() + 20
+                while not all(p.exists() for p in ready):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                run.send_signal(sig)
+                out, err = run.communicate(timeout=20)
+                self.assertEqual((run.returncode, out), (status, ""), err)
+                self.assertCountEqual(folder.glob("*.ready"), ready)
+                self.assertEqual([p for p in folder.iterdir() if p.is_dir()], [])
+
+    def run_both(self, script, folder):
+        """Start `call_both` in its own process, running the script with (one, two) and with (two, one)."""
+        # A file, as run.sh is. With `bash -c`, macOS's bash skips the EXIT trap after Ctrl-C.
+        path = self.root / "script.sh"
+        path.write_text(script)
+        program = """
+import os, sys
+sys.path[:0] = sys.argv[1:4]
+import bootstrap, deploy
+command = ["bash", sys.argv[4]]
+try:
+    with bootstrap.stopping():
+        sys.exit(deploy.call_both([*command, "one", "two"], [*command, "two", "one"], dict(os.environ)))
+except KeyboardInterrupt as stop:
+    sys.exit(bootstrap.stop_code(stop))
+"""
+        folders = [str(HERE / name) for name in ("Release", "InGame", "Deploy")]
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", program, *folders, str(path)],
+            cwd=folder,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
 
     def test_rehearsal_never_substitutes_a_different_target(self):
         target = self.root / "Tests/Deploy/RimWorld.targets"
@@ -240,11 +322,18 @@ class Deploy(unittest.TestCase):
                     self.assertEqual(self.invoke(command=command, status=status), "")
                     self.call.assert_called_once()
 
-    def test_errors_name_the_options_the_command_takes(self):
+    def test_errors_name_the_options_of_both_ways_to_deploy(self):
         target = ET.parse(HERE / "Deploy/RimWorld.targets")
         errors = [error.get("Text") or "" for error in target.iter("Error")]
         self.assertGreater(len(errors), 5)
         for text in errors:
             self.assertNotIn("-p:", text)
-        self.assertTrue(any("--name" in text for text in errors))
-        self.assertTrue(any("--mods" in text for text in errors))
+        # A build from an IDE or `dotnet build` takes properties instead.
+        for option, build_property in (
+            ("--name", "RimWorldModFolderName"),
+            ("--mods", "RimWorldModsDir"),
+        ):
+            named = [text for text in errors if option in text]
+            self.assertTrue(named)
+            for text in named:
+                self.assertIn(build_property, text)
