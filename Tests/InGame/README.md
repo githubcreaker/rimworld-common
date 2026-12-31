@@ -146,6 +146,30 @@ result. Multiple results would make the verdict ambiguous. A pass needs
 at least one check. A changed package stops the group immediately because
 further launches would be testing files outside the inventory.
 
+### Report checks from C#
+
+[TestLog.Start](TestLog.cs) writes the run ID and the loaded assembly
+paths. Pass the assembly name without its extension. The DLL field comes
+last so paths can contain spaces. Set `includeMods: false` when the
+runner reads the game's own list of active mods.
+
+Keep one [counter](TestChecks.cs) per scenario. If the scenario loads a
+save, keep the counter alive across that load. Start fresh for the next
+scenario in a pair.
+
+- For `checks`, call `TestChecks.Check` and `Skip`, then `Finish`.
+  Pass the harness's own error count and, for paired scenarios, a callback
+  such as `pass => TestBatch.ResultId("mmtest", pass)`. A plain loader
+  can leave both out. The runner still checks the log for errors.
+- For `test`, call `TestOutcomes.Record` and `Skip`. Give `Finish` the
+  scenario name, whether it completed and the reason. The counter uses
+  the verdict of each check, so quoting a failure in a detail is safe.
+  `SkipTotals.Separate` reports skips outside the test count.
+  `SkipTotals.Included` reports them and includes them in the count.
+  By default only individual lines report skips.
+- For a scenario with its own totals, use `TestLog.Test` for individual
+  checks and log the string from `TestLog.Result` with the extra fields.
+
 ### Build a harness
 
 [Harness.targets](Harness.targets) imports the [test project settings](../TestProject.targets).
@@ -164,10 +188,12 @@ that checkout. To build against another copy, pass
 on macOS.
 
 The import below links [TestWorldIdeos.cs](TestWorldIdeos.cs),
-[TestBatch.cs](TestBatch.cs) and [TestLanguage.cs](TestLanguage.cs).
-The pin covers the targets and all three sources. A loader that needs
+[TestBatch.cs](TestBatch.cs), [TestLanguage.cs](TestLanguage.cs),
+[TestLog.cs](TestLog.cs) and [TestChecks.cs](TestChecks.cs).
+The pin covers the targets and all five sources. A loader that needs
 only the language checks can set `HarnessSources` to `TestLanguage.cs`
-before the import. Separate multiple file names with a semicolon.
+before the import. For reporting too, set it to
+`TestLanguage.cs;TestLog.cs;TestChecks.cs`.
 
 ```xml
 <PropertyGroup>

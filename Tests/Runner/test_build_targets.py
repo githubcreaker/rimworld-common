@@ -37,6 +37,8 @@ class Projects(unittest.TestCase):
             "InGame/TestBatch.cs",
             "InGame/TestWorldIdeos.cs",
             "InGame/TestLanguage.cs",
+            "InGame/TestLog.cs",
+            "InGame/TestChecks.cs",
             "Runner/examples.py",
         ):
             destination = self.shared / name
@@ -121,7 +123,13 @@ class Projects(unittest.TestCase):
             {item["Link"]: Path(item["FullPath"]) for item in items["Compile"]},
             {
                 name: self.shared / "InGame" / name
-                for name in ("TestWorldIdeos.cs", "TestBatch.cs", "TestLanguage.cs")
+                for name in (
+                    "TestWorldIdeos.cs",
+                    "TestBatch.cs",
+                    "TestLanguage.cs",
+                    "TestLog.cs",
+                    "TestChecks.cs",
+                )
             },
         )
         self.assertEqual(
@@ -142,7 +150,9 @@ class Projects(unittest.TestCase):
     def test_plain_loader_links_only_selected_helpers_even_when_harmony_paths_are_supplied(
         self,
     ):
-        self.write(properties="<HarnessSources>TestLanguage.cs</HarnessSources>")
+        self.write(
+            properties="<HarnessSources>TestLanguage.cs;TestLog.cs;TestChecks.cs</HarnessSources>"
+        )
         (self.shared / "InGame/TestBatch.cs").unlink()
         _, items = self.evaluated(
             "-p:HarmonyAssembly=one.dll",
@@ -151,7 +161,8 @@ class Projects(unittest.TestCase):
             "-t:CheckHarnessReferences",
         )
         self.assertEqual(
-            [item["Link"] for item in items["Compile"]], ["TestLanguage.cs"]
+            [item["Link"] for item in items["Compile"]],
+            ["TestLanguage.cs", "TestLog.cs", "TestChecks.cs"],
         )
         self.assertEqual(
             [item["Identity"] for item in items["Reference"]],
