@@ -14,11 +14,11 @@ sys.path[:0] = [str(TESTS / sub) for sub in ("Release", "InGame")]
 import logs
 import release
 
-SOURCES = ("InGame/TestChecks.cs", "InGame/TestLog.cs")
+SOURCES = ("InGame/TestChecks.cs", "InGame/TestLog.cs", "InGame/TestLogMark.cs")
 
 
 class SharedSource(unittest.TestCase):
-    def test_both_sources_are_pinned(self):
+    def test_reporting_sources_are_pinned(self):
         self.assertLessEqual(set(SOURCES), release.common_hashes().keys())
 
 
@@ -124,6 +124,30 @@ class Reporting(unittest.TestCase):
             "scenario=remove checks=0 failed=0 aborted: missing colony",
         ):
             self.assertIn("[DEMO] RESULT FAIL " + fields, self.lines)
+
+    def test_marks_count_only_new_repeats_across_stages_and_evictions(self):
+        self.assertIn("startup=10 new=0", self.lines)
+        self.assertIn("folded=3 entries=1 first=1 next=2", self.lines)
+        self.assertIn(
+            "[DEMO] RESULT FAIL scenario=repeats checks=1 failed=0 errors=3",
+            self.lines,
+        )
+        self.assertIn("evicted=0", self.lines)
+        self.assertIn("replacement=8 missing=(none)", self.lines)
+        self.assertIn("new=9 last=tag Kay last warnings=8", self.lines)
+
+    def test_warnings_and_separately_checked_intervals(self):
+        self.assertIn("repeated warning=1 errors=0", self.lines)
+        self.assertIn("outside=2 inside=3", self.lines)
+
+    def test_error_filtering_keeps_counts_and_samples_after_log_is_cleared(self):
+        self.assertIn("17 error(s) during run: old | old | other", self.lines)
+        self.assertIn("1 error(s) unexpected: other", self.lines)
+        self.assertIn("0 error(s) unexpected", self.lines)
+        self.assertIn(
+            "6 error(s) in sample: error 0 | error 1 | error 2 | error 3 | error 4",
+            self.lines,
+        )
 
     def test_plain_loader_has_no_game_error_total_or_batch(self):
         start = self.lines.index(

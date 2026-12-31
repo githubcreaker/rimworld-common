@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using RimWorldTests;
 using Verse;
 
@@ -11,8 +12,17 @@ namespace Verse
         internal static Mod[] ActiveModsInLoadOrder = { new("Ludeon.RimWorld"), new("Z.Last"), new("A.First") };
     }
 
+    internal enum LogMessageType { Message, Warning, Error }
+
+    // Value equality deliberately makes distinct entries with identical text compare equal.
+    internal sealed record LogMessage(LogMessageType type, string text)
+    {
+        internal int repeats = 1;
+    }
+
     internal static class Log
     {
+        internal static readonly List<LogMessage> Messages = new();
         internal static void Message(string text) => Console.WriteLine(text);
         internal static void Warning(string text) => Console.WriteLine("WARNING " + text);
     }
@@ -70,5 +80,60 @@ internal static class TestReportingProgram
         aborted.Finish("abort", false, "timeout");
         Log.Message(TestLog.Result(P, "single", true, " run=pair ticks=21 errors=0", "done"));
         TestLog.SkipScenario(P, "missing", "no expansion");
+        CheckLogMarks();
+    }
+
+    private static void CheckLogMarks()
+    {
+        var old = new LogMessage(LogMessageType.Error, "old") { repeats = 8 };
+        var folded = new LogMessage(LogMessageType.Error, "error\nstack") { repeats = 2 };
+        Log.Messages.AddRange([old, folded]);
+        var run = new TestLogMark();
+        Console.WriteLine($"startup={TestLogMark.FromStart.ErrorCount} new={run.ErrorCount}");
+
+        folded.repeats++;
+        var stage = TestLogMark.ForErrors();
+        folded.repeats += 2;
+        Log.Messages.Remove(old);
+        Console.WriteLine($"folded={run.ErrorCount} entries={run.Since().Count} first={run.ErrorsUntil(stage).Count} next={stage.ErrorCount}");
+        var checks = new TestChecks(P);
+        checks.Check(true, "ready");
+        checks.Finish("repeats", null, run.ErrorCount);
+
+        Log.Messages.Clear();
+        Console.WriteLine($"evicted={run.ErrorCount}");
+        Log.Messages.Add(new LogMessage(LogMessageType.Error, "old") { repeats = 8 });
+        Log.Messages.Add(new LogMessage(LogMessageType.Message, "tag McKay"));
+        var warning = new LogMessage(LogMessageType.Warning, "warning") { repeats = 7 };
+        Log.Messages.Add(warning);
+        Console.WriteLine($"replacement={run.ErrorCount} missing={run.Last("tag ", "Kay")}");
+        var second = new TestLogMark();
+        warning.repeats++;
+        Console.WriteLine($"repeated warning={second.Count(m => m.type == LogMessageType.Warning)} errors={second.ErrorCount}");
+        Log.Messages.Add(new LogMessage(LogMessageType.Message, "tag Kay first"));
+        Log.Messages.Add(new LogMessage(LogMessageType.Message, "tag Kay last"));
+        Log.Messages.Add(new LogMessage(LogMessageType.Error, "old") { repeats = 8 });
+        Log.Messages.Add(new LogMessage(LogMessageType.Error, "other\ndetails"));
+        Console.WriteLine($"new={second.ErrorCount} last={second.Last("tag ", "Kay")} warnings={run.Count(m => m.type == LogMessageType.Warning)}");
+        var errors = run.Errors();
+        Log.Messages.Clear();
+        Console.WriteLine(errors.Describe("during run"));
+        Console.WriteLine(errors.Where(m => m.text != "old").Describe("unexpected"));
+        Console.WriteLine(errors.Where(m => false).Describe("unexpected"));
+
+        // A separate check owns the middle interval. Its errors must not hide earlier or later ones.
+        var before = TestLogMark.ForErrors();
+        var shared = new LogMessage(LogMessageType.Error, "same");
+        Log.Messages.Add(shared);
+        var middle = TestLogMark.ForErrors();
+        shared.repeats += 3;
+        var after = TestLogMark.ForErrors();
+        Log.Messages.Clear();
+        Log.Messages.Add(new LogMessage(LogMessageType.Error, "later"));
+        Console.WriteLine($"outside={before.ErrorsUntil(middle).Count + after.ErrorCount} inside={middle.ErrorsUntil(after).Count}");
+
+        Log.Messages.Clear();
+        for (int i = 0; i < 6; i++) Log.Messages.Add(new LogMessage(LogMessageType.Error, "error " + i));
+        Console.WriteLine(TestLogMark.FromStart.Errors().Describe("in sample"));
     }
 }

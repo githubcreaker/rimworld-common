@@ -38,6 +38,7 @@ class Projects(unittest.TestCase):
             "InGame/TestWorldIdeos.cs",
             "InGame/TestLanguage.cs",
             "InGame/TestLog.cs",
+            "InGame/TestLogMark.cs",
             "InGame/TestChecks.cs",
             "Runner/examples.py",
         ):
@@ -128,6 +129,7 @@ class Projects(unittest.TestCase):
                     "TestBatch.cs",
                     "TestLanguage.cs",
                     "TestLog.cs",
+                    "TestLogMark.cs",
                     "TestChecks.cs",
                 )
             },

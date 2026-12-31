@@ -170,6 +170,30 @@ scenario in a pair.
 - For a scenario with its own totals, use `TestLog.Test` for individual
   checks and log the string from `TestLog.Result` with the extra fields.
 
+### Count game messages
+
+RimWorld keeps the last 1,000 entries and folds consecutive repeats into
+one entry, up to 99 occurrences. An older error can disappear as a new
+one arrives. Take a [log mark](TestLogMark.cs) before the action on the
+main thread so the game includes pending messages from other threads.
+
+- Use `var mark = new TestLogMark()` for all messages.
+  `mark.Count(predicate)` counts new occurrences, including repeats of an
+  entry already present. `mark.Since()` returns each changed entry once.
+  `mark.Last(prefix, text)` finds the last new entry starting with both.
+- Use `TestLogMark.ForErrors()` when you only need errors.
+  Pass `mark.ErrorCount` to `Finish` or use `mark.Errors()` to capture the
+  count and first lines together. Apply scenario exceptions to that
+  snapshot with `Where`. Its `Count` includes repeats and its `Lines` give
+  one sample per entry. `TestLogMark.FromStart` includes startup errors.
+- Keep the mark across a save and reload if they belong to one check.
+  For separate intervals, use `mark.ErrorsUntil(next)` and start the
+  next interval at the same mark. Start each scenario with a fresh mark.
+
+A mark can only see entries still present when you read the log.
+For long scenarios that need every error, keep a live listener. The
+runner also checks the complete player log independently.
+
 ### Build a harness
 
 [Harness.targets](Harness.targets) imports the [test project settings](../TestProject.targets).
@@ -189,8 +213,9 @@ on macOS.
 
 The import below links [TestWorldIdeos.cs](TestWorldIdeos.cs),
 [TestBatch.cs](TestBatch.cs), [TestLanguage.cs](TestLanguage.cs),
-[TestLog.cs](TestLog.cs) and [TestChecks.cs](TestChecks.cs).
-The pin covers the targets and all five sources. A loader that needs
+[TestLog.cs](TestLog.cs), [TestLogMark.cs](TestLogMark.cs) and
+[TestChecks.cs](TestChecks.cs).
+The pin covers the targets and all six sources. A loader that needs
 only the language checks can set `HarnessSources` to `TestLanguage.cs`
 before the import. For reporting too, set it to
 `TestLanguage.cs;TestLog.cs;TestChecks.cs`.

@@ -3,7 +3,7 @@
 
   <!-- A loader that runs without the mod can select just the helpers it needs. -->
   <PropertyGroup>
-    <HarnessSources Condition="'$(HarnessSources)' == ''">TestWorldIdeos.cs;TestBatch.cs;TestLanguage.cs;TestLog.cs;TestChecks.cs</HarnessSources>
+    <HarnessSources Condition="'$(HarnessSources)' == ''">TestWorldIdeos.cs;TestBatch.cs;TestLanguage.cs;TestLog.cs;TestLogMark.cs;TestChecks.cs</HarnessSources>
   </PropertyGroup>
   <ItemGroup>
     <_HarnessSource Include="$(HarnessSources)" />
