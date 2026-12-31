@@ -237,6 +237,9 @@ class Inventory(Steamless):
         )
         self.client = self.enterContext(mock.patch.object(workshop, "Steam"))
         self.steam = self.client.return_value.__enter__.return_value
+        self.running = self.enterContext(
+            mock.patch.object(workshop, "game_running", return_value=False)
+        )
         self.enterContext(
             mock.patch.object(workshop, "project", side_effect=AssertionError)
         )
@@ -303,18 +306,30 @@ class Inventory(Steamless):
         _, err = self.inventory(status=2)
         self.assertIn("Steam isn't running", err)
 
+    def test_a_running_game_stops_only_the_live_list_and_suggests_the_offline_one(self):
+        self.running.return_value = True
+        _, err = self.inventory(status=2)
+        self.assertIn("RimWorld is running", err)
+        self.assertIn("--offline", err)
+        self.assertNotIn("unsubscribed", err)
+        self.client.assert_not_called()
+        rows, _ = self.inventory("--offline")
+        self.assertEqual([row[0] for row in rows], ["111", "222"])
+
     def test_live_keeps_installation_and_update_state_without_a_steam_record(self):
         self.place.workshop_acf.unlink()
         self.steam.subscriptions.return_value = {
             "111": workshop.ITEM_INSTALLED | workshop.ITEM_NEEDS_UPDATE,
-            "222": workshop.ITEM_DOWNLOAD_PENDING,
+            "222": workshop.ITEM_INSTALLED | workshop.ITEM_DOWNLOAD_PENDING,
+            "333": workshop.ITEM_DOWNLOAD_PENDING,
         }
         rows, _ = self.inventory()
         self.assertEqual(rows[0][4:6], ["", ""])
         self.assertEqual(rows[0][6], workshop.folder_sum(self.workshop / "111"))
         self.assertEqual(rows[0][-1], "installed, update pending")
-        self.assertEqual(rows[1][6], "")
-        self.assertIn("not installed", rows[1][-1])
+        self.assertEqual(rows[1][-1], "installed, update pending")
+        self.assertEqual(rows[2][6], "")
+        self.assertIn("not installed", rows[2][-1])
 
     def test_no_subscriptions_is_a_header_only(self):
         self.steam.subscriptions.return_value = {}
@@ -353,6 +368,11 @@ class Inventory(Steamless):
             self.cached.replace("7654321", "bad"),
             ACF,
             '"AppWorkshop" { "appid" }',
+            # A marker with no value mustn't pass for an unsubscribed item.
+            (
+                '"AppWorkshop" { "appid" "294100" "WorkshopItemDetails"'
+                ' { "5" { "subscribedby" } "6" { "subscribedby" "42" } } }'
+            ),
         ):
             with self.subTest(text=text):
                 if text is None:
@@ -376,10 +396,12 @@ class Inventory(Steamless):
             self.workshop / "222/About/About.xml",
             about("Other.Mod", "", supported=["1.7"]),
         )
-        write(self.workshop / "222/About/Manifest.xml", "broken")
-        rows, _ = self.inventory("--offline")
-        self.assertEqual([row[3] for row in rows], ["2.3.4", ""])
-        self.assertEqual(rows[1][-1], "installed")
+        for other in ("broken", "<Package><version>9</version></Package>"):
+            with self.subTest(manifest=other):
+                write(self.workshop / "222/About/Manifest.xml", other)
+                rows, _ = self.inventory("--offline")
+                self.assertEqual([row[3] for row in rows], ["2.3.4", ""])
+                self.assertEqual(rows[1][-1], "installed")
 
     def test_broken_about_still_has_a_hash_and_fields_cannot_add_rows_or_columns(self):
         write(self.workshop / "111/About/About.xml", "broken")

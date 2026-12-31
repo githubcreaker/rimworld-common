@@ -454,11 +454,12 @@ tested versions alone.
 ### Workshop inventory
 
 Run either command in `rimworld-common` or through a mod's pinned launcher.
-No project settings are needed.
+No project settings are needed. Save the list outside your checkouts, so
+a commit can't publish it.
 
 ```bash
 python3 -I Tests/run.py workshop inventory
-python3 -I Tests/run.py workshop inventory --offline > workshop-inventory.tsv
+python3 -I Tests/run.py workshop inventory --offline > ~/workshop-inventory.tsv
 ```
 
 For the live list, sign in to Steam and close RimWorld. The command asks

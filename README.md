@@ -207,10 +207,11 @@ For a [Workshop inventory](Tests/Release/RELEASE.md#workshop-inventory),
 run the command from this checkout without `--repo`. Sign in to Steam
 and close RimWorld for the live list. Use `--offline` to read the local
 library's cached subscriptions, which can be stale or cover several accounts.
+Save the list outside your checkouts, so a commit can't publish it.
 
 ```bash
 python3 -I Tests/run.py workshop inventory
-python3 -I Tests/run.py workshop inventory --offline > workshop-inventory.tsv
+python3 -I Tests/run.py workshop inventory --offline > ~/workshop-inventory.tsv
 ```
 
 Use Python 3.14 or newer and Git. There are no Python packages to install.

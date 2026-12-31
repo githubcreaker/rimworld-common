@@ -728,6 +728,11 @@ def command_inventory(args):
     record = read_vdf(place.workshop_acf)
     if args.offline:
         states = cached_subscriptions(record, place.workshop_acf)
+    elif game_running():
+        raise Failure(
+            "RimWorld is running: quit it first for the live list, or use --offline to read the subscriptions"
+            " recorded in this library"
+        )
     else:
         with Steam(steam_library(place)) as steam:
             states = steam.subscriptions()
