@@ -112,10 +112,13 @@ class Reporting(unittest.TestCase):
             self.lines,
         )
 
-    def test_error_count_empty_checks_and_early_aborts(self):
+    def test_failed_checks_error_count_empty_checks_and_early_aborts(self):
         for fields in (
             "scenario=load checks=1 failed=0 errors=3",
             "scenario=load checks=1 failed=0 errors=0 aborted: interrupted",
+            # A failed check decides the verdict by itself.
+            "scenario=wrong checks=2 failed=1 errors=0",
+            "scenario=wrong checks=2 failed=1",
             "scenario=empty checks=0 failed=0 errors=0 no checks ran",
             "checks=0 failed=0 errors=1 aborted: missing save",
             "scenario=remove checks=0 failed=0 aborted: missing colony",

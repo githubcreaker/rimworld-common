@@ -38,6 +38,11 @@ internal static class TestReportingProgram
         next.Finish("load", null, 0, BatchId);
         next.Finish("load", null, 3);
         next.Finish("load", "interrupted", 0);
+        var wrong = new TestChecks(P);
+        wrong.Check(true, "ready");
+        wrong.Check(false, "broken");
+        wrong.Finish("wrong", null, 0);
+        wrong.Finish("wrong", null);
         new TestChecks(P).Finish("empty", null, 0);
         Log.Message(TestChecks.Abort(P, null, "missing save", 1));
         Log.Message(TestChecks.Abort(P, "remove", "missing colony"));
