@@ -12,6 +12,7 @@ import shlex
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import typing
 import unittest
@@ -222,8 +223,225 @@ class Records(unittest.TestCase):
     def test_utc_time(self):
         self.assertEqual(workshop.utc_time("0"), "1970-01-01 00:00")
         self.assertEqual(workshop.utc_time("1765990500"), "2025-12-17 16:55")
-        for nothing in ("", None, "-1", "12a"):
+        for nothing in ("", None, "-1", "12a", "9" * 30, "9" * 5000):
             self.assertEqual(workshop.utc_time(nothing), "")
+
+
+class Inventory(Steamless):
+    HEADER = "workshop_id\tname\tpackage_id\tversion\tsteam_version\tupdated_utc\tsha256\tstatus"
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            mock.patch.object(workshop, "places", return_value=self.place)
+        )
+        self.client = self.enterContext(mock.patch.object(workshop, "Steam"))
+        self.steam = self.client.return_value.__enter__.return_value
+        self.enterContext(
+            mock.patch.object(workshop, "project", side_effect=AssertionError)
+        )
+        self.cached = ACF.replace(
+            '"latest_manifest"', '"subscribedby" "7654321" "latest_manifest"'
+        )
+        write(self.place.workshop_acf, self.cached)
+
+    def inventory(self, *options, status=0):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            result, out = self.output(workshop.main, ["inventory", *options])
+        self.assertEqual(result, status, err.getvalue())
+        if not status:
+            self.assertEqual(err.getvalue(), "")
+        self.assertNotIn("7654321", out)
+        if status == 2:
+            self.assertEqual(out, "")
+            return [], err.getvalue()
+        header, *rows = out.splitlines()
+        self.assertEqual(header, self.HEADER)
+        fields = [row.split("\t") for row in rows]
+        for row in fields:
+            self.assertEqual(len(row), 8)
+        return fields, err.getvalue()
+
+    def test_live_uses_subscriptions_instead_of_folders_cached_items_or_test_groups(
+        self,
+    ):
+        write(self.workshop / "9/About/About.xml", about("Some.Mod", "1.2.3"))
+        write(
+            self.workshop / "111/About/Manifest.xml",
+            "<Manifest><version>wrong</version></Manifest>",
+        )
+        self.steam.subscriptions.return_value = {
+            "111": workshop.ITEM_INSTALLED,
+            "444": workshop.ITEM_INSTALLED,
+            "9": workshop.ITEM_INSTALLED,
+            "222": workshop.ITEM_DOWNLOADING,
+        }
+        rows, _ = self.inventory()
+        self.assertEqual([row[0] for row in rows], ["9", "111", "222", "444"])
+        self.assertEqual(
+            rows[0][1:6], ["Some.Mod by name", "Some.Mod", "1.2.3", "", ""]
+        )
+        self.assertEqual(
+            rows[1],
+            [
+                "111",
+                "Some.Mod by name",
+                "Some.Mod",
+                "1.0",
+                "42",
+                "2025-12-17T16:55:00Z",
+                workshop.folder_sum(self.workshop / "111"),
+                "installed, update pending",
+            ],
+        )
+        self.assertEqual(rows[2][1:], [""] * 6 + ["not installed, downloading"])
+        self.assertEqual(rows[3][1:], [""] * 6 + ["missing folder"])
+        self.assertEqual(self.steam.method_calls, [mock.call.subscriptions()])
+
+    def test_live_does_not_fall_back_to_the_cache_on_error(self):
+        self.client.return_value.__enter__.side_effect = Failure("Steam isn't running")
+        _, err = self.inventory(status=2)
+        self.assertIn("Steam isn't running", err)
+
+    def test_live_keeps_installation_and_update_state_without_a_steam_record(self):
+        self.place.workshop_acf.unlink()
+        self.steam.subscriptions.return_value = {
+            "111": workshop.ITEM_INSTALLED | workshop.ITEM_NEEDS_UPDATE,
+            "222": workshop.ITEM_DOWNLOAD_PENDING,
+        }
+        rows, _ = self.inventory()
+        self.assertEqual(rows[0][4:6], ["", ""])
+        self.assertEqual(rows[0][6], workshop.folder_sum(self.workshop / "111"))
+        self.assertEqual(rows[0][-1], "installed, update pending")
+        self.assertEqual(rows[1][6], "")
+        self.assertIn("not installed", rows[1][-1])
+
+    def test_no_subscriptions_is_a_header_only(self):
+        self.steam.subscriptions.return_value = {}
+        self.assertEqual(self.inventory(), ([], ""))
+        write(
+            self.place.workshop_acf,
+            '"AppWorkshop" { "appid" "294100" "WorkshopItemDetails" {} }',
+        )
+        self.assertEqual(self.inventory("--offline"), ([], ""))
+
+    def test_offline_uses_markers_and_keeps_pending_subscriptions(self):
+        extra = """
+        "5" { "subscribedby" "42" }
+        "6" { "subscribedby" "0" }
+        "7" { "manifest" "7" }
+        """
+        write(
+            self.place.workshop_acf,
+            self.cached.replace(
+                '"WorkshopItemDetails"\n\t{', '"WorkshopItemDetails"\n\t{' + extra
+            ),
+        )
+        rows, _ = self.inventory("--offline")
+        self.client.assert_not_called()
+        self.assertEqual([row[0] for row in rows], ["5", "111", "222"])
+        self.assertEqual(rows[0][-1], "not installed")
+        self.assertEqual(rows[2][3:6], ["2.0", "7", ""])
+
+    def test_bad_cache_cannot_pass_for_an_empty_inventory(self):
+        for text in (
+            None,
+            "garbage",
+            self.cached.rstrip()[:-1],
+            self.cached.replace("294100", "111"),
+            self.cached.replace('"111"', '"../outside"'),
+            self.cached.replace("7654321", "bad"),
+            ACF,
+            '"AppWorkshop" { "appid" }',
+        ):
+            with self.subTest(text=text):
+                if text is None:
+                    self.place.workshop_acf.unlink()
+                else:
+                    write(self.place.workshop_acf, text)
+                _, err = self.inventory("--offline", status=2)
+                self.assertIn("appworkshop_294100.acf", err)
+        self.client.assert_not_called()
+
+    def test_missing_version_uses_manifest_but_never_the_supported_game_version(self):
+        write(
+            self.workshop / "111/About/About.xml",
+            about("Some.Mod", " ", supported=["1.7"]),
+        )
+        write(
+            self.workshop / "111/About/Manifest.xml",
+            "<Manifest><version>2.3.4</version></Manifest>",
+        )
+        write(
+            self.workshop / "222/About/About.xml",
+            about("Other.Mod", "", supported=["1.7"]),
+        )
+        write(self.workshop / "222/About/Manifest.xml", "broken")
+        rows, _ = self.inventory("--offline")
+        self.assertEqual([row[3] for row in rows], ["2.3.4", ""])
+        self.assertEqual(rows[1][-1], "installed")
+
+    def test_broken_about_still_has_a_hash_and_fields_cannot_add_rows_or_columns(self):
+        write(self.workshop / "111/About/About.xml", "broken")
+        write(self.workshop / "222/About/About.xml", about("Mód\t B", "2\n beta"))
+        write(self.place.workshop_acf, self.cached.replace("1765990500", "9" * 100))
+        rows, _ = self.inventory("--offline")
+        self.assertEqual(rows[0][1:6], ["", "", "", "42", ""])
+        self.assertEqual(rows[0][6], workshop.folder_sum(self.workshop / "111"))
+        self.assertIn("invalid About.xml", rows[0][-1])
+        self.assertEqual(rows[1][1:4], ["Mód B by name", "Mód B", "2 beta"])
+
+    def test_hash_errors_are_reported_without_losing_the_next_item(self):
+        folder = self.workshop / "111"
+        original = workshop.folder_sum(folder)
+        link = folder / "dangling"
+        link.symlink_to(folder / "missing")
+        rows, err = self.inventory("--offline", status=1)
+        self.assertIn("111", err)
+        self.assertIn("hash failed", rows[0][-1])
+        self.assertEqual(rows[0][6], "")
+        self.assertEqual(rows[1][6], workshop.folder_sum(self.workshop / "222"))
+        self.assertEqual(workshop.folder_sum(folder), original)
+
+    def test_an_unreadable_subfolder_cannot_silently_give_a_partial_hash(self):
+        folder = self.workshop / "111"
+        blocked = folder / "private"
+        write(blocked / "Defs.xml", "unreadable")
+        scan = os.scandir
+
+        def restricted(path):
+            if path == str(blocked):
+                raise PermissionError("private folder")
+            return scan(path)
+
+        with mock.patch.object(os, "scandir", restricted):
+            rows, err = self.inventory("--offline", status=1)
+        self.assertIn("private folder", err)
+        self.assertEqual(rows[0][6], "")
+        self.assertEqual(rows[1][6], workshop.folder_sum(self.workshop / "222"))
+
+    def test_command_works_from_a_directory_without_a_mod_and_honors_workshop_dir(self):
+        command = [sys.executable, "-IB", str(HERE.parent / "run.py"), "workshop"]
+
+        def invoke(*args):
+            return subprocess.run(
+                [*command, *args],
+                cwd=self.dir,
+                text=True,
+                capture_output=True,
+                timeout=20,
+                check=False,
+                env=dict(os.environ, WORKSHOP_DIR=str(self.workshop)),
+            )
+
+        result = invoke("inventory", "--offline")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[0], self.HEADER)
+        self.assertIn(workshop.folder_sum(self.workshop / "111"), result.stdout)
+        self.assertIn("inventory", invoke("--help").stdout)
+        result = invoke("status")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("release.toml", result.stderr)
 
 
 class FolderSum(unittest.TestCase):
@@ -2713,6 +2931,74 @@ class SteamStartup(unittest.TestCase):
             )
         self.lib.SteamAPI_Shutdown.assert_called_once_with()
 
+    def test_read_all_subscriptions_including_disabled_and_64_bit_ids(self):
+        count = self.lib.SteamAPI_ISteamUGC_GetNumSubscribedItems
+        read = self.lib.SteamAPI_ISteamUGC_GetSubscribedItems
+        count.return_value = 2
+        large = 2**53 + 7
+
+        def fill(ugc, ids, capacity, include_disabled):
+            self.assertEqual(
+                (ugc, capacity, include_disabled), (self.steam.ugc, 2, True)
+            )
+            ids[:] = [large, 9]
+            return 2
+
+        read.side_effect = fill
+        self.lib.SteamAPI_ISteamUGC_GetItemState.side_effect = [5, 1]
+        with self.steam as steam:
+            self.assertEqual(steam.subscriptions(), {str(large): 5, "9": 1})
+            count.assert_called_with(steam.ugc, True)
+            self.assertEqual(count.argtypes, [ctypes.c_void_p, ctypes.c_bool])
+            self.assertEqual(
+                read.argtypes,
+                [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint64),
+                    ctypes.c_uint32,
+                    ctypes.c_bool,
+                ],
+            )
+        self.lib.SteamAPI_ISteamUGC_SubscribeItem.assert_not_called()
+        self.lib.SteamAPI_ISteamUGC_UnsubscribeItem.assert_not_called()
+        self.lib.SteamAPI_ISteamUGC_DownloadItem.assert_not_called()
+        self.lib.SteamAPI_Shutdown.assert_called_once_with()
+
+    def test_subscription_count_can_change_between_calls(self):
+        count = self.lib.SteamAPI_ISteamUGC_GetNumSubscribedItems
+        read = self.lib.SteamAPI_ISteamUGC_GetSubscribedItems
+        count.side_effect = [0, 1, 2, 2, 2]
+
+        def fill(ugc, ids, size, include_disabled):
+            ids[:] = [11, 12][:size]
+            return size
+
+        read.side_effect = fill
+        self.lib.SteamAPI_ISteamUGC_GetItemState.return_value = 1
+        with self.steam as steam:
+            self.assertEqual(steam.subscriptions(), {})
+            read.assert_not_called()
+            self.assertEqual(steam.subscriptions(), {"11": 1, "12": 1})
+        self.assertEqual(read.call_count, 2)
+
+    def test_short_duplicate_or_invalid_subscription_lists_fail_cleanly(self):
+        self.lib.SteamAPI_ISteamUGC_GetNumSubscribedItems.return_value = 2
+        read = self.lib.SteamAPI_ISteamUGC_GetSubscribedItems
+        with self.steam as steam:
+            for items in ([4], [4, 4], [4, 0]):
+
+                def fill(ugc, ids, size, include_disabled, values=items):
+                    ids[: len(values)] = values
+                    return len(values)
+
+                read.side_effect = fill
+                with (
+                    self.subTest(items=items),
+                    self.assertRaisesRegex(Failure, "incomplete subscription"),
+                ):
+                    steam.subscriptions()
+            self.lib.SteamAPI_ISteamUGC_GetItemState.assert_not_called()
+
     def test_missing_interface_shuts_down_a_partly_initialized_client(self):
         for version in range(9, 16):
             delattr(self.lib, f"SteamAPI_SteamUtils_v{version:03d}")
@@ -3244,6 +3530,7 @@ class CommandLine(unittest.TestCase):
     def test_the_documented_commands(self):
         doc = workshop.__doc__ or ""
         for command in (
+            "inventory",
             "status",
             "add",
             "remove",

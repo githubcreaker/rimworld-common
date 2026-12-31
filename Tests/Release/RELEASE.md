@@ -447,9 +447,54 @@ with `changed during the run` blocks qualification and verification.
 
 ## workshop.py
 
-The Workshop client manages compatibility groups and their recorded versions.
-Start with the read-only status command. The other commands below can change
-Steam subscriptions. They need the Steam client running and RimWorld closed.
+Use `inventory` to list all subscriptions and `status` to check the items
+used by one mod's tests. Both commands leave subscriptions, settings and
+tested versions alone.
+
+### Workshop inventory
+
+Run either command in `rimworld-common` or through a mod's pinned launcher.
+No project settings are needed.
+
+```bash
+python3 -I Tests/run.py workshop inventory
+python3 -I Tests/run.py workshop inventory --offline > workshop-inventory.tsv
+```
+
+For the live list, sign in to Steam and close RimWorld. The command asks
+Steam for the current account's RimWorld subscriptions, including locally
+disabled items and items awaiting download. Steam may briefly show the
+game as running. The command doesn't request any downloads.
+
+`--offline` skips the client. It lists items with a positive `subscribedby`
+entry in the library's `appworkshop_294100.acf`. This snapshot may be out of
+date or include other accounts. A leftover folder alone never counts as
+a subscription. Set `WORKSHOP_DIR` to the library's `workshop/content/294100`
+folder to select another library.
+
+The output is a tab-separated table sorted by numeric `workshop_id`.
+Items with the same `package_id` keep separate rows. Unknown fields stay
+blank.
+
+- `name`, `package_id` and `version` come from `About/About.xml`. When
+  `modVersion` is missing, the command tries `About/Manifest.xml`'s
+  `version`. Many authors leave both blank.
+- `steam_version` is the installed Steam manifest ID. `updated_utc` is
+  when the author published that version, according to Steam's local
+  record. A pending update leaves both fields at the installed version.
+- `sha256` covers the installed files using the same rules as
+  `workshop sum`. It excludes `.DS_Store` and `About/PublishedFileId.txt`.
+- `status` reports installation, missing files, invalid metadata and pending
+  updates. If hashing fails, the command leaves the hash blank, reports
+  the error on standard error and continues with the next item.
+
+The command returns 0 on success, 1 for a hash failure and 2 if it
+can't read the subscription list.
+
+### Compatibility groups and subscriptions
+
+Start with the read-only `status` command. The other commands below can
+change Steam subscriptions. They need Steam running and RimWorld closed.
 
 ```bash
 python3 -I Tests/run.py workshop status

@@ -1880,24 +1880,29 @@ def folder_inventory(folder):
     return inventory_text(folder_files(folder))
 
 
-def folder_sum(folder):
+def folder_sum(folder, *, strict=False):
     """A mod folder's SHA-256: of a list of its files, each with its own SHA-256, in the order of their paths, as
     `find -L . -type f | sort | xargs shasum -a 256 | shasum -a 256` gives it. Links are followed, as the copies a
     runner makes follow them. About/PublishedFileId.txt, which the copies leave out, and the .DS_Store files Finder adds
-    don't count."""
+    don't count. In strict mode, report an unreadable directory or file instead of hashing a partial listing."""
+
+    def failed(error):
+        if strict:
+            raise error
+
     folder = os.fspath(folder)
     paths = []
-    for top, _, names in os.walk(folder, followlinks=True):
+    for top, _, names in os.walk(folder, onerror=failed, followlinks=True):
         for name in names:
             full = os.path.join(top, name)
             path = "./" + os.path.relpath(full, folder).replace(os.sep, "/")
-            if (
-                name == ".DS_Store"
-                or path == "./About/PublishedFileId.txt"
-                or not os.path.isfile(full)
-            ):
+            if name == ".DS_Store" or path == "./About/PublishedFileId.txt":
                 continue
-            paths.append((os.fsencode(path), full))
+            try:
+                if stat.S_ISREG(os.stat(full).st_mode):
+                    paths.append((os.fsencode(path), full))
+            except OSError as e:
+                failed(e)
     listing = hashlib.sha256()
     for encoded, full in sorted(paths):
         digest = hashlib.sha256()

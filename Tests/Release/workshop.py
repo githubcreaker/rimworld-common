@@ -5,6 +5,7 @@ settings are release.toml's tests.groups, tests.base_mods and tests.tested_mods,
 
 From the repository root, with Python 3.14 or later and nothing to install:
 
+    python3 -I Tests/run.py workshop inventory [--offline]
     python3 -I Tests/run.py workshop status [--mod DIR ...] [--base DIR ...] [--groups]
     python3 -I Tests/run.py workshop add ITEM --group NAME [--config NAME ...]
     python3 -I Tests/run.py workshop remove ITEM [--group NAME] [--keep-subscribed]
@@ -18,6 +19,9 @@ and, for a test runner:
     python3 -I Tests/run.py workshop differ FILE
     python3 -I Tests/run.py workshop sum DIR
     python3 -I Tests/run.py workshop game
+
+inventory lists all RimWorld subscriptions of the signed-in Steam account as TSV. It works without a mod checkout.
+With --offline it reads the subscriptions recorded in the local Steam library instead.
 
 status compares the game, base mods, scenario mods and every group's mods with the versions last tested.
 With --mod or --base it checks the game and the specified folders. Add --groups to include the configured mods too.
@@ -149,6 +153,8 @@ def parse_vdf(text):
         elif token.group(2) == "}":
             if len(stack) == 1:
                 raise ValueError("a } with no block to close")
+            if key is not None:
+                raise ValueError("a key with no value")
             stack.pop()
             key = None
         else:
@@ -162,6 +168,8 @@ def parse_vdf(text):
             else:
                 stack[-1][key] = value
                 key = None
+    if len(stack) != 1 or key is not None:
+        raise ValueError("an incomplete Steam record")
     return root
 
 
@@ -207,24 +215,30 @@ def item_record(record, item):
     )
 
 
-def utc_time(seconds):
-    """A time in seconds since 1970 as YYYY-MM-DD HH:MM in UTC; empty for anything else."""
+def utc_time(seconds, fmt="%Y-%m-%d %H:%M"):
+    """Format a time in seconds since 1970 in UTC. Leave unknown or out-of-range times blank."""
     if not seconds or not re.fullmatch(r"[0-9]+", seconds):
         return ""
-    return datetime.datetime.fromtimestamp(int(seconds), datetime.UTC).strftime(
-        "%Y-%m-%d %H:%M"
-    )
+    try:
+        return datetime.datetime.fromtimestamp(int(seconds), datetime.UTC).strftime(fmt)
+    except (OSError, OverflowError, ValueError):  # fmt: skip
+        return ""
 
 
 # ----- The lines of the lists
 
 
-def about(folder):
-    """A mod's About.xml, or None where it is missing or isn't a mod's."""
+def metadata(folder, filename):
+    """An XML document from the mod's About folder, or None if it can't be read."""
     try:
-        root = release.parse_xml((Path(folder) / "About/About.xml").read_bytes())
+        return release.parse_xml((Path(folder) / "About" / filename).read_bytes())
     except OSError:
         return None
+
+
+def about(folder):
+    """A mod's About.xml, or None where it is missing or isn't a mod's."""
+    root = metadata(folder, "About.xml")
     return root if root is not None and root.tag == "ModMetaData" else None
 
 
@@ -635,6 +649,99 @@ def shared_package_ids(listed, place):
 def both(items):
     """Items named in a sentence, as "1, 2 and 3"."""
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def cached_subscriptions(record, path):
+    """Items Steam marked as subscribed in this library, possibly by more than one account."""
+    app = table(record, "AppWorkshop")
+    if value(app, "appid") != str(APP_ID) or not isinstance(
+        app.get("WorkshopItemDetails"), dict
+    ):
+        raise Failure(
+            f"Can't read RimWorld subscription details from {path}. Try a live inventory."
+        )
+    details = table(app, "WorkshopItemDetails")
+    installed = table(app, "WorkshopItemsInstalled")
+    states = {}
+    for item, row in details.items():
+        if not isinstance(row, dict) or not release.is_workshop_id(item):
+            raise Failure(f"Invalid Workshop item in {path}")
+        account = row.get("subscribedby", "0")
+        if account == "0":
+            continue
+        if not isinstance(account, str) or not re.fullmatch(r"[1-9][0-9]*", account):
+            raise Failure(
+                f"Invalid subscription marker in {path}. Try a live inventory."
+            )
+        states[item] = ITEM_INSTALLED if item in installed else 0
+    if details and not any("subscribedby" in row for row in details.values()):
+        raise Failure(f"No subscription markers in {path}. Try a live inventory.")
+    return states
+
+
+def inventory_row(place, record, item, state):
+    """Keep one row per subscription even when Steam hasn't installed it or its files are incomplete."""
+    folder = place.workshop / item
+    info = item_record(record, item) if state & ITEM_INSTALLED else ItemRecord()
+    name = package = version = digest = ""
+    error = None
+    if not state & ITEM_INSTALLED:
+        status = "not installed"
+    elif not folder.is_dir():
+        status = "missing folder"
+    else:
+        root = about(folder)
+        name = text_of(root, "name")
+        package = text_of(root, "packageId")
+        version = text_of(root, "modVersion").strip()
+        if not version:
+            manifest = metadata(folder, "Manifest.xml")
+            if manifest is not None and manifest.tag == "Manifest":
+                version = text_of(manifest, "version")
+        status = "installed" if package.strip() else "missing or invalid About.xml"
+        try:
+            digest = folder_sum(folder, strict=True)
+        except OSError as e:
+            error = f"Can't hash Workshop item {item}: {e}"
+            status = "hash failed"
+    if state & ITEM_DOWNLOADING:
+        status += ", downloading"
+    elif state & (ITEM_NEEDS_UPDATE | ITEM_DOWNLOAD_PENDING) or (
+        info.latest and info.manifest and info.latest != info.manifest
+    ):
+        status += ", update pending"
+    updated = utc_time(info.published, "%Y-%m-%dT%H:%M:%SZ")
+    return (
+        item,
+        name,
+        package,
+        version,
+        info.manifest or "",
+        updated,
+        digest,
+        status,
+    ), error
+
+
+def command_inventory(args):
+    place = places()
+    record = read_vdf(place.workshop_acf)
+    if args.offline:
+        states = cached_subscriptions(record, place.workshop_acf)
+    else:
+        with Steam(steam_library(place)) as steam:
+            states = steam.subscriptions()
+    failed = False
+    say(
+        "workshop_id\tname\tpackage_id\tversion\tsteam_version\tupdated_utc\tsha256\tstatus"
+    )
+    for item in sorted(states, key=int):
+        row, error = inventory_row(place, record, item, states[item])
+        if error:
+            print(error, file=sys.stderr)
+            failed = True
+        say("\t".join(" ".join(field.split()) for field in row))
+    return 1 if failed else 0
 
 
 def command_status(args):
@@ -1247,6 +1354,9 @@ class Steam:
             ("SteamAPI_RunCallbacks", None, []),
             ("SteamAPI_ISteamUGC_SubscribeItem", ctypes.c_uint64, [p, item]),
             ("SteamAPI_ISteamUGC_UnsubscribeItem", ctypes.c_uint64, [p, item]),
+            ("SteamAPI_ISteamUGC_GetNumSubscribedItems", ctypes.c_uint32, [p, ctypes.c_bool]),
+            ("SteamAPI_ISteamUGC_GetSubscribedItems", ctypes.c_uint32,
+             [p, ctypes.POINTER(item), ctypes.c_uint32, ctypes.c_bool]),
             ("SteamAPI_ISteamUGC_GetItemState", ctypes.c_uint32, [p, item]),
             ("SteamAPI_ISteamUGC_DownloadItem", ctypes.c_bool, [p, item, ctypes.c_bool]),
             ("SteamAPI_ISteamUGC_GetItemDownloadInfo", ctypes.c_bool,
@@ -1303,6 +1413,23 @@ class Steam:
 
     def state(self, item):
         return self.api.SteamAPI_ISteamUGC_GetItemState(self.ugc, int(item))
+
+    def subscriptions(self):
+        """Read every subscription, including locally disabled items. Retry if the list changed during the read."""
+        count = self.api.SteamAPI_ISteamUGC_GetNumSubscribedItems
+        read = self.api.SteamAPI_ISteamUGC_GetSubscribedItems
+        for _ in range(2):
+            size = count(self.ugc, True)
+            if not size:
+                return {}
+            ids = (ctypes.c_uint64 * size)()
+            if read(self.ugc, ids, size, True) != size or count(self.ugc, True) != size:
+                continue
+            if 0 not in ids and len(set(ids)) == size:
+                return {str(item): self.state(item) for item in ids}
+        raise Failure(
+            "Steam returned an incomplete subscription list. Try the inventory again."
+        )
 
     def folder(self, item):
         """The folder Steam installed an item in, or None."""
@@ -2369,6 +2496,17 @@ def command_remove(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    inventory = commands.add_parser(
+        "inventory",
+        help="list every RimWorld Workshop subscription, including items outside the test groups",
+        description="Print a TSV of subscriptions, installed versions, UTC update times and SHA-256 hashes. "
+        "Sign in to Steam and close RimWorld for a live inventory.",
+    )
+    inventory.add_argument(
+        "--offline",
+        action="store_true",
+        help="use this library's cached subscription markers, which may be stale or include other accounts",
+    )
     for name in ("status", "list"):
         command = commands.add_parser(name)
         command.add_argument(
@@ -2438,6 +2576,7 @@ def main(argv=None):
         # SIGTERM and SIGHUP stop it as Ctrl-C does, putting back what it changed.
         with bootstrap.stopping():
             return {
+                "inventory": command_inventory,
                 "status": command_status,
                 "list": command_list,
                 "add": command_add,
@@ -2450,7 +2589,10 @@ def main(argv=None):
                 "game": command_game,
             }[args.command](args)
     except Failure as e:
-        say(f"FAILED: {e}")
+        if args.command == "inventory":
+            print(f"FAILED: {e}", file=sys.stderr)
+        else:
+            say(f"FAILED: {e}")
         return 2
     except KeyboardInterrupt as e:
         with contextlib.suppress(OSError):  # The terminal may have closed.

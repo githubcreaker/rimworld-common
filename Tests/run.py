@@ -79,7 +79,12 @@ def dispatch(parser, args):
         print(release.fingerprint(), end="")
         return 0
     os.chdir(args.repo or Path.cwd())
-    if args.command != "release" and not Path(release.SETTINGS).is_file():
+    # The subscription inventory belongs to the Steam account, independent of a mod's test plan.
+    standalone = args.command == "release" or (
+        args.command == "workshop"
+        and args.args[:1] in (["inventory"], ["--help"], ["-h"])
+    )
+    if not standalone and not Path(release.SETTINGS).is_file():
         parser.error(
             f"no {release.SETTINGS} in {Path.cwd()}. Give --repo with a mod root"
         )

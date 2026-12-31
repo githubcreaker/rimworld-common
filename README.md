@@ -203,6 +203,16 @@ python3 -I Tests/run.py --repo ../rimworld-old-wounds workshop status
 python3 -I Tests/run.py --repo ../rimworld-same-room-lovin game --plan removal-load
 ```
 
+For a [Workshop inventory](Tests/Release/RELEASE.md#workshop-inventory),
+run the command from this checkout without `--repo`. Sign in to Steam
+and close RimWorld for the live list. Use `--offline` to read the local
+library's cached subscriptions, which can be stale or cover several accounts.
+
+```bash
+python3 -I Tests/run.py workshop inventory
+python3 -I Tests/run.py workshop inventory --offline > workshop-inventory.tsv
+```
+
 Use Python 3.14 or newer and Git. There are no Python packages to install.
 Builds need the mod's .NET SDK, game assemblies and any dependencies such as
 Harmony. The runner targets the macOS layout of RimWorld 1.7.5031 and later.
@@ -226,6 +236,7 @@ python3 -I Tests/run.py game --help
 | `xml [paths...]` | Checks the working tree, including test mods, translations, versions and optional publication metadata. See [XML rules](Tests/Release/XML.md). |
 | `vale [paths...]` | Runs the [required prose checks](#check-the-prose) with the mod's Vale settings. Use `--only python` for an informational review. |
 | `test-vale` | Tests the mod's rules with the shared fixtures, then runs any additional tests in the mod's `.vale/tests/`. |
+| `workshop inventory [--offline]` | Lists all RimWorld subscriptions, installed versions, UTC update times and SHA-256 hashes as TSV. |
 | `workshop status` | Compares installed game and Workshop files with the last successful test record. Reports missing items, changes and duplicate package IDs. |
 | `game --plan [scenarios...]` | Shows launch order, prerequisites, DLCs and active mods. Use `--plan-json` for the process count and scenario pairs. |
 | `game [scenarios...]` | Builds, stages and launches the game. Eligible pairs share a process by default (`--batch`). Use `--standalone` for a fresh process per scenario or `--limit N` to cap starts, including fallbacks. Use `--config` to select configurations and `--with-mod` to add folders in load order. See [runner inputs and safety](Tests/InGame/README.md). |
