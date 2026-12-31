@@ -11,9 +11,7 @@ from pathlib import Path
 import release
 import workshop
 import xmlcheck
-from release import Failure
-
-DLCS = ("Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey")
+from release import DLCS, Failure
 
 
 def require(condition, message):

@@ -45,12 +45,6 @@ jobs:
         run: python3 -I rimworld-common/Tests/run.py --repo mod xml
       - name: Validate the game profile
         run: python3 -I rimworld-common/Tests/run.py --repo mod validate
-      - name: Ensure xmllint is available
-        run: |-
-          if ! command -v xmllint >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libxml2-utils
-          fi
       - name: Test the mod scenarios
         run: python3 -I -m unittest discover -s mod/Tests/Runner
   build:

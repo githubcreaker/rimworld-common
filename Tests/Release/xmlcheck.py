@@ -32,6 +32,7 @@ import subprocess
 import sys
 import xml.parsers.expat
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 
 PREVIEW = "About/Preview.png"
@@ -270,6 +271,16 @@ BOMS = (
     (codecs.BOM_UTF16_LE, "UTF-16"),
     (codecs.BOM_UTF16_BE, "UTF-16"),
 )
+
+
+@dataclass(frozen=True)
+class Metadata:
+    """Reviewed values for the published mod, independent of any test fixtures."""
+
+    name: str
+    repository: str
+    manifest_uri: str | None = None
+    preview_ratio: tuple[int, int] | None = None
 
 
 class Node:
@@ -546,7 +557,7 @@ def png_data_problem(chunks, passes):
     return None
 
 
-def png_problem(path, *, preview):
+def png_problem(path, *, preview, ratio=None, report=None):
     """Check the PNG container and its filtered pixel rows."""
     if preview and (size := path.stat().st_size) >= PREVIEW_LIMIT:
         return f"the Workshop preview is {size:,} bytes and must be smaller than 1 MiB ({PREVIEW_LIMIT:,} bytes)"
@@ -593,9 +604,20 @@ def png_problem(path, *, preview):
                 return "PNG must end with an empty IEND chunk"
             if not chunks:
                 return "PNG has no IDAT image data"
-            return png_data_problem(
+            problem = png_data_problem(
                 chunks, png_passes(width, height, depth, color, interlace)
             )
+            if problem or not ratio:
+                return problem
+            x, y = ratio
+            actual = f"{width} x {height}, {len(data)} bytes"
+            if width * y != height * x:
+                return f"expected a {x}:{y} Workshop preview, found {actual}"
+            if report:
+                report(
+                    f"PASSED Preview.png has {x}:{y} dimensions and is smaller than 1 MiB ({actual})"
+                )
+            return None
         offset = end + 4
     return "PNG is truncated or missing its IEND chunk"
 
@@ -672,14 +694,16 @@ class Checker:
                 f"<{node.tag}> is {size:,} UTF-8 bytes, over the Workshop description limit of {DESCRIPTION_MAX:,} bytes",
             )
 
-    def images(self, root, about, icon, inside, loads, approved):
+    def images(self, root, about, icon, inside, loads, approved, ratio, report):
         """Check only files in this mod. A texture key never falls back to About/ModIcon.png."""
         prefix = about[: -len("About/About.xml")]
         images = set()
         for relative in (PREVIEW, MOD_ICON):
             if relative in inside:
                 images.add(relative)
-            elif approved is not None and relative in approved:
+            elif (approved is not None and relative in approved) or (
+                relative == PREVIEW and ratio
+            ):
                 self.add(
                     prefix + relative,
                     1,
@@ -721,13 +745,50 @@ class Checker:
                 if path.is_symlink() or not path.is_file():
                     problem = "the image must be a regular file in this mod"
                 elif path.suffix.lower() == ".png":
-                    problem = png_problem(path, preview=relative == PREVIEW)
+                    problem = png_problem(
+                        path,
+                        preview=relative == PREVIEW,
+                        ratio=ratio if relative == PREVIEW else None,
+                        report=report,
+                    )
                 else:
                     continue
             except OSError as exc:
                 problem = f"cannot read the image: {exc.strerror}"
             if problem:
                 self.add(name, 1, problem, also=related)
+
+    def expected_text(self, path, root, tag, expected):
+        node = root.find(tag)
+        if node is None or node.children or node.raw != expected:
+            self.add(
+                path,
+                node.line if node else root.line,
+                f"expected <{tag}> to be {expected!r}",
+            )
+
+    def publication(self, prefix, about, parsed, metadata):
+        if about in parsed:
+            root = parsed[about]
+            self.expected_text(about, root, "name", metadata.name)
+            self.expected_text(about, root, "url", metadata.repository)
+            description = root.find("description")
+            source = f"Source: {metadata.repository}"
+            if description is not None and source not in description.raw.split("\n"):
+                self.add(
+                    about,
+                    description.line,
+                    f"<description> needs its own line reading {source!r}",
+                )
+        if metadata.manifest_uri:
+            path = prefix + "About/Manifest.xml"
+            if path not in parsed:
+                self.add(
+                    path, 1, "expected a readable About/Manifest.xml", also=[about]
+                )
+                return
+            self.expected_text(path, parsed[path], "manifestUri", metadata.manifest_uri)
+            self.expected_text(path, parsed[path], "downloadUri", metadata.repository)
 
     def about(self, path, root, folders):
         """Returns the mod's package ID, version and supported versions, for the checks across files."""
@@ -1855,6 +1916,8 @@ def check(
     *,
     translations_config=None,
     approved_files=None,
+    metadata=None,
+    report=None,
 ):
     """Every problem in the repository at root, as (path, line, message). paths limits the problems to those in
     these files and folders, while every file is still read, so that a mod's files are checked together."""
@@ -2047,6 +2110,9 @@ def check(
         # The checks across files, among those the game loads for each supported version.
         loads = {v: folders_for(v, top, entries) for v in supported or [None]}
         about = abouts[folder]
+        reviewed = metadata if folder == mod else None
+        if reviewed:
+            checker.publication(prefix, about, parsed, reviewed)
         if about in parsed:
             checker.images(
                 root,
@@ -2055,6 +2121,8 @@ def check(
                 inside,
                 loads,
                 approved_files if folder == mod else None,
+                reviewed.preview_ratio if reviewed else None,
+                report,
             )
         found = Found()
         for version, loaded in loads.items():
@@ -2143,7 +2211,7 @@ def check(
     return sorted(problems, key=lambda p: (p[0], p[1], p[2]))
 
 
-def main(argv=None, *, translations_config=None, approved_files=None):
+def main(argv=None, *, translations_config=None, approved_files=None, metadata=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "paths",
@@ -2168,6 +2236,8 @@ def main(argv=None, *, translations_config=None, approved_files=None):
             args.version_file,
             translations_config=translations_config,
             approved_files=approved_files,
+            metadata=metadata,
+            report=print if not args.paths else None,
         )
     except ValueError as e:
         print(f"xmlcheck: {e}", file=sys.stderr)

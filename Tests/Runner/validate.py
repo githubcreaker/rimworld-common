@@ -21,7 +21,7 @@ def shared_runner(tests):
         tests, tests.groups[0], [], "package", "inventory", "work"
     )
     require(
-        tests.runner == ("{python}", "-I", "{common}/run.py", "game")
+        tests.runner == release.SHARED_RUNNER
         and tool.is_file()
         and command[:4] == [sys.executable, "-I", str(tool), "game"],
         'Expected tests.runner = ["{python}", "-I", "{common}/run.py", "game"] '

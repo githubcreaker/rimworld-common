@@ -91,6 +91,18 @@ them with its files.
 
 ### Workshop images and descriptions
 
+For a mod with [`[mod.metadata]`](RELEASE.md#the-settings), the XML and
+release checks compare the name in `About.xml` with `name`. The `github`
+setting gives the owner and repository. The `<url>` field must match
+`https://github.com/owner/repository`, and the description needs a separate
+`Source: https://github.com/owner/repository` line.
+
+For a mod with a manifest, `<downloadUri>` must point to the repository.
+`<manifestUri>` must point to the raw manifest on `manifest_branch`,
+with the mod folder encoded for a URL. Set `preview_ratio = [16, 9]` to
+require a 16:9 preview at any resolution. These extra checks apply only to
+the published mod. Each test fixture keeps its own name and links.
+
 Run `python3 -I Tests/run.py xml` from the mod directory before staging.
 The command checks the preview and icon against `mod.files`. Mods without
 these files need no placeholder. A preview of 1,048,576 bytes or more

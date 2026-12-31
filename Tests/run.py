@@ -112,6 +112,7 @@ def dispatch(parser, args):
             options + args.args,
             translations_config=config.translations,
             approved_files=config.files,
+            metadata=config.metadata,
         )
     import deploy
 

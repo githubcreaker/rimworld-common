@@ -459,6 +459,84 @@ class About(Base):
         )
 
 
+class Publication(Base):
+    repository = "https://github.com/owner/example"
+    manifest = (
+        "https://raw.githubusercontent.com/owner/example/main/Mod/About/Manifest.xml"
+    )
+    metadata = xmlcheck.Metadata("Example", repository, manifest)
+    about_path = "Mod/About/About.xml"
+    manifest_path = "Mod/About/Manifest.xml"
+
+    def setUp(self):
+        super().setUp()
+        self.reviewed = ABOUT.replace(
+            "An example.", f"An example.\r\nSource: {self.repository}\r\nMore."
+        ).replace("</ModMetaData>", f"<url>{self.repository}</url></ModMetaData>")
+        self.links = MANIFEST.replace(
+            "https://example.com/Manifest.xml", self.manifest
+        ).replace(
+            "</Manifest>", f"<downloadUri>{self.repository}</downloadUri></Manifest>"
+        )
+        self.mod(
+            **{
+                self.about_path: self.reviewed,
+                self.manifest_path: self.links,
+                "Tests/Harness/About/About.xml": ABOUT,
+            }
+        )
+
+    def review(self, **options):
+        return self.problems(mod="Mod", metadata=self.metadata, **options)
+
+    def test_publication_is_scoped_to_the_shipped_mod_and_requested_paths(self):
+        self.assertEqual(self.review(), [])
+        self.write({self.about_path: ABOUT})
+        self.assertEqual(self.review(paths=[self.manifest_path]), [])
+        self.assertEqual(self.problems(mod="Mod"), [])
+        self.assertEqual(len(self.review()), 2)
+
+    def test_display_name_address_and_source_line_are_exact(self):
+        for old, new, problem in (
+            ("<name>Example", "<name>Example ", "<name>"),
+            ("<url>" + self.repository, "<url>" + self.repository + "-wrong", "<url>"),
+            ("Source: ", "Other Source: ", "Source:"),
+            (
+                "Source: " + self.repository,
+                "Source: " + self.repository + "/wiki",
+                "Source:",
+            ),
+            ("Source: ", "source: ", "Source:"),
+        ):
+            with self.subTest(new=new):
+                self.write({self.about_path: self.reviewed.replace(old, new)})
+                issues = self.review()
+                self.assertEqual(len(issues), 1, issues)
+                self.assertIn(problem, issues[0])
+
+    def test_manifest_must_use_its_branch_and_repository(self):
+        for old, new, tag in (
+            ("/main/", "/master/", "manifestUri"),
+            ("/Mod/", "/Another/", "manifestUri"),
+            (self.repository, self.repository + "/releases", "downloadUri"),
+            (f"<downloadUri>{self.repository}</downloadUri>", "", "downloadUri"),
+            (f"<manifestUri>{self.manifest}</manifestUri>", "", "manifestUri"),
+        ):
+            with self.subTest(tag=tag, new=new):
+                self.write({self.manifest_path: self.links.replace(old, new)})
+                issues = self.review()
+                self.assertEqual(len(issues), 1, issues)
+                self.assertIn(f"<{tag}>", issues[0])
+        (self.root / self.manifest_path).unlink()
+        self.assertIn("About/Manifest.xml", self.review()[0])
+        self.assertEqual(
+            self.problems(
+                mod="Mod", metadata=xmlcheck.Metadata("Example", self.repository)
+            ),
+            [],
+        )
+
+
 class WorkshopAssets(Base):
     preview = "Mod/About/Preview.png"
     icon = "Mod/About/ModIcon.png"
@@ -493,6 +571,47 @@ class WorkshopAssets(Base):
         if size is not None:
             start += self.chunk(b"paDg", bytes(size - len(start) - len(end) - 12))
         return start + end
+
+    def test_only_the_reviewed_preview_needs_the_requested_ratio(self):
+        repository = "https://github.com/owner/mod"
+        metadata = xmlcheck.Metadata("Example", repository, preview_ratio=(16, 9))
+        about = ABOUT.replace("An example.", f"Source: {repository}").replace(
+            "</ModMetaData>", f"<url>{repository}</url></ModMetaData>"
+        )
+        self.mod(
+            **{
+                self.about_path: about,
+                self.icon: self.png(),
+                "Fixture/About/About.xml": ABOUT,
+                "Fixture/About/Preview.png": self.png(),
+            }
+        )
+        messages = []
+
+        def check():
+            return self.problems(mod="Mod", metadata=metadata, report=messages.append)
+
+        self.assertIn("missing", check()[0])
+        data = self.png(32, 18, chunks=[zlib.compress(bytes((32 * 3 + 1) * 18))])
+        self.write({self.preview: data})
+        self.assertEqual(check(), [])
+        self.assertEqual(
+            messages,
+            [
+                f"PASSED Preview.png has 16:9 dimensions and is smaller than 1 MiB (32 x 18, {len(data)} bytes)"
+            ],
+        )
+        messages.clear()
+        for bad, expected in (
+            (self.png(), "expected a 16:9"),
+            (data[:32], "IHDR"),
+            (self.png(16, 9), "too short"),
+            (self.png(size=1_048_576), "1,048,576 bytes"),
+        ):
+            with self.subTest(problem=expected):
+                self.write({self.preview: bad})
+                self.assertIn(expected, check()[0])
+                self.assertEqual(messages, [])
 
     def test_preview_size_limit_is_exclusive_and_icon_has_no_preview_limit(self):
         self.mod(

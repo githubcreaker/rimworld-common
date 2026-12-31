@@ -1477,6 +1477,50 @@ class Smoke(RunnerFixture):
 
 
 class Runner(RunnerFixture):
+    def test_validate_rejects_incomplete_standard_expansion_profiles(self):
+        for core, missing in (("[]", "all"), ('["Royalty"]', "core")):
+            with self.subTest(key=missing):
+                settings = SETTINGS.replace(
+                    "[tests]", "[tests]\nstandard_configs = true"
+                ).replace("core = []", "core = " + core)
+                write(self.repo / release.SETTINGS, settings)
+                done = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        HERE / "run.py",
+                        "--repo",
+                        self.repo,
+                        "validate",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                self.assertIn(f"tests.configs.{missing} must be", done.stderr)
+
+    def test_xml_command_enforces_publication_details(self):
+        settings = (
+            SETTINGS + '\n[mod.metadata]\nname = "Example"\ngithub = "owner/project"\n'
+        )
+        write(self.repo / release.SETTINGS, settings)
+        write(
+            self.repo / "Source/Demo.csproj",
+            "<Project><PropertyGroup><Version>1.0.0</Version></PropertyGroup></Project>",
+        )
+        for folder in ("Mod", "Tests/InGame/Harness"):
+            write(self.repo / folder / "About/About.xml", ABOUT.format(version="1.0.0"))
+        done = subprocess.run(
+            [sys.executable, "-I", HERE / "run.py", "--repo", self.repo, "xml"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("Source: https://github.com/owner/project", done.stdout)
+        self.assertNotIn("Tests/InGame/Harness", done.stdout)
+
     def test_xml_command_compares_the_configured_project_version(self):
         for folder, pid in (
             ("Mod", "me.demo"),
@@ -1642,6 +1686,25 @@ class Runner(RunnerFixture):
                 release.Failure, "names demo.xtra, which no launch loads"
             ):
                 validate.main([])
+
+    def test_validate_requires_shipped_files_originals_and_the_mod_project(self):
+        settings = SETTINGS.replace(
+            '"About/About.xml"]',
+            '"About/About.xml", "LICENSE.txt"]\n[mod.copies]\n"LICENSE.txt" = "LICENSE"',
+        )
+        write(self.repo / release.SETTINGS, settings)
+        paths = ("Mod/LICENSE.txt", "LICENSE", "Source/Demo.csproj")
+        for path in paths:
+            write(self.repo / path, "<Project/>")
+        with contextlib.chdir(self.repo):
+            self.assertEqual(validate.main([]), 0)
+            for path in paths:
+                with self.subTest(missing=path):
+                    (self.repo / path).unlink()
+                    with self.assertRaises(release.Failure) as caught:
+                        validate.main([])
+                    self.assertEqual(str(caught.exception), f"Missing file {path}")
+                    write(self.repo / path, "<Project/>")
 
     def test_validate_reports_launches_that_would_share_a_log_file(self):
         write(self.repo / "Source/Demo.csproj", "<Project/>")

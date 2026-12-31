@@ -222,8 +222,8 @@ python3 -I Tests/run.py game --help
 | --- | --- |
 | `fingerprint` | Prints the common commit and checksums for a clean checkout. The [shared workflow](#check-mods-on-github) compares this output with the mod's pin. |
 | `pins status`, `pins update` | [Compare and update mod pins](#manage-common-revisions) from this checkout. |
-| `validate` | Checks the shared runner command, profile, shipped files, test mods, recorded versions and release groups. Tries Workshop group edits in memory. |
-| `xml [paths...]` | Checks the working tree, including test mods, translations and version consistency. See [XML rules](Tests/Release/XML.md). |
+| `validate` | Checks the shared runner command, profile, [expansion configurations](Tests/Release/RELEASE.md#the-settings), shipped files, test mods, recorded versions and release groups. Tries Workshop group edits in memory. |
+| `xml [paths...]` | Checks the working tree, including test mods, translations, versions and optional publication metadata. See [XML rules](Tests/Release/XML.md). |
 | `vale [paths...]` | Runs the [required prose checks](#check-the-prose) with the mod's Vale settings. Use `--only python` for an informational review. |
 | `test-vale` | Tests the mod's rules with the shared fixtures, then runs any additional tests in the mod's `.vale/tests/`. |
 | `workshop status` | Compares installed game and Workshop files with the last successful test record. Reports missing items, changes and duplicate package IDs. |

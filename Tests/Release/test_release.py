@@ -224,6 +224,82 @@ class Settings(unittest.TestCase):
             release.load_config(text)
         return str(caught.exception)
 
+    def test_standard_configs_are_opt_in_and_leave_extra_configurations_alone(self):
+        self.assertEqual(config().tests.configs["all"], ("Royalty", "Biotech"))
+        standard = CONFIG.replace(
+            "[tests]", "[tests]\nstandard_configs = true"
+        ).replace(
+            'all = ["Royalty", "Biotech"]',
+            'all = ["Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey"]',
+        )
+        self.assertEqual(config(standard).tests.configs["Biotech"], ("Biotech",))
+        for change, key in (
+            ('core = ["Royalty"]', "core"),
+            ("", "core"),
+            ("", "all"),
+            ('all = ["Ideology", "Biotech", "Anomaly", "Odyssey"]', "all"),
+            ('all = ["Ideology", "Royalty", "Biotech", "Anomaly", "Odyssey"]', "all"),
+            (
+                'all = ["Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey", "Odyssey"]',
+                "all",
+            ),
+        ):
+            with self.subTest(change=change, key=key):
+                prior = next(
+                    line
+                    for line in standard.splitlines()
+                    if line.startswith(key + " =")
+                )
+                self.assertIn(
+                    f"tests.configs.{key} must be",
+                    self.failure(standard.replace(prior, change)),
+                )
+        self.assertIn(
+            "tests.standard_configs must be true or false",
+            self.failure(standard.replace("= true", "= 1")),
+        )
+
+    def test_metadata_derives_urls_from_the_reviewed_repository_branch_and_folder(self):
+        settings = CONFIG.replace('folder = "Example"', 'folder = "Mods/Test #1 %20"')
+        settings += '\n[mod.metadata]\nname = "My Example"\ngithub = "Owner/Example"\nmanifest_branch = "master"\npreview_ratio = [16, 9]\n'
+        metadata = config(settings).metadata
+        self.assertEqual(metadata.name, "My Example")
+        self.assertEqual(metadata.preview_ratio, (16, 9))
+        self.assertEqual(metadata.repository, "https://github.com/Owner/Example")
+        self.assertEqual(
+            metadata.manifest_uri,
+            "https://raw.githubusercontent.com/Owner/Example/master/Mods/Test%20%231%20%2520/About/Manifest.xml",
+        )
+
+    def test_metadata_settings_require_reviewed_values_and_applicable_files(self):
+        details = '\n[mod.metadata]\nname = "Example"\ngithub = "owner/repo"\n'
+        self.assertIsNone(config(MINIMAL).metadata)
+        self.assertIsNone(config(MINIMAL + details).metadata.manifest_uri)
+        for text, reason in (
+            (MINIMAL + details.replace("owner/repo", "owner/repo/more"), "github"),
+            (MINIMAL + details.replace("owner/repo", "owner/.."), "github"),
+            (MINIMAL + details.replace('name = "Example"', ""), "name"),
+            (MINIMAL + details + 'manifest_branch = "main"', "manifest_branch"),
+            (CONFIG + details, "manifest_branch"),
+            (CONFIG + details + 'manifest_branch = "../main"', "manifest_branch"),
+            (MINIMAL + details + "preview_ratio = [16, 9]", "preview_ratio"),
+        ):
+            with self.subTest(reason=reason, text=text):
+                self.assertIn(f"mod.metadata.{reason}", self.failure(text))
+        for ratio in (
+            "[0, 9]",
+            "[16, -1]",
+            "[true, 9]",
+            "[16]",
+            "[16, 9, 4]",
+            '"16:9"',
+        ):
+            with self.subTest(ratio=ratio):
+                self.assertIn(
+                    "two positive integers",
+                    self.failure(MINIMAL + details + f"preview_ratio = {ratio}"),
+                )
+
     def test_required_settings_and_nonempty_test_groups(self):
         no_groups = CONFIG.partition("[[tests.groups]]")[0]
         for text, problem in (
@@ -1451,6 +1527,25 @@ class CheckSource(unittest.TestCase):
 
     def test_a_good_mod(self):
         self.assertEqual(self.check(self.files), ("1.0.0", []))
+
+    def test_release_enforces_reviewed_metadata_and_preview_ratio_before_build(self):
+        settings = MINIMAL.replace(
+            '["About/About.xml"]', '["About/About.xml", "About/Preview.png"]'
+        )
+        self.settings = config(
+            settings
+            + DECLARATIONS
+            + '\n[mod.metadata]\nname = "Different"\ngithub = "owner/project"\npreview_ratio = [16, 9]'
+        )
+        self.files["Example/About/Preview.png"] = PNG
+        _, problems = self.check(self.files)
+        for issue in (
+            "<name>",
+            "<url>",
+            "Source: https://github.com/owner/project",
+            "16:9",
+        ):
+            self.assertIn(issue, "\n".join(problems))
 
     def test_release_counts_crlf_for_workshop_descriptions(self):
         path = "Example/About/About.xml"

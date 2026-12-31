@@ -52,6 +52,7 @@ import zipfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NoReturn
+from urllib.parse import quote
 
 # The pinned launcher also runs this module directly with python3 -I.
 HERE = Path(__file__).resolve().parent
@@ -68,6 +69,7 @@ from bootstrap import LOCK, pin_text
 SETTINGS = "Tests/Release/release.toml"
 COMMON = HERE.parent
 RIMWORLD_VERSION = "1.7"
+DLCS = ("Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey")
 HARMONY_DLL = f"{RIMWORLD_VERSION}/Assemblies/0Harmony.dll"
 WORKSHOP_ID = "About/PublishedFileId.txt"  # the Workshop item's ID, which the game writes on the first upload
 # Files the game, a mod manager or release.py read by name, which a mod must give in this case: on macOS another
@@ -331,6 +333,7 @@ class Config:
     build: Build | None
     translations: Translations | None
     tests: Tests | None
+    metadata: xmlcheck.Metadata | None = None
 
     def tag_for(self, version):
         return self.tag.replace("{version}", version)
@@ -457,7 +460,7 @@ def load_config(text, where=Path(SETTINGS).name):
         "mod",
         (
             "folder", "package", "package_id", "manifest_identifier", "workshop_id", "files", "copies",
-            "declarations",
+            "declarations", "metadata",
         ),
     )  # fmt: skip
     assert mod is not None
@@ -503,6 +506,55 @@ def load_config(text, where=Path(SETTINGS).name):
     if manifest_identifier is not None:
         manifest_identifier = string(
             mod, "manifest_identifier", "mod.manifest_identifier"
+        )
+
+    metadata = None
+    details = table(
+        mod,
+        "metadata",
+        "mod.metadata",
+        ("name", "github", "manifest_branch", "preview_ratio"),
+        required=False,
+    )
+    if details is not None:
+        name = string(details, "name", "mod.metadata.name")
+        github = string(details, "github", "mod.metadata.github")
+        if not re.fullmatch(r"[\w-]+/[\w.-]+", github, re.ASCII) or github.endswith(
+            ("/.", "/..")
+        ):
+            fail("mod.metadata.github", "must be a GitHub owner/repository")
+        manifest_uri = None
+        if "About/Manifest.xml" in files or manifest_identifier is not None:
+            branch = string(details, "manifest_branch", "mod.metadata.manifest_branch")
+            if problem := tag_name_problem(branch):
+                fail("mod.metadata.manifest_branch", f"is invalid: {problem}")
+            manifest_uri = f"https://raw.githubusercontent.com/{github}/{quote(branch)}/{quote(folder)}/About/Manifest.xml"
+        elif "manifest_branch" in details:
+            fail(
+                "mod.metadata.manifest_branch",
+                "requires About/Manifest.xml in mod.files",
+            )
+        ratio = details.get("preview_ratio")
+        if ratio is not None:
+            if not (
+                isinstance(ratio, list)
+                and len(ratio) == 2
+                and all(type(v) is int and v > 0 for v in ratio)
+            ):
+                fail(
+                    "mod.metadata.preview_ratio",
+                    "must be two positive integers, e.g. [16, 9]",
+                )
+            if xmlcheck.PREVIEW not in files:
+                fail(
+                    "mod.metadata.preview_ratio",
+                    f"requires {xmlcheck.PREVIEW} in mod.files",
+                )
+        metadata = xmlcheck.Metadata(
+            name,
+            f"https://github.com/{github}",
+            manifest_uri,
+            tuple(ratio) if ratio else None,
         )
 
     release = (
@@ -572,13 +624,23 @@ def load_config(text, where=Path(SETTINGS).name):
         )
 
     tests = None
-    if (section := table(top, "tests", "tests", ("runner", "scenarios", "without_mod", "configs", "groups", "skips", "runner_mods", "base_mods", "tested_mods"), required=False)) is not None:  # fmt: skip
+    if (section := table(top, "tests", "tests", ("runner", "scenarios", "without_mod", "configs", "groups", "skips", "runner_mods", "base_mods", "tested_mods", "standard_configs"), required=False)) is not None:  # fmt: skip
         configs = table(section, "configs", "tests.configs", None)
         assert configs is not None
         configs = {
             one_name(name, "a name in tests.configs"): strings(configs, name, f"tests.configs.{name}")
             for name in configs
         }  # fmt: skip
+        standard = section.get("standard_configs", False)
+        if not isinstance(standard, bool):
+            fail("tests.standard_configs", "must be true or false")
+        if standard:
+            for key, expected in (("core", ()), ("all", DLCS)):
+                if configs.get(key) != expected:
+                    fail(
+                        f"tests.configs.{key}",
+                        f"must be {list(expected)} when tests.standard_configs is true",
+                    )
         scenarios = tuple(
             one_name(s, "tests.scenarios")
             for s in strings(section, "scenarios", "tests.scenarios", empty=False)
@@ -679,6 +741,7 @@ def load_config(text, where=Path(SETTINGS).name):
         build=build,
         translations=translations,
         tests=tests,
+        metadata=metadata,
     )
 
 
@@ -1073,6 +1136,8 @@ def xml_problems(config, source_dir, version_files):
             mod=config.folder,
             version_files=version_files,
             translations_config=config.translations,
+            metadata=config.metadata,
+            report=say,
         )
     except ValueError as error:
         # A required input can be committed but absent from the checkout.

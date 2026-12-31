@@ -294,6 +294,12 @@ files = [
 [mod.copies]
 "LICENSE.txt" = "LICENSE"
 
+[mod.metadata]
+name = "My Mod"
+github = "someone/my-mod"
+manifest_branch = "main"
+preview_ratio = [16, 9]
+
 [mod.declarations]
 supportedVersions = ["1.6", "1.7"]
 modDependencies = ["brrainz.harmony"]
@@ -322,6 +328,7 @@ key_prefix = "MyMod."
 code = ["Source"]
 
 [tests]
+standard_configs = true
 runner = ["{python}", "-I", "{common}/run.py", "game"]
 scenarios = ["main", "load", "remove"]
 without_mod = ["remove"]
@@ -362,6 +369,15 @@ mods = [
 - `declarations` records the effective supported versions, dependencies,
   incompatibilities and load order. Use version subtables for differences.
   Express dependency alternatives as `"first.id or second.id"`.
+- The optional `[mod.metadata]` table gives the exact display name and
+  GitHub repository for the [publication checks](XML.md#workshop-images-and-descriptions).
+  Set `manifest_branch` only for a mod with a manifest. Add `preview_ratio`
+  to require a particular width to height ratio for the Workshop preview.
+- With `tests.standard_configs = true`, `core` must list no expansions and
+  `all` must list Royalty, Ideology, Biotech, Anomaly and Odyssey in that
+  order. Extra configurations are welcome. Omit the setting for custom
+  lists. The shared tools check these rules when reading the settings,
+  including during validation and release checks.
 - `lint` runs from the mod root. A nonzero exit or a diagnostic containing
   a file location fails the check. `manual_checks` appears in the report.
 - For each image you ship (`About/ModIcon.png` or `About/Preview.png`),
