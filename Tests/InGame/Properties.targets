@@ -1,0 +1,8 @@
+<Project>
+  <!-- Imported only by the temporary property test build. -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)PropertyCases.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)PropertyProgram.cs" />
+    <Compile Include="$(ModProperties)/*.cs" />
+  </ItemGroup>
+</Project>

@@ -94,6 +94,19 @@ jobs:
           )
           git ls-files -z -- '*.csproj' ':!Tests/' | xargs -0 -r -n 1 "${build[@]}" -warnaserror
           git ls-files -z -- 'Tests/*.csproj' | xargs -0 -r -n 1 "${build[@]}"
+      - name: Review nullable and .NET analyzer warnings (informational)
+        continue-on-error: true
+        run: |-
+          python3 -I ../rimworld-common/Tests/run.py analyze \
+            --game "$RUNNER_TEMP/krafs.rimworld.ref/ref/net10.0" \
+            --harmony "$RUNNER_TEMP/lib.harmony.ref/ref/netstandard2.0/0Harmony.dll"
+      # Reference assemblies can compile these tests but cannot run game code.
+      - name: Compile the mod's property tests
+        if: hashFiles('mod/Tests/Properties/*.cs') != ''
+        run: |-
+          python3 -I ../rimworld-common/Tests/run.py test-properties --build-only \
+            --game "$RUNNER_TEMP/krafs.rimworld.ref/ref/net10.0" \
+            --harmony "$RUNNER_TEMP/lib.harmony.ref/ref/netstandard2.0/0Harmony.dll"
       - name: Check Harmony patch targets
         run: |-
           git ls-files -z -- '*.dll' ':!Tests/' | xargs -0 -r \

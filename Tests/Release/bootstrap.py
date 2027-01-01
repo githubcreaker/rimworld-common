@@ -271,7 +271,8 @@ def main(mod, args):
         print(
             "Usage: python3 Tests/run.py [--dev] COMMAND [ARGS ...]\n"
             "Use the verified pin by default. --dev uses ../rimworld-common directly.\n"
-            "Commands: validate, xml, vale, test-vale, game, workshop, deploy, test-deploy, test-runner, release"
+            "Commands: validate, xml, vale, test-vale, analyze, test-properties, "
+            "game, workshop, deploy, test-deploy, test-runner, release"
         )
         return 0
 

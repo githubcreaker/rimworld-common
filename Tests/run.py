@@ -32,6 +32,8 @@ def main(argv=None):
             "game",
             "deploy",
             "test-deploy",
+            "analyze",
+            "test-properties",
             "test-runner",
             "fingerprint",
             "pins",
@@ -109,6 +111,10 @@ def dispatch(parser, args):
 
         return smoke.main(args.args)
     config = release.read_config(Path.cwd())
+    if args.command in ("analyze", "test-properties"):
+        import csharp
+
+        return csharp.main(config, args.command, args.args)
     if args.command == "xml":
         options = ["--mod", config.folder]
         if config.build:

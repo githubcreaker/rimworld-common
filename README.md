@@ -97,8 +97,10 @@ the pin and the workflow's commit differ. All jobs run on Ubuntu.
 - `Build the C# code` checks that the mod's `Directory.Build.targets` names
   the same package versions as this workflow. It then compiles every C#
   project in the mod without RimWorld installed and rehearses deployment
-  on temporary copies. A compiler warning fails
-  the job, except in `Tests/`. It doesn't compare the result with the
+  on temporary copies. A compiler warning in the normal mod build fails
+  the job. Warnings in test projects and the separate [analysis
+  build](#check-c-code) are informational. The job also compiles a mod's
+  property tests when present. It doesn't compare the result with the
   committed DLL. `release qualify` does that, using the installed game.
 - `Repository checks` runs the linters, tests the mod's Vale rules with the
   shared wrapper and checks that the XML, MSBuild and TOML files parse.
@@ -191,6 +193,78 @@ package=krafs.rimworld.ref version=1.7.5041
 curl -fsSL "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg" | shasum -a 256
 ```
 
+## Check C# code
+
+From a mod checkout with the .NET SDK and RimWorld installed, run these
+commands. Add `--dev` before the command to try changes in an adjacent
+common checkout. Both commands build the project named in the mod's
+`[build]` settings in a temporary snapshot of the working tree. They
+disable deployment and leave the shipped DLL alone. Neither command
+starts the game or runs during release qualification.
+
+```bash
+python3 -I Tests/run.py analyze
+python3 -I Tests/run.py test-properties
+python3 -I Tests/run.py test-properties --seed 42 --cases 1000
+```
+
+Both use the same Steam locations as the game runner. Use `--game` to
+name the folder containing `Assembly-CSharp.dll` and `--harmony` to give
+the path to `0Harmony.dll` if the mod needs it.
+
+### Review compiler warnings
+
+`analyze` enables nullable reference checks, the SDK's recommended
+.NET analyzers and checked integer arithmetic in the diagnostic build.
+It lists findings by file and counts warnings by rule. The SDK version
+can change the results. This build doesn't execute the code, so it
+can't detect overflow at runtime. A build error gives a nonzero exit
+code locally. Warnings don't. GitHub reports the analysis separately
+and lets the normal checks continue even if the analysis step fails.
+
+### Run and replay property tests
+
+Each property states a rule that must hold across generated inputs.
+`test-properties` compiles the mod's sources with the shared test runner
+and the mod's `Tests/Properties/*.cs` files. It runs 256 cases per
+property with seed 1 by default. Use a seed from 0 to 4294967295 and
+a count from 1 to 1000000. A failure stops the run and prints the inputs
+and replay arguments. This example replays a case in More or Less Rebuff.
+
+```bash
+python3 -I Tests/run.py test-properties --property limit-steps --seed 42 --case 17
+```
+
+Case numbers start at 1. Each case gets its own sequence based on the
+seed, property name and case number. Keep the same code and generator
+calls to replay a failure. Register properties in the mod as follows.
+
+```csharp
+namespace RimWorldTests;
+
+internal static class ModProperties
+{
+    internal static void Register(PropertySuite suite)
+    {
+        suite.Add("percentage-steps", sample =>
+        {
+            int start = sample.Int("start", 10, 199);
+            int next = MoreOrLessRebuff.MoreOrLessRebuffSettings.StepPercent(start, 1);
+            if (next <= start || next > 200 || next % 10 != 0)
+                throw new System.Exception($"Unexpected step to {next}");
+        });
+    }
+}
+```
+
+Use `Int` for an inclusive range, `Pick` for a choice and `Record` for
+derived inputs. All three record values in order. Each test must set up
+its own state and throw on failure. Use these tests for code that can
+run outside the game. Keep tests that need a loaded world, active
+patches or game updates in the in-game harness. GitHub's reference
+assemblies provide signatures only, so the shared workflow uses
+`test-properties --build-only` and the local run exercises the cases.
+
 ## Develop the shared tools
 
 From this directory, development commands such as `game`, `validate` and
@@ -237,6 +311,8 @@ python3 -I Tests/run.py game --help
 | `xml [paths...]` | Checks the working tree, including test mods, translations, versions and optional publication metadata. See [XML rules](Tests/Release/XML.md). |
 | `vale [paths...]` | Runs the [required prose checks](#check-the-prose) with the mod's Vale settings. Use `--only python` for an informational review. |
 | `test-vale` | Tests the mod's rules with the shared fixtures, then runs any additional tests in the mod's `.vale/tests/`. |
+| `analyze` | [Review nullable and .NET analyzer warnings](#review-compiler-warnings) in a temporary build. |
+| `test-properties` | [Run generated C# cases or replay one](#run-and-replay-property-tests) without starting the game. |
 | `workshop inventory [--offline]` | Lists all RimWorld subscriptions, installed versions, UTC update times and SHA-256 hashes as TSV. |
 | `workshop status` | Compares installed game and Workshop files with the last successful test record. Reports missing items, changes and duplicate package IDs. |
 | `game --plan [scenarios...]` | Shows launch order, prerequisites, DLCs and active mods. Use `--plan-json` for the process count and scenario pairs. |
@@ -365,8 +441,8 @@ game's own classes, without starting the game. It compares the
 [XML check's lists of names](Tests/Release/XML.md#translations) with the
 installed game too. Without them, it skips those tests.
 
-For local integration coverage on macOS, run `validate`, `test-deploy` and
-`test-runner --all` against each mod. Close RimWorld first. The stand-in
+For local integration coverage on macOS, run `validate`, `test-properties`,
+`test-deploy` and `test-runner --all` against each mod. Close RimWorld first. The stand-in
 needs the installed game assemblies and Workshop items. It uses the
 mod's own profile and runner command in a disposable snapshot. It omits
 the pin so the rehearsal can exercise unpublished changes. It checks staging, log
