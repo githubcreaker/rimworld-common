@@ -84,6 +84,120 @@
     </Task>
   </UsingTask>
 
+  <!-- Keep the offline target self-contained. The runner holds flock on the Mods directory itself.
+       A marker check alone would race the runner, and its .srl-ingame-tests.lock file persists. -->
+  <UsingTask TaskName="RwCommonDeployGuard" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <Task>
+      <Code Type="Class" Language="cs"><![CDATA[
+        using System;
+        using System.IO;
+        using System.Runtime.InteropServices;
+        using Microsoft.Build.Framework;
+        using Microsoft.Build.Utilities;
+
+        public sealed class RwCommonDeployGuard : Task
+        {
+            public string Source { get; set; }
+            public string Mods { get; set; }
+            public string Install { get; set; }
+            public string Release { get; set; }
+            [Output] public string LockId { get; set; }
+
+            // opendir gives us a close-on-exec descriptor. Closing it releases the lock, even on a crash.
+            private sealed class DirectoryLock : IDisposable
+            {
+                [DllImport("libc")] private static extern IntPtr opendir(string path);
+                [DllImport("libc")] private static extern int dirfd(IntPtr directory);
+                [DllImport("libc")] private static extern int flock(int fd, int operation);
+                [DllImport("libc")] private static extern int closedir(IntPtr directory);
+                private IntPtr handle;
+
+                public DirectoryLock(string path)
+                {
+                    handle = opendir(path);
+                    if (handle == IntPtr.Zero) throw new IOException("Cannot open " + path);
+                }
+
+                public bool Acquire() => flock(dirfd(handle), 2 | 4) == 0; // LOCK_EX | LOCK_NB
+
+                public void Dispose()
+                {
+                    if (handle != IntPtr.Zero) closedir(handle);
+                    handle = IntPtr.Zero;
+                }
+            }
+
+            // Check each directory before descending into it, including About, where the ID can be written back.
+            private static void CheckSource(string path)
+            {
+                var attributes = File.GetAttributes(path);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("The source mod contains a link: " + path);
+                if ((attributes & FileAttributes.Directory) != 0)
+                    foreach (var child in Directory.EnumerateFileSystemEntries(path)) CheckSource(child);
+            }
+
+            private static void CheckRecovery(string directory)
+            {
+                if (string.IsNullOrEmpty(directory)) return;
+                string path = Path.Combine(directory, ".rimworld-common-recovery");
+                if (Directory.Exists(path) || File.Exists(path))
+                    throw new IOException("Pending recovery at " + path + ". Run the shared game runner to restore the installation before deploying.");
+            }
+
+            public override bool Execute()
+            {
+                var engine = (IBuildEngine4)BuildEngine;
+                const RegisteredTaskObjectLifetime lifetime = RegisteredTaskObjectLifetime.Build;
+                if (!string.IsNullOrEmpty(Release))
+                {
+                    ((IDisposable)engine.UnregisterTaskObject(Release, lifetime)).Dispose();
+                    return true;
+                }
+                DirectoryLock guard = null;
+                try
+                {
+                    CheckSource(Source);
+                    if (string.IsNullOrEmpty(Mods)) return true;
+                    // The game runner is Unix-only. Windows builds still check links and pending recovery.
+                    if (Path.DirectorySeparatorChar == '/')
+                    {
+                        guard = new DirectoryLock(Mods);
+                        if (!guard.Acquire())
+                            throw new IOException("Cannot lock " + Mods + ". Wait for the game runner or another deploy to finish.");
+                    }
+                    // Recovery lives in the install or beside the real Mods directory on another volume.
+                    CheckRecovery(Install);
+                    var parent = new DirectoryInfo(Mods).Parent;
+                    CheckRecovery(parent?.FullName);
+                    if (parent?.Name == "RimWorld.app") CheckRecovery(parent.Parent?.FullName);
+                    if (guard != null)
+                    {
+                        // MSBuild disposes the guard at build end if a later task fails before the explicit release.
+                        LockId = Guid.NewGuid().ToString();
+                        engine.RegisterTaskObject(LockId, guard, lifetime, false);
+                        guard = null;
+                    }
+                    return true;
+                }
+                catch (Exception error)
+                {
+                    Log.LogErrorFromException(error);
+                    return false;
+                }
+                finally { guard?.Dispose(); }
+            }
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <!-- A Release build itself can write through a link, before the mirror checks the finished tree. -->
+  <Target Name="RwCommonCheckDeploySource" BeforeTargets="PrepareForBuild"
+          Condition="'$(DeployToRimWorld)' == 'true' And '$(DesignTimeBuild)' != 'true' And '$(RWSource)' != ''">
+    <RwCommonDeployGuard Source="$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(RWSource)'))" />
+  </Target>
+
   <Target Name="RimWorldCommonDeploy">
     <Error Condition="'$(RWSource)' == '' Or '$(RWDll)' == ''" Text="Supply RWSource and RWDll from release.toml." />
     <!-- The deploy copies the mod folder, whose DLL only a Release build writes: any other would deploy an old one. -->
@@ -126,6 +240,12 @@
       <_RwCommonModDirParent>$([MSBuild]::NormalizeDirectory('$(_RwCommonModDir)', '..'))</_RwCommonModDirParent>
     </PropertyGroup>
     <Error Condition="'$(_RwCommonModDir)' == '$(_RwCommonModsDir)' Or '$(_RwCommonModDirParent)' != '$(_RwCommonModsDir)'" Text="The deploy folder '$(_RwCommonModDir)' isn't a folder directly in RimWorld's Mods folder, '$(_RwCommonModsDir)'. Pass a single folder name with --name or the RimWorldModFolderName build property." />
+    <RwCommonRealPath Folder="$(_RwCommonModsDir)">
+      <Output TaskParameter="Resolved" PropertyName="_RwCommonModsDirReal" />
+    </RwCommonRealPath>
+    <RwCommonDeployGuard Source="$([System.IO.Path]::TrimEndingDirectorySeparator('$(_RwCommonModRoot)'))" Mods="$(_RwCommonModsDirReal)" Install="$(RWInstallDir)">
+      <Output TaskParameter="LockId" PropertyName="_RwCommonDeployLock" />
+    </RwCommonDeployGuard>
     <!--
       Links: the copy and the mirror below would go through a link in that folder, or through the folder itself if it is
       one, into files elsewhere, such as another mod's, which the mirror would delete, or the mod folder here. So the
@@ -236,6 +356,7 @@
     <RemoveDir Directories="@(_RwCommonStaleFolder)" />
     <!-- Every file, every time: skipping one whose size and time are unchanged would keep a copy that differs. -->
     <Copy SourceFiles="@(_RwCommonDeploy)" DestinationFiles="@(_RwCommonDeployed)" />
+    <RwCommonDeployGuard Condition="'$(_RwCommonDeployLock)' != ''" Release="$(_RwCommonDeployLock)" />
     <Message Importance="high" Text="Deployed $(_RwCommonPackageId) to $(_RwCommonModDir): @(_RwCommonDeploy->Count()) files, @(_RwCommonStale->Count()) stale file(s) removed." />
   </Target>
 

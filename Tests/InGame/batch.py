@@ -125,24 +125,11 @@ class Batch:
         """One scenario's own evidence, from its part of the log."""
         run = self.run
         phase, run_id = self.phases[i], self.ids[i]
-        result = logs.inspect(run, phase, part, run_id, startup_mods=startup_mods)
-        name = harness(phase)
+        result = logs.inspect(
+            run, phase, part, run_id, startup_mods=startup_mods, batch=True
+        )
         tag = f"[{run.tag}] "
-        start = f"{tag}start scenario={name} run={run_id} "
         result_at = part.find(tag + "RESULT ")
-        if (
-            part.count(tag + "start ") != 1
-            or logs.start_line(part, run.tag, name, run_id).count(" run=") != 1
-            or start not in part
-            or (result_at >= 0 and part.index(start) >= result_at)
-        ):
-            result.problems.append(
-                f"missing, duplicate or out-of-order start for {name}"
-            )
-        if result_at >= 0:
-            line = part[result_at:].partition("\n")[0]
-            if re.findall(r" run=(\S+)", line) != [run_id]:
-                result.problems.append(f"missing or wrong result ID for {name}")
         if i and (text.count(tag + "NEXT ") != 1 or self.boundary + "\n" not in text):
             result.problems.append("missing or invalid phase transition")
         if i and (

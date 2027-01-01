@@ -72,10 +72,12 @@ def main(config, argv, test=False):
     source = release.inside(root, config.folder)
     if not project or not project.is_file() or not source or not source.is_dir():
         raise release.Failure("missing project or mod folder in the mod checkout")
+    if (root / config.folder).is_symlink():
+        raise release.Failure(f"{config.folder} is a link")
+    release.folder_files(source)  # Check before the build can write into the mod.
     if workshop.text_of(workshop.about(source), "packageId") != config.package_id:
         raise release.Failure(f"{source} doesn't have package ID {config.package_id}")
     if test:
-        release.folder_files(source)  # No links to the real checkout in a scratch copy
         direct = pins.check_deploy(root, project)
         suite = [
             "bash",
@@ -118,6 +120,7 @@ def main(config, argv, test=False):
         "RWSource": source,
         "RWDll": config.build.dll,
         "RWFolderName": args.name,
+        "RWInstallDir": place.rimworld,
         "RWModsDir": args.mods.resolve(),
     }
     return call(

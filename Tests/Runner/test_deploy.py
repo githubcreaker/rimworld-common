@@ -1,4 +1,4 @@
-"""Check the deploy dispatcher and build boundary without running MSBuild."""
+"""Check the deploy dispatcher and the boundary between a build and a deploy."""
 
 import contextlib
 import io
@@ -98,6 +98,15 @@ class Deploy(unittest.TestCase):
         )
         self.assertEqual(dll.read_bytes(), b"old")
 
+    def test_link_in_source_stops_before_the_build_can_write_through_it(self):
+        (self.source / "Assemblies").symlink_to(self.project.parent)
+        self.assertIn("isn't a plain file", self.invoke())
+        self.call.assert_not_called()
+        self.source.rename(self.root / "Sibling")
+        self.source.symlink_to(self.root / "Sibling")
+        self.assertIn("is a link", self.invoke())
+        self.call.assert_not_called()
+
     def test_link_created_by_build_blocks_mirror_and_rehearsal(self):
         def build(_command):
             (self.source / "link").symlink_to(self.project)
@@ -133,6 +142,7 @@ class Deploy(unittest.TestCase):
                     f"-p:RWSource={self.source}",
                     "-p:RWDll=1.7/Assemblies/Demo.dll",
                     f"-p:RWFolderName={name}",
+                    f"-p:RWInstallDir={self.install}",
                     f"-p:RWModsDir={mods}",
                 ):
                     self.assertIn(arg, mirror)

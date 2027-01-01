@@ -142,7 +142,9 @@ Keep the colon even without details. Any other line that starts with
 read. This format also accepts `RESULT SKIP scenario=<name> : <reason>`
 for a skipped launch. Skipped
 launches block release qualification. Each scenario needs one
-result. Multiple results would make the verdict ambiguous. A pass needs
+start line before its single result. The scenario and any run ID must
+match in the result itself. The runner ignores fields in the reason
+after ` : `. A pass needs
 at least one check. A changed package stops the group immediately because
 further launches would be testing files outside the inventory.
 
@@ -166,7 +168,9 @@ scenario in a pair.
   the verdict of each check, so quoting a failure in a detail is safe.
   `SkipTotals.Separate` reports skips outside the test count.
   `SkipTotals.Included` reports them and includes them in the count.
-  By default only individual lines report skips.
+  By default only individual lines report skips. On a pass the runner
+  checks the reported totals against the individual records. A missing
+  skip line can hide a required check from release qualification.
 - For a scenario with its own totals, use `TestLog.Test` for individual
   checks and log the string from `TestLog.Result` with the extra fields.
 

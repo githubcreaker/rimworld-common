@@ -82,7 +82,17 @@ deploy() {
     options+=(-t:RimWorldCommonDeploy -p:DeployToRimWorld=false "-p:CustomAfterMicrosoftCommonTargets=$targets"
       "-p:RWSource=$area/repo/$folder" "-p:RWDll=$dll" "-p:RWFolderName=$package" "-p:RWInstallDir=$area/no-rimworld/" "$@")
   fi
-  dotnet msbuild "$area/repo/$project" "${options[@]}" >>"$area.log" 2>&1
+  # Hold the runner's directory lock across an actual deploy, without starting the game.
+  local command=(dotnet msbuild "$area/repo/$project" "${options[@]}")
+  if [ "${runner_active:-}" = yes ]; then
+    command=(python3 -c '
+import fcntl, os, subprocess, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+sys.exit(subprocess.call(sys.argv[2:]))
+' "$mods" "${command[@]}")
+  fi
+  "${command[@]}" >>"$area.log" 2>&1
 }
 
 # Every path in the area and each file's checksum, but for the copied project's own folder (where MSBuild may write)
@@ -367,6 +377,38 @@ refused around-mod-folder "$overlaps" "-p:RWModsDir=$up/.." -p:RWFolderName=repo
 # mod and to nothing, or a file. Each prepares the area that refused_after just set up, so it may use its paths.
 # shellcheck disable=SC2329
 first_deploy() { deploy -p:RWModsDir="$mods" || problems+=("the first deploy failed"); }
+# The runner may have parked the deployed mod, or put the test copy where the deploy would go.
+# shellcheck disable=SC2329
+staged_copy() {
+  mkdir -p "$copy/About"
+  cp "$area/repo/$folder/About/About.xml" "$copy/About/"
+  echo test >"$copy/test-only.txt"
+  echo 123 >"$copy/About/PublishedFileId.txt"
+}
+runner_active=yes refused active-parked "Cannot lock" "-p:RWModsDir=$up/../Mods"
+runner_active=yes refused_after staged_copy active-staged "Cannot lock" "-p:RWModsDir=$up/../Mods"
+# A crash drops the lock but recovery must still be able to return the original.
+# shellcheck disable=SC2329
+install_recovery() { mkdir -p "$area/install/.rimworld-common-recovery"; }
+# shellcheck disable=SC2329
+volume_recovery() { mkdir "$area/.rimworld-common-recovery" && ln -s Mods "$area/Link"; }
+refused_after install_recovery pending-install "Pending recovery" "-p:RWModsDir=$up/../Mods" "-p:RWInstallDir=$up/../install"
+refused_after volume_recovery pending-volume "Pending recovery" "-p:RWModsDir=$up/../Link"
+
+# A link in the source could export outside files or redirect the Workshop ID back into another folder.
+# shellcheck disable=SC2329
+source_file_link() { ln -s "$area/outside.txt" "$area/repo/$folder/About/link"; }
+# shellcheck disable=SC2329
+source_dangling_link() { ln -s absent "$area/repo/$folder/About/link"; }
+# shellcheck disable=SC2329
+source_about_link() {
+  staged_copy
+  mv "$area/repo/$folder/About" "$area/OutsideAbout"
+  ln -s "$area/OutsideAbout" "$area/repo/$folder/About"
+}
+refused_after source_file_link source-linked-file "source mod contains a link" "-p:RWModsDir=$up/../Mods"
+refused_after source_dangling_link source-dangling-link "source mod contains a link" "-p:RWModsDir=$up/../Mods"
+refused_after source_about_link source-linked-about "source mod contains a link" "-p:RWModsDir=$up/../Mods"
 # shellcheck disable=SC2329
 link_folder_inside() { first_deploy && ln -s ../Other "$copy/LinkedFiles"; }
 # shellcheck disable=SC2329

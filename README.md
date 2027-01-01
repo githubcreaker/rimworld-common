@@ -341,6 +341,13 @@ copy. Deployment runs after `Build` by default. If a later target copies
 XML into the mod, set `RimWorldDeployAfter` to that target's name.
 Ordinary builds and IDE design-time builds leave `Mods` alone.
 
+Both deployment paths reject links in the source mod and the deployed
+copy. On macOS and Linux they lock the same `Mods` directory as the game
+runner. Wait for a running test or another deploy to finish before trying
+again. If an interrupted test left a recovery folder, let the
+[game runner restore the installation](Tests/InGame/README.md#files-and-recovery)
+before deploying.
+
 ## Test the framework
 
 GitHub Actions runs all jobs on Ubuntu. It runs the shared suite and

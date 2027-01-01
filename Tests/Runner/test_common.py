@@ -2745,6 +2745,68 @@ def errors(launch, text, records):
             with session.locked(self.runplan):
                 self.assertTrue((self.install / ".owtest-lock").is_file())
 
+    @unittest.skipUnless(shutil.which("dotnet"), "needs the .NET SDK")
+    def test_deploy_cannot_replace_a_staged_copy_or_block_restoration(self):
+        self.enterContext(patch.object(session.sys, "platform", "darwin"))
+        self.enterContext(patch.object(workshop, "game_running", return_value=False))
+        project = self.repo / "Source/Demo.csproj"
+        write(
+            project,
+            """<Project>
+  <PropertyGroup>
+    <RWSource>../Mod</RWSource>
+    <RWDll>1.7/Assemblies/Demo.dll</RWDll>
+    <TargetPath>$(RWSource)/$(RWDll)</TargetPath>
+  </PropertyGroup>
+  <Import Project="../Tests/Deploy/RimWorld.targets" />
+</Project>""",
+        )
+        write(
+            self.repo / "Tests/Deploy/RimWorld.targets",
+            (HERE / "Deploy/RimWorld.targets").read_text(),
+        )
+
+        def deploy(name):
+            return subprocess.run(
+                [
+                    "dotnet",
+                    "msbuild",
+                    str(project),
+                    "-nologo",
+                    "-nodeReuse:false",
+                    "-t:DeployToRimWorld",
+                    "-p:DeployToRimWorld=true",
+                    "-p:Configuration=Release",
+                    f"-p:RimWorldInstallDir={self.install}",
+                    f"-p:RimWorldModsDir={self.mods}",
+                    f"-p:RimWorldModFolderName={name}",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+
+        original = self.mods / "Demo"
+        make_mod(original, "me.demo")
+        write(original / "original", "mine")
+        staged = self.mods / self.runplan.folder
+        with session.locked(self.runplan), session.staged(self.runplan):
+            write(staged / "test-only", "keep")
+            for name in (original.name, staged.name):
+                with self.subTest(name=name):
+                    result = deploy(name)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Cannot lock", result.stdout + result.stderr)
+                    self.assertFalse(original.exists())
+                    self.assertEqual((staged / "test-only").read_text(), "keep")
+        self.assertEqual((original / "original").read_text(), "mine")
+        self.assertFalse(recovery.location(self.runplan).exists())
+        # The runner leaves a persistent lock file. Once it exits, deployment works again.
+        result = deploy(original.name)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((original / "1.7/Assemblies/Demo.dll").read_text(), "mod")
+
     def test_interrupted_stage_restores_links_and_logs(self):
         self.work.mkdir()
         original = self.mods / "Existing"
@@ -3306,6 +3368,34 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
         self.assertIn("aborted: no colony saved", str(self.inspect(abort).problems))
         self.assertIn("ambiguous", str(self.inspect(self.text * 2).problems))
 
+    def test_standalone_result_belongs_to_one_earlier_start(self):
+        before, result = self.text.split(INFO + "[DETEST] RESULT ")
+        start = next(line for line in before.splitlines() if "start scenario" in line)
+        end = INFO + "[DETEST] RESULT " + result
+        for bad in (end + before, start + "\n" + self.text, self.text + start):
+            with self.subTest(bad=bad):
+                self.assertIn(
+                    "duplicate or out-of-order start", self.inspect(bad).problems[0]
+                )
+        for fields in ("run=other", "run=abc run=abc"):
+            bad = self.text.replace("checks=3", fields + " checks=3")
+            self.assertIn("wrong result ID", self.inspect(bad).problems[0])
+        good = self.text.replace(
+            "checks=3", "run=abc checks=3 : run=other scenario=other"
+        )
+        self.assertFalse(self.inspect(good).problems)
+
+    def test_result_identity_and_checks_cannot_come_from_the_reason(self):
+        for fields in (
+            "scenario=other checks=3 : expected scenario=save",
+            "scenario=save scenario=other checks=3",
+            "checks=3 : scenario=save",
+            "scenario=save : checks=3",
+        ):
+            with self.subTest(fields=fields):
+                bad = self.text.replace("scenario=save checks=3", fields)
+                self.assertTrue(self.inspect(bad).problems)
+
     def test_abort_before_start_does_not_time_out_during_exit_grace(self):
         run = self.runplan
         run.start_timeout = 1
@@ -3395,6 +3485,43 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
             with self.subTest(totals=totals):
                 result = self.inspect(text.replace("checks=3", totals))
                 self.assertEqual(result.problems, problems)
+
+    def test_alternate_summary_cannot_hide_missing_or_extra_records(self):
+        self.runplan.profile["log_format"] = "test"
+        listing = " with mods:\n  - ludeon.rimworld\n  - me.demo\n  - demo.harness\n"
+        check = INFO + "[DETEST] TEST ready PASS: ok\n"
+        skip = INFO + "[DETEST] TEST optional SKIP: no DLC\n"
+        text = listing + self.text.replace(
+            INFO + "[DETEST] SKIP a dependency: not loaded\n", check + skip
+        )
+        for fields in (
+            "tests=1",
+            "tests=1 skipped=1",
+            "tests=2 skipped=1",
+            "ticks=31 : skipped=9 tests=9 scenario=other",
+        ):
+            result = self.inspect(text.replace("checks=3", fields))
+            self.assertEqual((result.problems, result.skips), ([], ["optional"]))
+        for fields, records, problem in (
+            ("tests=2 skipped=1", check, "skipped=1"),
+            ("tests=1 skipped=1", check, "skipped=1"),
+            ("tests=1 skipped=0", check + skip, "skipped=0"),
+            ("tests=2", check, "tests=2"),
+            ("tests=0 skipped=0", check, "tests=0"),
+            ("tests=1", check * 2, "tests=1"),
+            ("tests=bad", check, "tests=bad"),
+            ("tests=1 tests=1", check, "tests="),
+            ("skipped=1 skipped=1", check + skip, "skipped="),
+        ):
+            with self.subTest(fields=fields, records=records):
+                bad = text.replace(check + skip, records).replace("checks=3", fields)
+                self.assertIn(problem, self.inspect(bad).problems[0])
+        for status in ("PASS", "SKIP"):
+            bad = text.replace(
+                "PASS scenario=save checks=3",
+                f"{status} scenario=other : expected scenario=save",
+            )
+            self.assertIn("wrong RESULT", self.inspect(bad).problems[0])
 
     def test_launches_never_share_a_log_file(self):
         settings = (
