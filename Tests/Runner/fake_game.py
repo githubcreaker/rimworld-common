@@ -71,6 +71,36 @@ def fake():
             print(prefix + f"found {save.name}: {save.read_text()}", file=f)
         print(start + f" {field}={dll}", file=f)
         print(prefix + f"LANGUAGE active={language} run={run_id}", file=f)
+        if mode == "missing-reference":
+            saves = savedata / "Saves"
+            saves.mkdir(exist_ok=True)
+            warning = f"{stamp}  WARN [Verse] "
+            if scenario == "save":
+                (saves / "Test colony.rws").write_bytes(
+                    b"<savegame><otherPawn>Thing_Human4415</otherPawn>\r\n"
+                    + f"<mods>{','.join(active)}</mods></savegame>".encode()
+                )
+                (saves / "Other.rws").write_text(
+                    "<otherPawn>Thing_Human44150</otherPawn>"
+                )
+                print(
+                    warning
+                    + "Object with load ID Thing_Human4415 is referenced (xml node name: otherPawn) but is not deep-saved. This will cause errors during loading.",
+                    file=f,
+                )
+            else:
+                (saves / "Other.rws").write_text("changed during load")
+                print(info + "Loading game from file Test colony with mods:", file=f)
+                print(
+                    warning
+                    + "Could not resolve reference to object with loadID Thing_Human4415 of type Verse.Pawn.",
+                    file=f,
+                )
+                print(
+                    warning
+                    + 'Pawn Paulo has relation "Lover" with null pawn after loading. This means that we forgot to serialize pawns somewhere.',
+                    file=f,
+                )
         if mode == "hang":
             f.flush()
             time.sleep(30)

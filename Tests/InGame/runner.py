@@ -16,6 +16,7 @@ import batch
 import bootstrap
 import logs
 import release
+import saves
 import session
 import workshop
 from plan import DLCS, Run, input_file, require
@@ -160,6 +161,7 @@ def play(run, launch, following=None):
         command.append("-mod=" + ",".join(launch.mods))
     log = run.logs / "Player.log"
     log.unlink(missing_ok=True)
+    before = saves.snapshot(run.savedata)
     started = time.monotonic()
     reason = ""
     reached = False
@@ -220,11 +222,15 @@ def play(run, launch, following=None):
                         stop(process, measure)
                 finally:
                     # Keep the log of an interrupted scenario too.
+                    text = player_log(log)
                     if pair:
                         pair.save(log)
+                        parts = batch.split(text, pair.boundary)
+                        for phase, part in zip(pair.phases, parts, strict=True):
+                            saves.preserve(run, phase, part, before)
                     elif process is not None:
-                        launch.log.write_text(player_log(log), encoding="utf-8")
-    text = player_log(log)
+                        launch.log.write_text(text, encoding="utf-8")
+                        saves.preserve(run, launch, text, before)
     for line in text.splitlines():
         message = line.partition(f"[{run.tag}] ")[2]
         if message.startswith(

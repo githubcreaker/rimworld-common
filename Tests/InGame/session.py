@@ -363,6 +363,12 @@ def prepare_results(run):
                 f"Unsafe results file: {target}",
             )
     replaced = batches | {p for p in destinations if p.is_file()}
+    for log in destinations:
+        if log.suffix == ".log":
+            saves = log.with_suffix(".saves")
+            if exists(saves):
+                require(owned(saves, run.tag), f"Unrecognized test saves: {saves}")
+                replaced.add(saves)
     if replaced:
         older = [
             p for p in sorted(run.work.glob("previous-*")) if old_results(p, run.tag)

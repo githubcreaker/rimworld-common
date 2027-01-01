@@ -450,6 +450,25 @@ Use `--record-mods` to record tested
 versions after a successful run. `<prefix>_TESTED_MODS` selects a different
 record for the game command.
 
+### Saves with missing references
+
+If RimWorld reports an unsaved or unresolved reference, the runner keeps
+the affected `.rws` file beside the scenario log and prints its path.
+For example, `core/player-save.log` gets a `core/player-save.saves/`
+folder. A warning alone doesn't fail the test. The runner also reports
+missing files and copy failures.
+
+After the game process stops, the runner checks only regular files in
+the test run's `savedata/Saves` folder. It uses the name RimWorld logged
+when loading a save. For a warning without a filename, it looks for new
+or changed saves and checks the missing object IDs when several files
+qualify. If the evidence is ambiguous, it keeps all candidate saves.
+It can't recover an earlier version overwritten during the same process.
+The copies survive configuration changes and move with the scenario log
+when the runner archives earlier results.
+
+### Reusing a work folder
+
 When you reuse a work folder, the runner moves the tables, process list
 and files it will replace to one unpacked `previous-*` folder beside
 `results`. A batch folder moves with the scenario logs it links to, so

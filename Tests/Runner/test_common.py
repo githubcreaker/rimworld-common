@@ -32,6 +32,7 @@ import plan
 import recovery
 import release
 import runner
+import saves
 import session
 import smoke
 import validate
@@ -89,6 +90,8 @@ quick = false
 """
 INFO = "2026-12-01 12:34:56.000  INFO [Verse] "
 ERROR = "2026-12-01 12:34:56.000 ERROR [Verse] "
+WARN = "2026-12-01 12:34:56.000  WARN [Verse] "
+MISSING = "Object with load ID Thing_Human4415 is referenced (xml node name: otherPawn) but is not deep-saved."
 
 
 def write(path, text):
@@ -3546,12 +3549,177 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
         write(self.profile, 'layout = "per-config"\n' + profile)
         self.assertEqual(len({x.log for x in self.prepare(*both).launches}), 4)
 
-    def test_an_interrupted_launch_keeps_its_log(self):
+    def test_missing_reference_messages_only_come_from_game_diagnostics(self):
+        text = "\r\n".join(
+            (
+                INFO + "[DETEST] PASS ignored " + MISSING,
+                WARN
+                + "A hidden ritual precept was missing, adding: Funeral (no corpse)",
+                WARN
+                + "Could not resolve reference to Thing with loadID Thing_42. Resolving reference by using thingIDNumber instead (back-compat).",
+                WARN.replace("Verse", "Other") + MISSING,
+                "    " + MISSING,
+            )
+        )
+        self.assertEqual(list(logs.missing_references(text)), [])
+        text = "\r\n".join(
+            (
+                WARN + MISSING,
+                INFO + "Loading game from file Test colony with mods:",
+                WARN
+                + "Could not resolve reference to object with loadID Thing_Human4415 of type Verse.Pawn.",
+                WARN + 'Pawn Paulo has relation "Lover" with null pawn after loading.',
+                INFO + "Loading game from file Second with mods:",
+                ERROR
+                + "Could not resolve reference to object with loadID Faction_1 of type RimWorld.Faction.",
+                WARN
+                + "Trying to save reference to a discarded thing Fred with saveDestroyedThings=true.",
+            )
+        )
+        self.assertEqual(
+            list(logs.missing_references(text)),
+            [
+                (None, "Thing_Human4415"),
+                ("Test colony", "Thing_Human4415"),
+                ("Test colony", None),
+                ("Second", "Faction_1"),
+                (None, None),
+            ],
+        )
+
+    def test_broken_save_survives_config_reset_load_and_result_rotation(self):
+        write(self.profile, 'layout = "per-config"\n' + PROFILE)
+        (self.install / "RimWorld.app/Data/Biotech").mkdir()
+        self.runplan = run = self.prepare("--config", "core", "--config", "all")
+        self.launch = run.launches[0]
+        output = self.launch_game("missing-reference", expected=0)
+        self.assertEqual(output.count("Preserved test save"), 4)
+        for phase in run.launches:
+            folder = phase.log.with_suffix(".saves")
+            (path,) = folder.glob("*.rws")
+            self.assertEqual(path.name, "Test colony.rws")
+            self.assertIn(str(path), output)
+            saved = path.read_bytes()
+            self.assertIn(b"</otherPawn>\r\n", saved)
+            self.assertEqual(b"biotech" in saved, phase.config == "all")
+            self.assertIn(b"me.demo", saved)
+        core = run.results / "core/player-save.saves/Test colony.rws"
+        original = core.read_bytes()
+        self.assertEqual(
+            original,
+            (run.results / "core/player-load.saves/Test colony.rws").read_bytes(),
+        )
+        self.assertNotEqual(
+            original, (run.savedata / "Saves/Test colony.rws").read_bytes()
+        )
+        self.runplan = self.prepare("--config", "core")
+        self.launch = self.runplan.launches[0]
+        self.launch_game("", expected=0)
+        (previous,) = run.work.glob("previous-*")
+        self.assertFalse(core.exists())
+        self.assertEqual(
+            (previous / core.relative_to(run.results)).read_bytes(), original
+        )
+        self.assertTrue(
+            (run.results / "all/player-save.saves/Test colony.rws").is_file()
+        )
+        self.launch_game("", expected=0)
+        with zipfile.ZipFile(session.history_path(previous)) as archive:
+            self.assertEqual(
+                archive.read("core/player-save.saves/Test colony.rws"), original
+            )
+
+    def test_only_the_batch_phase_with_the_warning_gets_a_save(self):
+        run = self.paired("--config", "core")
+        output = self.launch_game("missing-reference", expected=0)
+        self.assertEqual(output.count("Preserved test save"), 1)
+        first, second = run.launches
+        self.assertTrue((first.log.with_suffix(".saves") / "Test colony.rws").is_file())
+        self.assertFalse(second.log.with_suffix(".saves").exists())
+
+    def test_preserve_reports_a_failed_copy_without_leaving_a_partial_save(self):
+        run = self.runplan
+        run.results.mkdir(parents=True)
+        path = run.savedata / "Saves/test.rws"
+        write(path, "intact")
+
+        def disk_full(source, target):
+            target.write_bytes(b"par")
+            raise OSError(errno.ENOSPC, "disk full")
+
+        with (
+            patch.object(shutil, "copyfile", side_effect=disk_full),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            saves.preserve(run, self.launch, WARN + MISSING, {})
+        self.assertIn("Could not preserve", out.getvalue())
+        self.assertIn("disk full", out.getvalue())
+        self.assertEqual(path.read_text(), "intact")
+        self.assertFalse(list(run.results.rglob("*.rws")))
+
+    def test_preserve_prefers_changed_saves_and_keeps_ambiguous_candidates(self):
+        run = self.runplan
+        run.results.mkdir(parents=True)
+        folder = run.savedata / "Saves"
+        write(folder / "old.rws", "<otherPawn>Thing_Human4415</otherPawn>")
+        write(folder / "changed.rws", "before")
+        before = saves.snapshot(run.savedata)
+        write(folder / "changed.rws", "after")
+        write(folder / "new.RWS", "unreadable XML")
+        write(folder / "ignore.txt", "not a colony")
+        saves.preserve(run, self.launch, WARN + MISSING, before)
+        copies = self.launch.log.with_suffix(".saves")
+        self.assertEqual(
+            {
+                p.name: p.read_text()
+                for p in copies.iterdir()
+                if not p.name.startswith(".")
+            },
+            {"changed.rws": "after", "new.RWS": "unreadable XML"},
+        )
+
+    def test_preserve_never_follows_links_or_load_names_outside_the_run(self):
+        run = self.runplan
+        run.results.mkdir(parents=True)
+        folder = run.savedata / "Saves"
+        outside = self.root / "outside"
+        write(outside / "personal.rws", "private")
+        session.reset_owned(run.savedata, run.tag)
+        folder.symlink_to(outside)
+        copies = self.launch.log.with_suffix(".saves")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            saves.preserve(run, self.launch, WARN + MISSING, {})
+            folder.unlink()
+            folder.mkdir()
+            (folder / "link.rws").symlink_to(outside / "personal.rws")
+            saves.preserve(run, self.launch, WARN + MISSING, {})
+            write(folder / "other.rws", "unrelated")
+            saves.preserve(
+                run,
+                self.launch,
+                INFO
+                + f"Loading game from file {outside}/personal with mods:\n"
+                + WARN
+                + 'Pawn Paulo has relation "Lover" with null pawn after loading.',
+                {},
+            )
+            self.assertFalse(copies.exists())
+            copies.symlink_to(outside)
+            saves.preserve(run, self.launch, WARN + MISSING, {})
+            with self.assertRaisesRegex(release.Failure, "Unrecognized test saves"):
+                session.prepare_results(run)
+        self.assertIn("no regular test save", out.getvalue())
+        self.assertIn("Could not find", out.getvalue())
+        self.assertIn("Could not create", out.getvalue())
+        self.assertEqual(list(outside.iterdir()), [outside / "personal.rws"])
+
+    def test_an_interrupted_launch_keeps_its_log_and_affected_save(self):
         run = self.runplan
         run.results.mkdir(parents=True)
 
         def started(*_args, **_kwargs):
-            write(self.logs / "Player.log", "what the game had logged")
+            write(self.logs / "Player.log", WARN + MISSING)
+            write(run.savedata / "Saves/broken.rws", "original bytes")
             return Mock()
 
         with (
@@ -3561,7 +3729,11 @@ mods = [{workshop_id = "333", package_id = "second.mod", name = "Second"}]
             self.assertRaises(KeyboardInterrupt),
         ):
             runner.play(run, self.launch)
-        self.assertEqual(self.launch.log.read_text(), "what the game had logged")
+        self.assertEqual(self.launch.log.read_text(), WARN + MISSING)
+        self.assertEqual(
+            (self.launch.log.with_suffix(".saves") / "broken.rws").read_text(),
+            "original bytes",
+        )
 
     def test_a_game_opened_during_the_build_stops_the_run_before_staging(self):
         make_mod(self.mods / "Installed", "me.demo")

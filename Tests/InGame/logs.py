@@ -7,6 +7,35 @@ from pathlib import Path
 import workshop
 
 RECORD = re.compile(r"^\d{4}-\d\d-\d\d [0-9:.]+ +([A-Z]+) \[([^\]]+)\] ?", re.MULTILINE)
+LOADING = re.compile(r"Loading game from file (.+) with mods:")
+UNSAVED = re.compile(
+    r"Object with load ID (\S+) is referenced .*but is not deep-saved\."
+)
+UNRESOLVED = re.compile(r"Could not resolve reference to object with loadID (\S+)")
+NULL_RELATION = re.compile(r'Pawn .+ has relation ".+" with null pawn after loading\.')
+
+
+def missing_references(text):
+    """Yield (save name, object ID) hints from Verse, never from harness output or stack traces."""
+    loaded = None
+    for record in RECORD.finditer(text):
+        if record[2] != "Verse":
+            continue
+        start = record.end()
+        if record[1] == "INFO":
+            if match := LOADING.match(text, start):
+                loaded = match[1]
+        elif record[1] in ("WARN", "ERROR"):
+            if match := UNSAVED.match(text, start):
+                yield None, match[1]
+            elif match := UNRESOLVED.match(text, start):
+                yield loaded, match[1]
+            elif NULL_RELATION.match(text, start):
+                yield loaded, None
+            elif text.startswith(
+                "Trying to save reference to a discarded thing ", start
+            ):
+                yield None, None
 
 
 def game_mods(text):
