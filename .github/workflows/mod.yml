@@ -55,12 +55,7 @@ jobs:
         shell: bash
         working-directory: mod
     env:
-      # RimWorld's signatures without its code. Match the game version the mods support.
-      # Each mod's Directory.Build.targets has these versions too, and a step below compares them.
-      RIMREF_VERSION: 1.7.5041
       RIMREF_SHA256: 72d0ab43bab954e90cae182b0d99fb57de961743600302891812c6e2a79be97b
-      # Match the version in the Harmony mod.
-      HARMONY_VERSION: 3.0.0-rc.11
       HARMONY_SHA256: b57dece7662dd9c5b59912191d9cd77b471ec9d0fd33dc66d78ba56d698263a8
     steps:
       # Only this job needs the base commit, including the start of a multi-commit push.
@@ -76,7 +71,7 @@ jobs:
       - *checkout-common
       - *verify-common
       - name: Compare the package versions with CodeQL's
-        run: python3 -I ../rimworld-common/Tests/Runner/refversions.py
+        run: python3 -I ../rimworld-common/Tests/Runner/refversions.py --github-env "$GITHUB_ENV"
       - name: Download the reference assemblies
         run: |-
           fetch() {

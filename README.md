@@ -68,8 +68,9 @@ unrelated edits and leaves staging, commits and pushes to you.
 
 An update writes the commit to `Tests/Release/common.sha256` and to each
 file in `.github/workflows/` that calls the shared workflow. It also
-refreshes the [offline deployment target](#deploy-from-a-build) in mods
-that keep a copy. Local edits or a custom target block the update.
+refreshes the [build files](#build-a-mod) and [offline deployment
+target](#deploy-from-a-build) in mods that keep copies. Local edits or a
+custom copy block replacement.
 Commit these changes together.
 
 Add `--bootstrap` to install the [launcher](Tests/Release/bootstrap.py) or
@@ -94,8 +95,8 @@ the pin and the workflow's commit differ. All jobs run on Ubuntu.
 - `xml` runs with Python 3.14 and the latest stable Python 3 (`3.x`). It
   tests the shared XML checker, checks the mod's XML and game profile and
   runs the mod's tests in `Tests/Runner/`.
-- `Build the C# code` checks that the mod's `Directory.Build.targets` names
-  the same package versions as this workflow. It then compiles every C#
+- `Build the C# code` reads the versions from [CodeQL.targets](Tests/CodeQL.targets)
+  and checks the mod's `Directory.Build.targets`. It then compiles every C#
   project in the mod without RimWorld installed and rehearses deployment
   on temporary copies. A compiler warning in the normal mod build fails
   the job. Warnings in test projects and the separate [analysis
@@ -134,12 +135,40 @@ macOS, build it and run this from its folder.
 git ls-files -z -- '*.dll' | xargs -0 python3 -I ../rimworld-common/Tests/Runner/patches.py
 ```
 
+### Build a mod
+
+A mod can build directly from an IDE or `dotnet build` without Python or
+a checkout of this repository. To adopt the shared settings, copy these
+three files into the mod and commit them. After that, edit the originals
+here and use `pins update` to refresh the copies. Both `validate` and
+`test-deploy` check them against the selected common revision.
+
+| Shared file | Copy in the mod |
+| --- | --- |
+| [ModBuild.targets](Tests/ModBuild.targets) | `Tests/ModBuild.targets` |
+| [CodeQL.targets](Tests/CodeQL.targets) | `Directory.Build.targets` |
+| [TestDefaults.targets](Tests/TestDefaults.targets) | `Tests/Directory.Build.props` |
+
+For a project in `Source/Example/`, import the settings inside `Project`.
+Keep the assembly name, namespace, version, output paths, additional
+references and any XML copy steps in the project.
+
+```xml
+<Import Project="../../Tests/ModBuild.targets" />
+```
+
+The shared file sets the compiler options and locates the game DLLs.
+Override the Steam defaults with `RimWorldInstallDir` or set
+`RimWorldManagedDir` to the folder containing the DLLs. For mods that
+compile against Harmony, set `RimWorldUseHarmony` to `true` before the
+import. Use `HarmonyAssembly` to override the Workshop path. To keep
+symbols outside Release builds, set `RimWorldKeepDebugSymbols` to `true`.
+
 The [harness build](Tests/InGame/README.md#build-a-harness) and
-[documentation examples](Tests/Examples.targets) share the compiler
-settings, output paths and game references in
-[TestProject.targets](Tests/TestProject.targets). Keep the mod's own
-dependencies in each project. Copy `Tests/Directory.Build.props` from an
-existing mod for direct builds and standalone CodeQL restore.
+[documentation examples](Tests/Examples.targets) use the same compiler
+and game settings through [TestProject.targets](Tests/TestProject.targets).
+Their builds need the shared checkout. Each test project keeps its own
+dependencies and writes to `bin/`.
 
 To compile C# examples for other mod authors, start with `Tests/Examples/`
 from Old Wounds or Same Room Lovin'. Set `ExampleModDll` to the built DLL,
@@ -158,22 +187,22 @@ gives the line in the Markdown file. The check also covers:
   `GetTypeInAnyAssembly("...")`. It doesn't check the arguments, so call the
   same methods directly in the project's own code.
 
-CodeQL also scans each mod on GitHub. It doesn't use the shared workflow, so
-each mod's `Directory.Build.targets` names the same two packages for it.
-Copy that file from an existing mod when you add a new one.
+CodeQL scans each mod separately. With no game or shared checkout, it
+can still restore the reference packages from `Directory.Build.targets`.
+The test projects get their fallback framework from `Tests/Directory.Build.props`.
 
 ### When RimWorld or Harmony updates
 
-The package versions are written in the shared workflow and in every mod.
-Change them together, or the mod's `Build the C# code` job fails.
+The shared workflow and CodeQL use the versions in
+[CodeQL.targets](Tests/CodeQL.targets).
 
 1. Test the mods on the new version of RimWorld or the Harmony mod. Wait
    for the matching version of `Krafs.Rimworld.Ref` or `Lib.Harmony.Ref` on
    NuGet if it isn't there yet.
-2. In the [shared workflow](.github/workflows/mod.yml), change
-   `RIMREF_VERSION` and `RIMREF_SHA256` for RimWorld, or `HARMONY_VERSION`
-   and `HARMONY_SHA256` for Harmony. The command below prints the checksum.
-3. In each mod's `Directory.Build.targets`, set the same version.
+2. Update the package's `Version` in `Tests/CodeQL.targets`.
+3. Update `RIMREF_SHA256` or `HARMONY_SHA256` in the
+   [shared workflow](.github/workflows/mod.yml). The command below prints
+   the checksum.
 4. Push the common commit, [update each mod's pin](#manage-common-revisions)
    and commit the pin with that mod's `Directory.Build.targets`.
 5. After pushing a mod's default branch, open its CodeQL run on GitHub. The
@@ -181,9 +210,9 @@ Change them together, or the mod's `Build the C# code` job fails.
    A pull request's scan can't confirm this, because it reuses the default
    branch's results for unchanged files.
 
-The check compares the two places with each other, not with the installed
-game. If both are old, the build can fail or hide a change in the game's
-API. Release builds use the installed game and Harmony.
+The check doesn't compare the packages with the installed game. Old
+packages can hide an API change. Release builds use the installed game
+and the mod's own dependencies.
 
 This prints the checksum of a RimRef version. For Harmony, use the package
 name `lib.harmony.ref`.

@@ -34,6 +34,10 @@ setup() {
   copy="$mods/$package"
   mkdir -p "$area/repo/$project_dir" "$mods/Other/About"
   cp "$ROOT/$project" "$area/repo/$project"
+  if [ -f "$ROOT/Tests/ModBuild.targets" ]; then
+    mkdir -p "$area/repo/Tests"
+    cp "$ROOT/Tests/ModBuild.targets" "$area/repo/Tests/"
+  fi
   if [ "$entry" = direct ]; then
     mkdir -p "$area/repo/Tests/Deploy"
     cp "$ROOT/Tests/Deploy/RimWorld.targets" "$area/repo/Tests/Deploy/"

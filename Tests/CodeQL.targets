@@ -1,0 +1,10 @@
+<Project>
+  <!--
+    pins update copies this file to Directory.Build.targets for standalone CodeQL restores.
+    The shared workflow reads the same versions. A real build still requires the game DLLs.
+  -->
+  <ItemGroup Condition="!Exists('$(RimWorldManagedDir)/Assembly-CSharp.dll')">
+    <PackageReference Include="Krafs.Rimworld.Ref" Version="1.7.5041" PrivateAssets="all" />
+    <PackageReference Include="Lib.Harmony.Ref" Version="3.0.0-rc.11" PrivateAssets="all" />
+  </ItemGroup>
+</Project>

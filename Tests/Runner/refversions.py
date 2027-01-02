@@ -1,13 +1,12 @@
-"""Check that a mod gives CodeQL the reference packages the shared workflow builds with.
+"""Read the shared build versions and check each package a mod uses for CodeQL."""
 
-Run it from the mod's root with RIMREF_VERSION and HARMONY_VERSION set, as in mod.yml.
-"""
-
-import os
+import argparse
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+SHARED = Path(__file__).resolve().parents[1] / "CodeQL.targets"
 TARGETS = Path("Directory.Build.targets")
 PACKAGES = {
     "krafs.rimworld.ref": "RIMREF_VERSION",
@@ -43,30 +42,57 @@ def problems(text, versions):
     ]
 
 
+def shared_versions():
+    """Only literal NuGet versions from the pinned checkout may enter the workflow."""
+    versions = {}
+    for package, version in references(SHARED.read_bytes()):
+        if package not in PACKAGES or package in versions:
+            raise ValueError(f"Unexpected or duplicate package: {package}")
+        if not version or not re.fullmatch(
+            r"[0-9]+(?:\.[0-9]+){2}(?:-[a-zA-Z0-9.-]+)?", version
+        ):
+            raise ValueError(f"Invalid version for {package}")
+        versions[package] = version
+    for package in PACKAGES:
+        if package not in versions:
+            raise ValueError(f"Missing package: {package}")
+    return versions
+
+
 def main():
-    missing = [name for name in PACKAGES.values() if not os.environ.get(name)]
-    if missing:
-        print(f"::error::Not set: {', '.join(missing)}")
-        return 2
-    if not TARGETS.is_file():
-        print(
-            f"::notice::No {TARGETS}, so CodeQL can't see RimWorld's or Harmony's types."
-        )
-        return 0
-    versions = {package: os.environ[name] for package, name in PACKAGES.items()}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--github-env", type=Path, help="append the shared versions to GITHUB_ENV"
+    )
+    args = parser.parse_args()
     try:
-        text = TARGETS.read_bytes()
-        found = problems(text, versions)
-    except ET.ParseError as error:
-        found = [f"This isn't valid XML: {error}"]
-    for problem in found:
-        print(f"::error file={TARGETS}::{problem}")
-    if not found:
+        versions = shared_versions()
+    except (OSError, ET.ParseError, ValueError) as error:
+        print(f"::error::{SHARED.name}: {error}")
+        return 2
+    if TARGETS.is_file():
+        try:
+            text = TARGETS.read_bytes()
+            found = problems(text, versions)
+        except ET.ParseError as error:
+            found = [f"This isn't valid XML: {error}"]
+        for problem in found:
+            print(f"::error file={TARGETS}::{problem}")
+        if found:
+            return 1
         used = {package for package, _ in references(text)}
         for package, version in versions.items():
             state = "matches" if package in used else "isn't referenced"
             print(f"{package} {version}: {state}")
-    return 1 if found else 0
+    else:
+        print(
+            f"::notice::No {TARGETS}, so CodeQL can't see RimWorld's or Harmony's types."
+        )
+    if args.github_env:
+        with args.github_env.open("a", encoding="utf-8") as output:
+            for package, version in versions.items():
+                print(f"{PACKAGES[package]}={version}", file=output)
+    return 0
 
 
 if __name__ == "__main__":

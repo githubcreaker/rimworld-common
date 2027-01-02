@@ -1767,6 +1767,36 @@ class Runner(RunnerFixture):
         with self.assertRaises(release.Failure):
             self.prepare("--with-mod", str(self.root / "other"))
 
+    def test_validate_checks_the_build_import_and_each_local_copy(self):
+        project = self.repo / "Source/Demo.csproj"
+        write(
+            project, '<Project><Import Project="../Tests/ModBuild.targets"/></Project>'
+        )
+        copies = {
+            "Tests/ModBuild.targets": "ModBuild.targets",
+            "Directory.Build.targets": "CodeQL.targets",
+            "Tests/Directory.Build.props": "TestDefaults.targets",
+        }
+        for name, source in copies.items():
+            write(self.repo / name, (HERE / source).read_text())
+        with contextlib.chdir(self.repo):
+            self.assertEqual(validate.main([]), 0)
+            for name in copies:
+                path = self.repo / name
+                old = path.read_bytes()
+                path.write_text("<Project/>")
+                with self.assertRaisesRegex(release.Failure, f"{name}.*differs"):
+                    validate.main([])
+                path.unlink()
+                with self.assertRaisesRegex(release.Failure, f"{name}.*missing"):
+                    validate.main([])
+                path.write_bytes(old)
+            project.write_text(
+                '<Project><Import Project="ModBuild.targets"/></Project>'
+            )
+            with self.assertRaisesRegex(release.Failure, "must import Tests/ModBuild"):
+                validate.main([])
+
     def test_validate_detects_drift_in_the_offline_deployment_target(self):
         project = self.repo / "Source/Demo.csproj"
         target = self.repo / "Tests/Deploy/RimWorld.targets"

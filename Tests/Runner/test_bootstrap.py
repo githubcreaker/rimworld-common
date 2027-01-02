@@ -479,6 +479,56 @@ mods = [{workshop_id = "111", package_id = "some.mod", name = "Some Mod"}]
 
 
 class Pins(Checkout):
+    def install_build(self):
+        for name, source in pins.BUILD_FILES.items():
+            (self.mod / name).write_bytes((self.common / source).read_bytes())
+        git(self.mod, "add", "--", *pins.BUILD_FILES)
+        git(self.mod, "commit", "-qm", "Use the shared build files")
+
+    def test_pin_refreshes_all_build_copies_only_for_mods_using_the_shared_build(self):
+        self.install_build()
+        other = self.make_mod("Own build")
+        custom = other / "Directory.Build.targets"
+        custom.write_text("<Project/>")
+        for source in pins.BUILD_FILES.values():
+            new_pin = self.advance(source)
+        self.assertIn("build file differs", self.pins("status"))
+        self.assertIn("3 build file(s)", self.pins("update", "--all", "--dry-run"))
+        self.assertEqual((self.mod / release.LOCK).read_bytes(), self.pin)
+        for name, source in pins.BUILD_FILES.items():
+            self.assertNotEqual(
+                (self.mod / name).read_bytes(), (self.common / source).read_bytes()
+            )
+        self.assertIn("3 build file(s)", self.pins("update", "--all"))
+        for name, source in pins.BUILD_FILES.items():
+            self.assertEqual(
+                (self.mod / name).read_bytes(), (self.common / source).read_bytes()
+            )
+        self.assertNotIn("build file differs", self.pins("status"))
+        self.assertFalse((other / pins.BUILD).exists())
+        self.assertEqual(custom.read_text(), "<Project/>")
+        for root in self.mod, other:
+            self.assertEqual((root / release.LOCK).read_bytes(), new_pin)
+
+    def test_a_changed_or_linked_build_file_stops_the_whole_pin_update(self):
+        self.install_build()
+        other = self.make_mod("Another mod")
+        build = self.mod / pins.BUILD
+        original = build.read_bytes()
+        self.advance(pins.BUILD)
+        local = self.mod / "Directory.Build.targets"
+        local.write_text("<Project/>")
+        self.assertIn("Local changes", self.pins("update", "--all", expected=2))
+        git(self.mod, "commit", "-qm", "Customize CodeQL", "--", local.name)
+        self.assertIn("custom build file", self.pins("update", "--all", expected=2))
+        local.unlink()
+        local.symlink_to(self.common / "Tests/CodeQL.targets")
+        self.assertIn("regular file", self.pins("update", "--all", expected=2))
+        self.assertTrue(local.is_symlink())
+        self.assertEqual(build.read_bytes(), original)
+        for root in self.mod, other:
+            self.assertEqual((root / release.LOCK).read_bytes(), self.pin)
+
     def install_deploy(self):
         path = self.mod / pins.DEPLOY
         path.parent.mkdir()

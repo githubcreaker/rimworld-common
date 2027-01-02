@@ -12,6 +12,13 @@ from release import LOCK, SETTINGS, Failure, git, git_text, say
 
 WORKFLOW = ".github/workflows/mod.yml"
 DEPLOY = "Tests/Deploy/RimWorld.targets"
+BUILD = "Tests/ModBuild.targets"
+# The project imports BUILD explicitly. MSBuild discovers the other two by name.
+BUILD_FILES = {
+    BUILD: BUILD,
+    "Directory.Build.targets": "Tests/CodeQL.targets",
+    "Tests/Directory.Build.props": "Tests/TestDefaults.targets",
+}
 REPOSITORY = bootstrap.REMOTE.removeprefix("https://github.com/").removesuffix(".git")
 # GitHub accepts only fixed text here, so each mod names the commit it pins again.
 CALL = re.compile(
@@ -114,34 +121,70 @@ def launcher_change(root, common, revision, new):
     return path, old, new
 
 
-def deploy_copy(root):
-    """Direct builds use the checked-in target even when the common checkout is absent."""
-    path = root / DEPLOY
+def local_copy(root, name):
+    """Never follow a link in a local MSBuild file or one of its parents."""
+    path = root / name
     if path.resolve() != path or (path.exists() and not path.is_file()):
         raise Failure(f"Expected a regular file at {path}")
     return workshop.read_text(path)
 
 
-def check_deploy(root, project):
-    """Return whether the project opts into direct deployment, checking both halves of the import."""
+def check_build_files(root, project):
+    """Check the offline copies a project uses. Return whether it deploys directly."""
     xml = release.parse_xml(project.read_bytes())
     if xml is None:
         raise Failure(f"{project} isn't valid XML")
     imports = [
         entry.get("Project", "").replace("\\", "/") for entry in xml.iter("Import")
     ]
-    copy = deploy_copy(root)
-    if copy is None and not any(
-        Path(name).name == "RimWorld.targets" for name in imports
-    ):
-        return False
-    if not any((project.parent / name).resolve() == root / DEPLOY for name in imports):
-        raise Failure(f"{project} must import {DEPLOY}")
-    if copy != (release.COMMON.parent / DEPLOY).read_text(encoding="utf-8"):
-        raise Failure(
-            f"{DEPLOY} is missing or differs from rimworld-common. Check the pin and restore the shared target"
-        )
-    return True
+
+    def imported(name):
+        if local_copy(root, name) is None and not any(
+            Path(item).name == Path(name).name for item in imports
+        ):
+            return False
+        if not any(
+            (project.parent / item).resolve() == root / name for item in imports
+        ):
+            raise Failure(f"{project} must import {name}")
+        return True
+
+    files = BUILD_FILES.copy() if imported(BUILD) else {}
+    direct = imported(DEPLOY)
+    if direct:
+        files[DEPLOY] = DEPLOY
+    for name, source in files.items():
+        if local_copy(root, name) != (release.COMMON.parent / source).read_text(
+            encoding="utf-8"
+        ):
+            raise Failure(
+                f"{name} is missing or differs from rimworld-common. Check the pin and restore the shared file"
+            )
+    return direct
+
+
+def build_changes(root, common, revision, sources, update):
+    """Opt in to the build and deployment files separately. Preserve any custom versions."""
+    files = {}
+    for name in (BUILD, DEPLOY):
+        if local_copy(root, name) is not None or git(root, "ls-files", "--", name):
+            files.update(BUILD_FILES if name == BUILD else {DEPLOY: DEPLOY})
+    for name, source in files.items():
+        old = local_copy(root, name)
+        if old == sources[source]:
+            continue
+        path = root / name
+        kind = "deploy target" if name == DEPLOY else "build file"
+        if update:
+            if git(root, "status", "--porcelain", "--", name):
+                raise Failure(f"Local changes to {path}")
+            if (
+                not revision
+                or not git(common, "ls-tree", revision, "--", source)
+                or git(common, "show", f"{revision}:{source}").decode() != old
+            ):
+                raise Failure(f"Refusing to overwrite a custom {kind} at {path}")
+        yield kind, (path, old, sources[source])
 
 
 def workflow_calls(root):
@@ -185,7 +228,10 @@ def main(argv, repo=None):
     target = git_text(common, "rev-parse", "--verify", "HEAD^{commit}")
     expected = committed_pin(common, target)
     launcher_source = git(common, "show", f"{target}:Tests/Release/bootstrap.py")
-    deploy_source = git(common, "show", f"{target}:{DEPLOY}").decode()
+    sources = {
+        source: git(common, "show", f"{target}:{source}").decode()
+        for source in (DEPLOY, *BUILD_FILES.values())
+    }
     if update and release.fingerprint() != expected:
         raise Failure("The common checkout differs from its committed tools")
     if not update and git(common, "status", "--porcelain", "--", "Tests"):
@@ -203,6 +249,7 @@ def main(argv, repo=None):
     errors = False
     launchers = []
     targets = []
+    builds = []
     workflows = []
     for root in roots:
         short = "-"
@@ -223,24 +270,13 @@ def main(argv, repo=None):
                 if git(root, "status", "--porcelain", "--", LOCK):
                     raise Failure(f"Local changes to {LOCK}, leaving it untouched")
                 changes.append((root / LOCK, pin, expected))
-            # A mod opts in by checking in the shared target. Don't install one
-            # in projects with no direct deployment support, or overwrite edits.
-            old = deploy_copy(root)
-            if old != deploy_source and (
-                old is not None or git(root, "ls-files", "--", DEPLOY)
-            ):
-                state += ", deploy target differs"
+            for kind, change in build_changes(root, common, revision, sources, update):
+                state += f", {kind} differs ({change[0].relative_to(root)})"
                 if update:
-                    if git(root, "status", "--porcelain", "--", DEPLOY):
-                        raise Failure(f"Local changes to {root / DEPLOY}")
-                    if (
-                        not revision
-                        or git(common, "show", f"{revision}:{DEPLOY}").decode() != old
-                    ):
-                        raise Failure(
-                            f"Refusing to overwrite a custom deploy target at {root / DEPLOY}"
-                        )
-                    targets.append((root / DEPLOY, old, deploy_source))
+                    if kind == "deploy target":
+                        targets.append(change)
+                    else:
+                        builds.append(change)
             for path, text, commits in workflow_calls(root):
                 if revision and commits != {revision}:
                     state += f", {path.name} names another commit"
@@ -270,9 +306,11 @@ def main(argv, repo=None):
         count = f"{len(changes)} pin(s), {len(workflows)} workflow(s) and {len(launchers)} launcher(s)"
         if targets:
             count += f", {len(targets)} deploy target(s)"
+        if builds:
+            count += f", {len(builds)} build file(s)"
         if args.dry_run:
             say(f"Would update {count}")
         else:
-            workshop.replace_files(changes + workflows + launchers + targets)
+            workshop.replace_files(changes + workflows + launchers + targets + builds)
             say(f"Updated {count}. Review the changes before committing")
     return 0

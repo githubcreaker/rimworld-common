@@ -1,4 +1,4 @@
-"""Evaluate the test projects with MSBuild, without a game installation or NuGet restore."""
+"""Evaluate mod and test projects with MSBuild, without a game installation or NuGet restore."""
 
 import json
 import os
@@ -11,14 +11,23 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "Release"))
+import pins
 import release
 
-TARGETS = ("TestProject.targets", "InGame/Harness.targets", "Examples.targets")
+TARGETS = (
+    "ModBuild.targets",
+    "TestProject.targets",
+    "InGame/Harness.targets",
+    "Examples.targets",
+)
 
 
 class Pin(unittest.TestCase):
     def test_shared_build_files_are_pinned(self):
-        self.assertLessEqual(set(TARGETS), release.common_hashes().keys())
+        self.assertLessEqual(
+            set(TARGETS) | {"CodeQL.targets", "TestDefaults.targets"},
+            release.common_hashes().keys(),
+        )
 
 
 @unittest.skipUnless(
@@ -62,7 +71,16 @@ class Projects(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def msbuild(self, *options, failure=None):
+    def msbuild(self, *options, failure=None, standalone=False):
+        defaults = (
+            []
+            if standalone
+            else [
+                f"-p:RimWorldCommonTests={self.shared}",
+                f"-p:RimWorldManagedDir={self.game}",
+                f"-p:Python={sys.executable}",
+            ]
+        )
         result = subprocess.run(
             [
                 "dotnet",
@@ -70,9 +88,7 @@ class Projects(unittest.TestCase):
                 self.project,
                 "-nologo",
                 "-nodeReuse:false",
-                f"-p:RimWorldCommonTests={self.shared}",
-                f"-p:RimWorldManagedDir={self.game}",
-                f"-p:Python={sys.executable}",
+                *defaults,
                 *options,
             ],
             cwd=self.project.parent,
@@ -88,6 +104,166 @@ class Projects(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 0, output)
         return result.stdout
+
+    def standalone(self, properties="", items=""):
+        """A mod checkout with just its three local copies and a project."""
+        root = self.root / "a mod"
+        for name, source in pins.BUILD_FILES.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(TESTS.parent / source, path)
+        self.project = root / "Source/Mod/Probe.csproj"
+        self.project.parent.mkdir(parents=True, exist_ok=True)
+        self.project.write_text(
+            f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Version>2.3.4</Version>
+    <OutputPath>../../Mod/Assemblies/</OutputPath>
+    {properties}
+  </PropertyGroup>
+  <Import Project="../../Tests/ModBuild.targets" />
+  <ItemGroup>{items}</ItemGroup>
+</Project>"""
+        )
+        return root
+
+    def inspect_build(self, *options):
+        data = json.loads(
+            self.msbuild(
+                "-getProperty:TargetFramework,Version,TargetPath,ImplicitUsings,LangVersion,DebugType,DebugSymbols,Nullable,Deterministic,IncludeSourceRevisionInInformationalVersion,GenerateDependencyFile,ProduceReferenceAssembly",
+                "-getItem:Reference,PackageReference",
+                *options,
+                standalone=True,
+            )
+        )
+        return data["Properties"], data["Items"]
+
+    def test_direct_mod_build_keeps_package_layout_and_ignores_unrequested_harmony(
+        self,
+    ):
+        root = self.standalone()
+        props, items = self.inspect_build(
+            "-p:Configuration=Release",
+            f"-p:RimWorldManagedDir={self.game}",
+            "-p:HarmonyAssembly=missing.dll",
+            "-t:CheckRimWorldManagedDir,CheckHarmonyAssembly",
+        )
+        self.assertEqual(
+            Path(props.pop("TargetPath")), root / "Mod/Assemblies/Probe.dll"
+        )
+        self.assertEqual(
+            props,
+            {
+                "Version": "2.3.4",
+                "TargetFramework": "net10.0",
+                "LangVersion": "latest",
+                "Nullable": "annotations",
+                "ImplicitUsings": "disable",
+                "Deterministic": "true",
+                "IncludeSourceRevisionInInformationalVersion": "false",
+                "DebugType": "none",
+                "DebugSymbols": "false",
+                "GenerateDependencyFile": "false",
+                "ProduceReferenceAssembly": "false",
+            },
+        )
+        self.assertFalse(items["PackageReference"])
+        self.assertEqual(
+            [
+                (r["Identity"], Path(r["HintPath"]), r["Private"])
+                for r in items["Reference"]
+            ],
+            [
+                (name, self.game / f"{name}.dll", "false")
+                for name in ("Assembly-CSharp", "UnityStubs")
+            ],
+        )
+        debug, _ = self.inspect_build("-p:Configuration=Debug")
+        self.assertEqual(debug["DebugType"], "none")
+
+    def test_steam_library_harmony_and_symbol_opt_ins_and_overrides(self):
+        self.standalone(
+            "<RimWorldUseHarmony>true</RimWorldUseHarmony><RimWorldKeepDebugSymbols>true</RimWorldKeepDebugSymbols>",
+            '<Reference Include="Waylith" HintPath="$(_RimWorldDir)Waylith.dll" Private="false"/>',
+        )
+        library = self.root / "other Steam library"
+        game = library / "common/RimWorld"
+        managed = (
+            game / "RimWorld.app/Contents/MacOS" if sys.platform == "darwin" else game
+        )
+        harmony = (
+            library / "workshop/content/294100/2009463077/1.7/Assemblies/0Harmony.dll"
+        )
+        install = f"-p:RimWorldInstallDir={game}"
+        debug, items = self.inspect_build(install, "-p:Configuration=Debug")
+        self.assertNotEqual(debug["DebugType"], "none")
+        self.assertEqual(
+            {r["Identity"]: Path(r["HintPath"]) for r in items["Reference"]},
+            {
+                "0Harmony": harmony,
+                **{
+                    name: managed / f"{name}.dll"
+                    for name in ("Assembly-CSharp", "UnityStubs", "Waylith")
+                },
+            },
+        )
+        self.msbuild(
+            install,
+            "-t:CheckHarmonyAssembly",
+            standalone=True,
+            failure="HarmonyAssembly",
+        )
+        override = self.root / "local/0Harmony.dll"
+        override.parent.mkdir()
+        override.touch()
+        props, items = self.inspect_build(
+            install,
+            f"-p:RimWorldManagedDir={self.game}/",
+            f"-p:HarmonyAssembly={override}",
+            "-p:Configuration=Release",
+            "-t:CheckRimWorldManagedDir,CheckHarmonyAssembly",
+        )
+        self.assertEqual(props["DebugType"], "none")
+        self.assertFalse(items["PackageReference"])
+        for ref in items["Reference"]:
+            self.assertEqual(ref["Private"], "false")
+            name = ref["Identity"]
+            self.assertEqual(
+                Path(ref["HintPath"]),
+                override if name == "0Harmony" else self.game / f"{name}.dll",
+            )
+
+    def test_codeql_can_restore_without_game_or_common_but_build_still_requires_them(
+        self,
+    ):
+        root = self.standalone()
+        option = f"-p:RimWorldManagedDir={self.root / 'no game'}"
+        for project, target, error in (
+            (self.project, "CheckRimWorldManagedDir", "RimWorldManagedDir"),
+            (
+                root / "Tests/Harness/Harness.csproj",
+                "RequireCommonTests",
+                "RimWorldCommonTests",
+            ),
+        ):
+            with self.subTest(project=project):
+                if project != self.project:
+                    project.parent.mkdir()
+                    project.write_text("""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TestBuildTargets>$(RimWorldCommonTests)/InGame/Harness.targets</TestBuildTargets></PropertyGroup>
+  <Import Project="$(TestBuildTargets)" Condition="Exists('$(TestBuildTargets)')" />
+</Project>""")
+                    self.project = project
+                props, items = self.inspect_build(option)
+                self.assertEqual(props["TargetFramework"], "net10.0")
+                self.assertEqual(
+                    [
+                        (r["Identity"], r["PrivateAssets"])
+                        for r in items["PackageReference"]
+                    ],
+                    [("Krafs.Rimworld.Ref", "all"), ("Lib.Harmony.Ref", "all")],
+                )
+                self.msbuild(option, f"-t:{target}", standalone=True, failure=error)
 
     def evaluated(self, *options):
         data = json.loads(
@@ -181,7 +357,7 @@ class Projects(unittest.TestCase):
     def test_missing_game_reference_names_the_override(self):
         self.write()
         (self.game / "UnityStubs.dll").unlink()
-        self.msbuild("-t:CheckTestReferences", failure="RimWorldManagedDir")
+        self.msbuild("-t:CheckRimWorldManagedDir", failure="RimWorldManagedDir")
 
     def test_examples_use_built_dll_local_support_and_current_markdown(self):
         dll = self.root / "a mod/Library.dll"

@@ -1,0 +1,54 @@
+<Project>
+  <!-- The mod imports its local copy. Keep it in sync with pins update. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>annotations</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <!-- Committing the DLL must not change the next build's version string. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' Or '$(RimWorldKeepDebugSymbols)' != 'true'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
+  <!-- RimWorld 1.7 keeps its DLLs beside the executable. An explicit path wins on every platform. -->
+  <PropertyGroup Condition="'$(RimWorldInstallDir)' == ''">
+    <RimWorldInstallDir Condition="$([MSBuild]::IsOSPlatform('OSX'))">$(HOME)/Library/Application Support/Steam/steamapps/common/RimWorld/</RimWorldInstallDir>
+    <RimWorldInstallDir Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(MSBuildProgramFiles32)/Steam/steamapps/common/RimWorld/</RimWorldInstallDir>
+    <RimWorldInstallDir Condition="$([MSBuild]::IsOSPlatform('Linux')) And Exists('$(HOME)/.local/share/Steam/steamapps/common/RimWorld')">$(HOME)/.local/share/Steam/steamapps/common/RimWorld/</RimWorldInstallDir>
+    <RimWorldInstallDir Condition="$([MSBuild]::IsOSPlatform('Linux')) And '$(RimWorldInstallDir)' == ''">$(HOME)/.steam/steam/steamapps/common/RimWorld/</RimWorldInstallDir>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(RimWorldInstallDir)' != ''">
+    <_RimWorldInstall>$([MSBuild]::EnsureTrailingSlash('$(RimWorldInstallDir)'))</_RimWorldInstall>
+    <RimWorldManagedDir Condition="'$(RimWorldManagedDir)' == '' And $([MSBuild]::IsOSPlatform('OSX'))">$(_RimWorldInstall)RimWorld.app/Contents/MacOS/</RimWorldManagedDir>
+    <RimWorldManagedDir Condition="'$(RimWorldManagedDir)' == ''">$(_RimWorldInstall)</RimWorldManagedDir>
+  </PropertyGroup>
+  <PropertyGroup>
+    <_RimWorldDir Condition="'$(RimWorldManagedDir)' != ''">$([MSBuild]::EnsureTrailingSlash('$(RimWorldManagedDir)'))</_RimWorldDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp" HintPath="$(_RimWorldDir)Assembly-CSharp.dll" Private="false" />
+    <Reference Include="UnityStubs" HintPath="$(_RimWorldDir)UnityStubs.dll" Private="false" />
+  </ItemGroup>
+  <Target Name="CheckRimWorldManagedDir" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(_RimWorldDir)Assembly-CSharp.dll') Or !Exists('$(_RimWorldDir)UnityStubs.dll')"
+           Text="RimWorld 1.7's Assembly-CSharp.dll and UnityStubs.dll are required in '$(_RimWorldDir)'. Pass -p:RimWorldInstallDir=&quot;/path/to/RimWorld&quot; or -p:RimWorldManagedDir=&quot;/path/to/folder&quot;." />
+  </Target>
+
+  <!-- Passing a path in CI doesn't opt a project into Harmony. -->
+  <PropertyGroup Condition="'$(RimWorldUseHarmony)' == 'true' And '$(HarmonyAssembly)' == '' And '$(_RimWorldInstall)' != ''">
+    <HarmonyAssembly>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(_RimWorldInstall)../../workshop/content/294100/2009463077/1.7/Assemblies/0Harmony.dll'))</HarmonyAssembly>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(RimWorldUseHarmony)' == 'true'">
+    <Reference Include="0Harmony" HintPath="$(HarmonyAssembly)" Private="false" />
+  </ItemGroup>
+  <Target Name="CheckHarmonyAssembly" BeforeTargets="ResolveAssemblyReferences" Condition="'$(RimWorldUseHarmony)' == 'true'">
+    <Error Condition="!Exists('$(HarmonyAssembly)')" Text="Harmony's 0Harmony.dll was not found at '$(HarmonyAssembly)'. Subscribe to Harmony on the Steam Workshop or pass -p:HarmonyAssembly=&quot;/path/to/0Harmony.dll&quot;." />
+  </Target>
+</Project>

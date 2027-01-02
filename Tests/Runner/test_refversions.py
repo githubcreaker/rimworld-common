@@ -1,6 +1,6 @@
 """Tests of refversions.py, each run as the shared workflow runs it."""
 
-import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +14,9 @@ HARMONY = '<PackageReference Include="Lib.Harmony.Ref" Version="3.0.0-rc.11" />'
 
 
 class ReferenceVersions(unittest.TestCase):
-    def check(self, items, code, *expected, env=VERSIONS, project="<Project>"):
+    def check(
+        self, items, code, *expected, shared=RIMREF + HARMONY, project="<Project>"
+    ):
         """Run the check on a file with these items, or on no file if None."""
         with tempfile.TemporaryDirectory() as folder:
             if items is not None:
@@ -22,15 +24,25 @@ class ReferenceVersions(unittest.TestCase):
                     f"{project}<ItemGroup>{items}</ItemGroup></Project>",
                     encoding="utf-8",
                 )
-            clean = {k: v for k, v in os.environ.items() if k not in VERSIONS}
+            script = Path(folder, "Runner", "refversions.py")
+            script.parent.mkdir()
+            shutil.copyfile(SCRIPT, script)
+            Path(folder, "CodeQL.targets").write_text(f"<Project>{shared}</Project>")
+            output = Path(folder, "github-env")
+            output.write_text("OTHER=value\n")
             result = subprocess.run(
-                [sys.executable, "-I", str(SCRIPT)],
+                [sys.executable, "-I", script, "--github-env", output],
                 cwd=folder,
-                env=clean | env,
                 capture_output=True,
                 text=True,
                 timeout=60,
                 check=False,
+            )
+            exported = output.read_text().splitlines()
+            self.assertEqual(exported[0], "OTHER=value")
+            self.assertEqual(
+                exported[1:],
+                [f"{k}={v}" for k, v in VERSIONS.items()] if not code else [],
             )
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
@@ -88,10 +100,39 @@ class ReferenceVersions(unittest.TestCase):
     def test_invalid_xml_fails(self):
         self.check("<PackageReference>", 1, "This isn't valid XML")
 
-    def test_an_unset_version_never_passes(self):
+    def test_incomplete_or_unsafe_shared_versions_stop_the_workflow(self):
+        for shared in (
+            RIMREF,
+            HARMONY,
+            RIMREF + RIMREF + HARMONY,
+            RIMREF + HARMONY.replace("3.0.0-rc.11", ""),
+            RIMREF.replace("5041", "5041&#10;OTHER=malicious") + HARMONY,
+            HARMONY + "<bad>",
+        ):
+            with self.subTest(shared):
+                self.check(None, 2, "::error::CodeQL.targets", shared=shared)
+
+    def test_workflow_exports_versions_from_the_pinned_source(self):
+        root = SCRIPT.parents[2]
+        workflow = (root / ".github/workflows/mod.yml").read_text()
+        export = 'refversions.py --github-env "$GITHUB_ENV"'
+        self.assertIn(export, workflow)
         for name in VERSIONS:
-            with self.subTest(name):
-                self.check(RIMREF, 2, name, env={**VERSIONS, name: ""})
+            self.assertNotIn(f"{name}:", workflow)
+            self.assertLess(workflow.index(export), workflow.index(f'"${name}"'))
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder, "github-env")
+            subprocess.run(
+                [sys.executable, "-I", SCRIPT, "--github-env", output],
+                cwd=folder,
+                capture_output=True,
+                check=True,
+                timeout=60,
+            )
+            self.assertEqual(
+                {line.split("=")[0] for line in output.read_text().splitlines()},
+                set(VERSIONS),
+            )
 
 
 if __name__ == "__main__":

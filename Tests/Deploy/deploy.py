@@ -78,7 +78,7 @@ def main(config, argv, test=False):
     if workshop.text_of(workshop.about(source), "packageId") != config.package_id:
         raise release.Failure(f"{source} doesn't have package ID {config.package_id}")
     if test:
-        direct = pins.check_deploy(root, project)
+        direct = pins.check_build_files(root, project)
         suite = [
             "bash",
             str(HERE / "run.sh"),

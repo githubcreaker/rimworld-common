@@ -1,0 +1,11 @@
+<Project>
+  <!-- The runner passes its own Tests folder. A direct build defaults to the sibling checkout. -->
+  <PropertyGroup>
+    <RimWorldCommonTests Condition="'$(RimWorldCommonTests)' == ''">$(MSBuildThisFileDirectory)../../rimworld-common/Tests</RimWorldCommonTests>
+    <!-- CodeQL restores the reference packages without a common checkout. -->
+    <TargetFramework Condition="!Exists('$(RimWorldCommonTests)/TestProject.targets')">net10.0</TargetFramework>
+  </PropertyGroup>
+  <Target Name="RequireCommonTests" BeforeTargets="PrepareForBuild" Condition="!Exists('$(TestBuildTargets)')">
+    <Error Text="Missing '$(TestBuildTargets)'. Check out rimworld-common beside the mod or pass -p:RimWorldCommonTests=&quot;/path/to/rimworld-common/Tests&quot;." />
+  </Target>
+</Project>
