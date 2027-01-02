@@ -63,7 +63,12 @@ jobs:
       HARMONY_VERSION: 3.0.0-rc.11
       HARMONY_SHA256: b57dece7662dd9c5b59912191d9cd77b471ec9d0fd33dc66d78ba56d698263a8
     steps:
-      - *checkout-mod
+      # Only this job needs the base commit, including the start of a multi-commit push.
+      - uses: actions/checkout@v7
+        with:
+          path: mod
+          persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
@@ -96,8 +101,15 @@ jobs:
           git ls-files -z -- 'Tests/*.csproj' | xargs -0 -r -n 1 "${build[@]}"
       - name: Review nullable and .NET analyzer warnings (informational)
         continue-on-error: true
+        env:
+          WARNING_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |-
+          set --
+          if [[ -n "$WARNING_BASE" && "$WARNING_BASE" != 0000000000000000000000000000000000000000 ]]; then
+            set -- --baseline "$WARNING_BASE"
+          fi
           python3 -I ../rimworld-common/Tests/run.py analyze \
+            "$@" --summary "$GITHUB_STEP_SUMMARY" \
             --game "$RUNNER_TEMP/krafs.rimworld.ref/ref/net10.0" \
             --harmony "$RUNNER_TEMP/lib.harmony.ref/ref/netstandard2.0/0Harmony.dll"
       # Reference assemblies can compile these tests but cannot run game code.

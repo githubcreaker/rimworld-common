@@ -2,14 +2,13 @@
 
 import argparse
 import os
-import re
 import sys
 import tempfile
-from collections import Counter
 from pathlib import Path
 
 import bootstrap
 import release
+import warning_report
 import workshop
 
 HERE = Path(__file__).resolve().parent
@@ -52,7 +51,14 @@ def options(command, argv):
         default=harmony / release.HARMONY_DLL,
         help="0Harmony.dll",
     )
-    if not analysis:
+    if analysis:
+        parser.add_argument(
+            "--baseline", metavar="REV", help="compare with this local Git revision"
+        )
+        parser.add_argument(
+            "--summary", type=Path, help="append a Markdown report to this file"
+        )
+    else:
         parser.add_argument("--property", help="run only this named property")
         parser.add_argument("--seed", type=int, help="unsigned 32-bit seed (default 1)")
         select = parser.add_mutually_exclusive_group()
@@ -83,16 +89,67 @@ def options(command, argv):
     return args
 
 
-def summarize(log, repo):
-    counts = Counter()
-    for line in log.read_text(encoding="utf-8-sig").splitlines():
-        if match := re.search(r"\bwarning ([\w-]+):", line):
-            counts[match[1]] += 1
-        # MSBuild prefixes file log messages with the worker and project numbers.
-        print(re.sub(r"^\s*\d+(?::\d+)?>", "", line).replace(str(repo) + os.sep, ""))
-    print(f"Informational C# analysis: {counts.total()} warning(s)")
-    for rule, count in counts.most_common():
-        print(f"  {rule}: {count}")
+def build_command(config, repo, out, game, harmony):
+    # A project's own build targets may write outside its output folder.
+    if any(path.is_symlink() for path in repo.rglob("*")):
+        raise release.Failure(
+            "Diagnostic builds need a snapshot without symbolic links"
+        )
+    return [
+        "dotnet",
+        "build",
+        repo / config.build.project,
+        "-c",
+        "Release",
+        "-o",
+        out,
+        "--disable-build-servers",
+        "--no-incremental",
+        "-nologo",
+        "-p:DeployToRimWorld=false",
+        f"-p:RimWorldManagedDir={game}/",
+        f"-p:HarmonyAssembly={harmony}",
+        f"-p:HarmonyDll={harmony}",
+        f"-p:RimWorldCommonTests={HERE.parent}",
+    ]
+
+
+def analyze(config, repo, root, game, harmony):
+    log = root / "warnings.txt"
+    build = build_command(config, repo, root / "out", game, harmony)
+    build.extend((*ANALYSIS, "-clp:ErrorsOnly", f"-flp:WarningsOnly;LogFile={log}"))
+    status = bootstrap.run_tool(
+        build, cwd=repo, env=dict(os.environ, DOTNET_CLI_UI_LANGUAGE="en-US")
+    )
+    if status:
+        print(f"FAILED: analyze build exited with {status}", file=sys.stderr)
+        return status, None
+    return 0, warning_report.read(log, repo)
+
+
+def compare(args, config, repo, root, game, harmony):
+    status, current = analyze(config, repo, root, game, harmony)
+    if status:
+        warning_report.summary(
+            args.summary, ["The current analysis build failed. See the step log."]
+        )
+        return status
+    previous = None
+    commit = args.baseline
+    if commit:
+        try:
+            base = release.clone(Path.cwd(), commit, root / "baseline/mod")
+            commit = base.commit
+            old = release.read_config(base.dir)
+            if not old.build:
+                raise release.Failure("baseline has no [build] project")
+            status, previous = analyze(old, base.dir, base.dir.parent, game, harmony)
+            if status in bootstrap.STOP_CODES:
+                return status
+        except (release.Failure, OSError) as error:
+            print(f"Cannot analyze the baseline: {error}", file=sys.stderr)
+    warning_report.report(current, previous, commit, args.summary)
+    return 0
 
 
 def main(config, command, argv):
@@ -100,58 +157,29 @@ def main(config, command, argv):
     if not config.build:
         raise release.Failure(f"{command} needs a [build] project")
     game, harmony = args.game.resolve(), args.harmony.resolve()
-    analysis = command == "analyze"
     with tempfile.TemporaryDirectory(prefix="rimworld-csharp-") as temp:
         root = Path(temp).resolve()
         repo = release.snapshot(Path.cwd(), root / "mod").dir
-        # A project's own build targets may write outside its output folder.
-        if any(path.is_symlink() for path in repo.rglob("*")):
-            raise release.Failure(
-                "Diagnostic builds need a snapshot without symbolic links"
+        if command == "analyze":
+            return compare(args, config, repo, root, game, harmony)
+        out = root / "out"
+        build = build_command(config, repo, out, game, harmony)
+        tests = repo / "Tests/Properties"
+        if not any(tests.glob("*.cs")):
+            raise release.Failure("No property tests in Tests/Properties")
+        build.extend(
+            (
+                *EXECUTABLE,
+                f"-p:CustomAfterMicrosoftCommonTargets={HERE / 'Properties.targets'}",
+                f"-p:ModProperties={tests}",
             )
-        project = repo / config.build.project
-        out, warnings = root / "out", root / "warnings.txt"
-        build = [
-            "dotnet",
-            "build",
-            project,
-            "-c",
-            "Release",
-            "-o",
-            out,
-            "--disable-build-servers",
-            "--no-incremental",
-            "-nologo",
-            "-p:DeployToRimWorld=false",
-            f"-p:RimWorldManagedDir={game}/",
-            f"-p:HarmonyAssembly={harmony}",
-            f"-p:HarmonyDll={harmony}",
-            f"-p:RimWorldCommonTests={HERE.parent}",
-        ]
-        if analysis:
-            build.extend(
-                (*ANALYSIS, "-clp:ErrorsOnly", f"-flp:WarningsOnly;LogFile={warnings}")
-            )
-        else:
-            tests = repo / "Tests/Properties"
-            if not any(tests.glob("*.cs")):
-                raise release.Failure("No property tests in Tests/Properties")
-            build.extend(
-                (
-                    *EXECUTABLE,
-                    f"-p:CustomAfterMicrosoftCommonTargets={HERE / 'Properties.targets'}",
-                    f"-p:ModProperties={tests}",
-                )
-            )
+        )
         status = bootstrap.run_tool(
             build, cwd=repo, env=dict(os.environ, DOTNET_CLI_UI_LANGUAGE="en-US")
         )
         if status:
             print(f"FAILED: {command} build exited with {status}", file=sys.stderr)
             return status
-        if analysis:
-            summarize(warnings, repo)
-            return 0
         if args.build_only:
             print("Compiled property tests only. No cases ran.")
             return 0

@@ -216,11 +216,32 @@ the path to `0Harmony.dll` if the mod needs it.
 
 `analyze` enables nullable reference checks, the SDK's recommended
 .NET analyzers and checked integer arithmetic in the diagnostic build.
-It lists findings by file and counts warnings by rule. The SDK version
-can change the results. This build doesn't execute the code, so it
-can't detect overflow at runtime. A build error gives a nonzero exit
-code locally. Warnings don't. GitHub reports the analysis separately
-and lets the normal checks continue even if the analysis step fails.
+It lists findings by file and counts warnings by rule. This build
+doesn't execute the code, so it can't detect overflow at runtime.
+A build error gives a nonzero exit code locally. Warnings don't.
+
+GitHub Actions compares a pull request's merge with its base commit.
+For a push, it compares with the branch tip before the entire push.
+Both builds use the same runner, reference assemblies and shared tools.
+The job summary counts new, existing and resolved warnings and shows
+up to 50 new warnings. The step log lists them all. On a new branch,
+or if the earlier commit can't be read or built, the report gives the
+current total and marks the comparison unavailable. The analysis step
+is informational even if a build fails.
+
+To compare local changes with the last commit, run this from the mod
+checkout. Replace `HEAD` with any trusted local revision to build that
+version instead. Omit `--summary` for console output alone.
+
+```bash
+python3 -I Tests/run.py analyze --baseline HEAD --summary warnings.md
+```
+
+The comparison matches each occurrence by file, rule, diagnostic message
+and source line text when available. Moving a line or changing its
+indentation keeps the match. Editing that line or renaming the file can
+show a warning as resolved and a new one in its place. Identical warnings
+on identical lines in a file are counted together.
 
 ### Run and replay property tests
 
