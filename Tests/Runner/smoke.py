@@ -1,4 +1,8 @@
-"""Exercise a mod's release group with real builds and a fake game. No real logs, saves or Mods are touched."""
+"""Rehearse release groups with real builds and a stand-in for RimWorld.
+
+Use the development rules for the changelog and tags. Leave the real
+logs, saves and Mods folder alone. A rehearsal can never be published.
+"""
 
 import argparse
 import json
@@ -7,6 +11,11 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+
+if __name__ == "__main__":
+    # The isolated child runs qualification with the stand-in's environment.
+    here = Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(here / sub) for sub in ("Release", "InGame", "Runner")]
 
 import bootstrap
 import release
@@ -103,10 +112,8 @@ def main(args):
             [
                 sys.executable,
                 "-I",
-                str(release.COMMON / "run.py"),
-                "release",
-                "qualify",
-                "--worktree",
+                str(Path(__file__).resolve()),
+                str(proj.root),
                 *([] if options.all else ["--only", group]),
                 "--out",
                 str(out),
@@ -192,3 +199,14 @@ def main(args):
             f"PASSED {len(groups)} group(s) with a stand-in for RimWorld. No in-game behavior was tested."
         )
         return 0
+
+
+if __name__ == "__main__":
+    # Keep this entry point separate from the strict `release qualify` CLI.
+    if len(sys.argv) < 2 or not os.environ.get("FAKE_TAG"):
+        sys.exit("Run Tests/run.py test-runner to set up the stand-in first.")
+    sys.exit(
+        release.main(
+            ["qualify", "--worktree", *sys.argv[2:]], rehearsal_root=Path(sys.argv[1])
+        )
+    )

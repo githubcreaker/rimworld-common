@@ -120,12 +120,19 @@ changes two checks.
 The same checks for metadata, files, XML, pinned tools and prose still
 run. The launcher's separate `--dev` option selects local tools.
 
+`test-runner` automatically uses these changelog and tag rules for the
+default group, `--group NAME` and `--all`. It reads the working tree,
+including uncommitted notes, and checks tag history in the original
+mod checkout. You can rehearse every group before choosing the next
+version. The stand-in only tests a disposable snapshot, which can
+never qualify for publication.
+
 When ready to publish, choose the version, rename the draft to
 `## X.Y.Z` and update the version everywhere the mod records it. Rebuild
 any shipped DLL and run `python3 -I Tests/run.py release check --worktree`
 without `--development`. Follow the [release steps](#releasing-by-hand)
-from there. Only `check` accepts `--development`. Qualification and
-verification always use the release rules.
+from there. Only `check` accepts `--development`. The `release qualify`
+and `release verify` commands always use the release rules.
 
 ## qualify
 

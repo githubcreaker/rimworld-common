@@ -130,6 +130,7 @@ def vale(root, paths):
         [
             "vale",
             "--no-global",
+            "--no-skip",
             f"--config={root / '.vale.ini'}",
             "--no-exit",
             "--output=JSON",

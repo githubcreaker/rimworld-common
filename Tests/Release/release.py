@@ -2382,6 +2382,12 @@ def command_check(args):
 
 def command_qualify(args):
     root = repository_root()
+    # Only the stand-in uses development checks. Its disposable repository
+    # has no tags, so use the mod checkout for tag and ancestry checks.
+    rehearsal = args.rehearsal_root is not None
+    history = args.rehearsal_root if rehearsal else root
+    if rehearsal and not args.worktree:
+        raise Failure("A rehearsal needs a working tree snapshot")
     out = Path(args.out).resolve()
     # Compared as the same folder on disk, so that one named in another case on macOS is found too.
     if any(p.exists() and os.path.samefile(p, root) for p in (out, *out.parents)):
@@ -2532,7 +2538,9 @@ def command_qualify(args):
     def stages():
         say("\n=== Checks")
         found = pin_problems(source)
-        version, more = check_source(config, source, root, need_tag=False)
+        version, more = check_source(
+            config, source, history, need_tag=False, development=rehearsal
+        )
         found += more
         problems.extend(found)
         report_problems(found)
@@ -2540,7 +2548,7 @@ def command_qualify(args):
             return finish("the checks failed, so nothing was built or packaged")
         tag = config.tag_for(version)
         report.update(
-            version=version, tag=tag, tag_exists=tagged_commit(root, tag) is not None, workshop_id=config.workshop_id
+            version=version, tag=tag, tag_exists=tagged_commit(history, tag) is not None, workshop_id=config.workshop_id
         )  # fmt: skip
 
         if config.build:
@@ -3428,7 +3436,7 @@ def verify_several(root, args):
     return 0
 
 
-def main(argv=None, *, launcher=None):
+def main(argv=None, *, launcher=None, rehearsal_root=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("check", "qualify"):
@@ -3448,6 +3456,7 @@ def main(argv=None, *, launcher=None):
         help="allow a leading Unreleased section and an annotated version tag on an ancestor",
     )
     qualify = commands.choices["qualify"]
+    qualify.set_defaults(rehearsal_root=rehearsal_root)
     qualify.add_argument(
         "--out",
         required=True,

@@ -44,6 +44,7 @@ from test_release import (
     PNG,
     SharedRelease,
     common_checkout,
+    evaluated_properties,
     git,
     repository,
 )
@@ -1202,6 +1203,136 @@ time.sleep(12)
         self.interrupt_qualification(signal.SIGTERM)
 
 
+class Rehearsal(RunnerFixture):
+    """Run the actual stand-in command, including the child that checks and builds the snapshot."""
+
+    def setUp(self):
+        super().setUp()
+        write(self.runplan.place.managed / "Assembly-CSharp.dll", "reference")
+        # Supply the project's version and rebuild the fixture's three-byte DLL.
+        dotnet = self.root / "dotnet"
+        properties = json.dumps({"Properties": evaluated_properties("1.0.0")})
+        write(
+            dotnet,
+            f"""#!/usr/bin/env python3
+import sys
+from pathlib import Path
+if sys.argv[1] == "msbuild":
+    print({properties!r})
+elif sys.argv[1] == "build":
+    Path("Mod/1.7/Assemblies/Demo.dll").write_text("mod")
+""",
+        )
+        dotnet.chmod(0o755)
+        self.enterContext(
+            patch.dict(
+                os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]
+            )
+        )
+        write(self.profile, 'hooks = "hooks.py"\n' + PROFILE)
+        write(
+            self.profile.parent / "hooks.py",
+            """from types import SimpleNamespace
+import session, workshop
+session.sys = SimpleNamespace(platform="darwin")
+workshop.game_running = lambda: False
+""",
+        )
+        for folder, pid in (
+            ("Mod", "me.demo"),
+            ("Tests/InGame/Harness", "demo.harness"),
+        ):
+            write(
+                self.repo / folder / "About/About.xml",
+                ABOUT.format(version="1.0.0").replace("someone.Example", pid),
+            )
+        self.log = self.repo / "CHANGELOG.md"
+        self.current = "## 1.0.0\nFirst.\n"
+        self.draft = "## Unreleased\nFix.\n"
+        repository(
+            self.repo,
+            {
+                release.SETTINGS: (SETTINGS + DECLARATIONS).encode(),
+                "Source/Demo.csproj": b"<Project><PropertyGroup><Version>1.0.0</Version></PropertyGroup></Project>",
+                "CHANGELOG.md": self.current.encode(),
+            },
+        )
+
+    def cli(self, *args):
+        return subprocess.run(
+            [sys.executable, "-I", HERE / "run.py", "--repo", self.repo, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+
+    def test_draft_between_releases_only_passes_the_rehearsal(self):
+        git(self.repo, "tag", "-a", "-m", "First release", "v1.0.0")
+        git(self.repo, "commit", "--allow-empty", "-m", "Later work")
+        write(self.log, self.draft + self.current)
+        result = self.cli("test-runner", "--all")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("PASSED 1 group(s) with a stand-in", result.stdout)
+        self.assertIn("NOT ELIGIBLE to publish", result.stdout)
+        self.assertEqual(self.log.read_text(), self.draft + self.current)
+        for args in (
+            ("check",),
+            ("qualify", "--out", str(self.root / "candidate"), "--no-game"),
+        ):
+            with self.subTest(command=args[0]):
+                result = self.cli("release", *args, "--worktree")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("'Unreleased' isn't a version", result.stdout)
+                self.assertIn("the tag v1.0.0", result.stdout)
+
+    def test_draft_alone_only_before_the_first_release(self):
+        write(self.log, self.draft)
+        result = self.cli("test-runner")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        git(self.repo, "tag", "-a", "-m", "First release", "v1.0.0")
+        result = self.cli("test-runner", "--group", "demo")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("CHANGELOG.md has no section for version 1.0.0", result.stdout)
+        self.assertNotIn("=== Build", result.stdout)
+
+    def test_rehearsal_checks_the_original_tag(self):
+        git(self.repo, "tag", "v1.0.0")
+        write(self.log, self.draft + self.current)
+        result = self.cli("test-runner")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("the tag v1.0.0 is a lightweight one", result.stdout)
+        self.assertNotIn("=== Build", result.stdout)
+
+    def test_rehearsal_cannot_qualify_a_commit(self):
+        out = self.root / "candidate"
+        with (
+            contextlib.chdir(self.repo),
+            contextlib.redirect_stdout(io.StringIO()) as log,
+        ):
+            status = release.main(
+                ["qualify", "--commit", "HEAD", "--out", str(out)],
+                rehearsal_root=self.repo,
+            )
+        self.assertEqual(status, 2)
+        self.assertIn("A rehearsal needs a working tree snapshot", log.getvalue())
+        self.assertFalse(out.exists())
+
+    def test_rehearsal_rejects_bad_drafts_and_numbered_history(self):
+        for text, error in (
+            ("## Unreleased\n\n" + self.current, "Unreleased section is empty"),
+            (self.draft * 2 + self.current, "'Unreleased' isn't a version"),
+            (self.current + self.draft, "'Unreleased' isn't a version"),
+            (self.draft + "## 0.9.0\nFirst.\n", "not this version, 1.0.0"),
+        ):
+            with self.subTest(changelog=text):
+                write(self.log, text)
+                result = self.cli("test-runner", "--group", "demo")
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn(error, result.stdout)
+                self.assertNotIn("=== Build", result.stdout)
+
+
 class Smoke(RunnerFixture):
     """Run the smoke command against a disposable snapshot with controlled qualification results."""
 
@@ -1240,7 +1371,7 @@ class Smoke(RunnerFixture):
         self.call.side_effect = self.qualify
 
     def qualify(self, command, *, cwd, env):
-        self.assertIn("--worktree", command)
+        self.assertIn(str(self.repo), command)
         self.assertNotIn("--only", command)
         self.assertNotEqual(cwd, self.repo)
         self.assertEqual(
@@ -1419,9 +1550,7 @@ class Smoke(RunnerFixture):
 
     def test_smoke_gives_the_problems_that_stop_qualification_before_the_tests(self):
         assert self.report is not None
-        problem = (
-            "CHANGELOG.md:5: the heading 'Unreleased' isn't a version, as ## 1.2.3"
-        )
+        problem = "CHANGELOG.md's Unreleased section is empty"
         self.report["problems"] = [problem]
         self.output, self.left = {}, []
         for tests in ({}, None, "missing"):

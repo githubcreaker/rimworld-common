@@ -338,7 +338,7 @@ python3 -I Tests/run.py game --help
 | `workshop status` | Compares installed game and Workshop files with the last successful test record. Reports missing items, changes and duplicate package IDs. |
 | `game --plan [scenarios...]` | Shows launch order, prerequisites, DLCs and active mods. Use `--plan-json` for the process count and scenario pairs. |
 | `game [scenarios...]` | Builds, stages and launches the game. Eligible pairs share a process by default (`--batch`). Use `--standalone` for a fresh process per scenario or `--limit N` to cap starts, including fallbacks. Use `--config` to select configurations and `--with-mod` to add folders in load order. See [runner inputs and safety](Tests/InGame/README.md). |
-| `test-runner [--group NAME \| --all]` | Exercises packaging and the runner with real builds and a stand-in for the game. Close RimWorld first. Defaults to the first group. |
+| `test-runner [--group NAME \| --all]` | Rehearses packaging and tests with real builds and a stand-in for the game. Allows a draft changelog [between releases](Tests/Release/RELEASE.md#between-releases). Close RimWorld first. Defaults to the first group. |
 | `test-deploy` | Tests the shared command's target and the mod's direct build option, if enabled, on temporary copies. Runs both at the same time. |
 | `deploy [--mods DIR] [--name NAME]` | Builds Release and mirrors the mod into a single folder under `Mods`. Defaults to the installed game and the mod's package name. |
 | `release check` | Checks HEAD in a disposable clone. Use `--commit REV` for another commit or `--worktree` for a snapshot. |
@@ -466,18 +466,21 @@ For local integration coverage on macOS, run `validate`, `test-properties`,
 `test-deploy` and `test-runner --all` against each mod. Close RimWorld first. The stand-in
 needs the installed game assemblies and Workshop items. It uses the
 mod's own profile and runner command in a disposable snapshot. It omits
-the pin so the rehearsal can exercise unpublished changes. It checks staging, log
-parsing and restoration using generated logs. A real game run exercises
-the C# assertions inside RimWorld.
+the pin so the rehearsal can exercise unpublished changes. The changelog
+and Git tags follow the same rules as `release check --development`.
+Generated logs let the rehearsal check staging, log parsing and restoration.
+A real game run exercises the C# assertions inside RimWorld.
 
 Run performance benchmarks only on explicit request. They are separate
 from automated testing and never gate a release.
 
 ### Check the prose
 
-Install Vale (`brew install vale` on macOS). GitHub Actions uses Vale 3.33.2.
-For XML, install `xsltproc` on Linux. macOS includes it. The rules use
-Vale's built-in dictionary and need no `vale sync`.
+Install Vale 3.34.0 or later (`brew install vale` on macOS). GitHub Actions
+uses Vale 3.34.0. The wrapper passes `--no-skip` so a missing rule or
+an invalid setting fails the check. For XML, install `xsltproc` on Linux.
+macOS includes it. The rules use Vale's built-in dictionary and need no
+`vale sync`.
 
 From a mod checkout, run the following commands.
 

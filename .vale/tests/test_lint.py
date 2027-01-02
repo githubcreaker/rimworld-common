@@ -162,6 +162,23 @@ class ValeTests(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
         return result.stdout
 
+    def test_missing_rule_stops_the_check(self):
+        (self.root / ".vale.ini").write_text(
+            f"StylesPath = {ROOT / '.vale/styles'}\nVocab = {STYLE}\n"
+            "[*.md]\nBasedOnStyles = Vale\nVale.MissingRule = YES\n"
+        )
+        (self.root / "sample.md").write_text("Sample.\n")
+        result = subprocess.run(
+            [sys.executable, "-IB", COMMON / "Tests/run.py", "vale", "sample.md"],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Vale.MissingRule", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_required_markdown_rules_and_vocabulary(self):
         name = "Example file.md"
         path = self.root / name
